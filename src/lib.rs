@@ -185,7 +185,7 @@ pub mod workers {
 #[path = "serve.rs"]
 mod serve_harness;
 
-/// WinterCG edge integration: Netlify Edge Functions, Vercel Edge, and
+/// `WinterCG` edge integration: Netlify Edge Functions, Vercel Edge, and
 /// other standard Fetch API isolate runtimes.
 #[cfg(feature = "edge")]
 pub mod edge {

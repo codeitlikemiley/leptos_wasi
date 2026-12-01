@@ -1,4 +1,4 @@
-//! WinterCG edge executor: task spawning delegated to the JavaScript
+//! `WinterCG` edge executor: task spawning delegated to the JavaScript
 //! microtask queue.
 //!
 //! An edge isolate - Netlify's Deno runtime, Vercel's edge runtime - is
@@ -11,7 +11,7 @@
 use super::ExecutorError;
 use any_spawner::CustomExecutor;
 use std::sync::OnceLock;
-/// A custom executor that delegates WinterCG edge tasks to the host's
+/// A custom executor that delegates `WinterCG` edge tasks to the host's
 /// microtask queue.
 #[derive(Clone, Copy)]
 pub struct EdgeExecutor;
@@ -53,7 +53,7 @@ fn initialize_with(
     }
 }
 
-/// Initializes the global task spawner for WinterCG edge runtimes.
+/// Initializes the global task spawner for `WinterCG` edge runtimes.
 ///
 /// Repeated calls return the result of the first initialization attempt.
 ///

@@ -1,10 +1,10 @@
-//! WinterCG edge request handler: Netlify Edge Functions, Vercel Edge
+//! `WinterCG` edge request handler: Netlify Edge Functions, Vercel Edge
 //! Functions, and any other runtime speaking the standard Fetch API.
 //!
 //! The adapter mirrors the Cloudflare Workers handler because both runtimes
 //! are single-threaded wasm isolates hosting the standard web API surface.
 //! The difference is the host binding: where Cloudflare ships the `worker`
-//! crate, the WinterCG target has no vendor crate at all - the conversions
+//! crate, the `WinterCG` target has no vendor crate at all - the conversions
 //! between `web_sys` types and `http` types are implemented here directly,
 //! with `wasm-streams` bridging the stream orientations. Bodies stream in
 //! both directions: request bodies flow through the shared ingest with the
@@ -21,8 +21,8 @@ use super::{
 };
 use crate::{__private::ServerWithBody, response::Body};
 use bytes::Bytes;
-use http_body::Body as _;
 use http::{Request, Uri};
+use http_body::Body as _;
 use leptos::IntoView;
 use server_fn::ServerFn;
 use thiserror::Error;
@@ -59,7 +59,7 @@ fn header_map_from_web_sys(
     use wasm_bindgen::JsCast;
     // The entries iterator always yields [name, value] string pairs per the
     // iteration protocol, and entries() itself does not error.
-    for entry in from.entries().into_iter() {
+    for entry in from.entries() {
         let entry = entry.map_err(|error| {
             HandlerError::RequestConversion(format!(
                 "headers iteration failed: {}",
@@ -69,11 +69,16 @@ fn header_map_from_web_sys(
         let pair: js_sys::Array = entry.unchecked_into();
         let name = pair.get(0).as_string().unwrap_or_default();
         let value = pair.get(1).as_string().unwrap_or_default();
-        let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-            HandlerError::RequestConversion(format!("unparsable header name: {error}"))
-        })?;
+        let name =
+            http::HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+                HandlerError::RequestConversion(format!(
+                    "unparsable header name: {error}"
+                ))
+            })?;
         let value = http::HeaderValue::from_str(&value).map_err(|error| {
-            HandlerError::RequestConversion(format!("unparsable header value: {error}"))
+            HandlerError::RequestConversion(format!(
+                "unparsable header value: {error}"
+            ))
         })?;
         to.append(name, value);
     }
@@ -81,16 +86,20 @@ fn header_map_from_web_sys(
 }
 
 /// Builds a JavaScript `Headers` object from an `http` header map.
-fn web_sys_headers_from_map(map: &http::HeaderMap) -> Result<web_sys::Headers, HandlerError> {
+fn web_sys_headers_from_map(
+    map: &http::HeaderMap,
+) -> Result<web_sys::Headers, HandlerError> {
     let headers = web_sys::Headers::new().map_err(|error| {
         HandlerError::ResponseConversion(format!(
             "Headers construction failed: {}",
             error.as_string().unwrap_or_default()
         ))
     })?;
-    for (name, value) in map.iter() {
+    for (name, value) in map {
         let value = std::str::from_utf8(value.as_bytes()).map_err(|error| {
-            HandlerError::ResponseConversion(format!("non-utf8 header value: {error}"))
+            HandlerError::ResponseConversion(format!(
+                "non-utf8 header value: {error}"
+            ))
         })?;
         headers.append(name.as_str(), value).map_err(|error| {
             HandlerError::ResponseConversion(format!(
@@ -123,7 +132,9 @@ impl futures::Stream for BodyStream {
             None => None,
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(bytes) => {
-                    let array = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
+                    let length = u32::try_from(bytes.len())
+                        .expect("a single body frame fits in u32");
+                    let array = js_sys::Uint8Array::new_with_length(length);
                     array.copy_from(&bytes);
                     Some(Ok(array.unchecked_into()))
                 }
@@ -138,7 +149,7 @@ impl futures::Stream for BodyStream {
     }
 }
 
-/// Leptos request handler for WinterCG edge runtimes.
+/// Leptos request handler for `WinterCG` edge runtimes.
 pub struct Handler {
     core: HandlerCore,
 }
@@ -153,7 +164,9 @@ impl Handler {
     /// be represented in `http` types. A body that breaches the configured
     /// size or time budget is reported as a rejection response rather than
     /// an error.
-    pub async fn build(request: web_sys::Request) -> Result<Self, HandlerError> {
+    pub async fn build(
+        request: web_sys::Request,
+    ) -> Result<Self, HandlerError> {
         Self::build_with_config(request, HandlerConfig::default()).await
     }
 
@@ -173,9 +186,12 @@ impl Handler {
         use http_body_util::StreamBody;
         use wasm_bindgen::JsCast;
 
-        let method: http::Method = request.method().parse().map_err(|error| {
-            HandlerError::RequestConversion(format!("unparsable method: {error}"))
-        })?;
+        let method: http::Method =
+            request.method().parse().map_err(|error| {
+                HandlerError::RequestConversion(format!(
+                    "unparsable method: {error}"
+                ))
+            })?;
         let uri: Uri = request.url().parse().map_err(|error| {
             HandlerError::RequestConversion(format!("unparsable url: {error}"))
         })?;
@@ -186,8 +202,11 @@ impl Handler {
         // shape the budget into what the timer can represent rather than
         // truncating or wrapping it.
         let expiry = config.request_body_timeout_ns().map(|nanoseconds| {
-            let millis = (nanoseconds / 1_000_000).clamp(1, u32::MAX as u64);
-            gloo_timers::future::TimeoutFuture::new(millis as u32)
+            let millis =
+                (nanoseconds / 1_000_000).clamp(1, u64::from(u32::MAX));
+            gloo_timers::future::TimeoutFuture::new(
+                u32::try_from(millis).unwrap_or(u32::MAX),
+            )
         });
 
         // The Fetch API hands request bodies over as a byte-oriented
@@ -197,28 +216,33 @@ impl Handler {
         // JsValue errors are not Send, which the ingest boundary cannot
         // accept; they carry nothing beyond their message, so the boundary
         // stringifies them.
-        type BodyItem = Result<http_body::Frame<Bytes>, std::io::Error>;
-        let chunks: std::pin::Pin<Box<dyn futures::Stream<Item = BodyItem>>> =
-            match request.body() {
-                Some(stream) => Box::pin(
-                    wasm_streams::ReadableStream::from_raw(stream.unchecked_into())
-                        .into_stream()
-                        .map(|chunk| match chunk {
-                            Ok(value) => {
-                                let array: js_sys::Uint8Array = value.unchecked_into();
-                                let mut bytes = vec![0u8; array.length() as usize];
-                                array.copy_to(&mut bytes);
-                                Ok(http_body::Frame::data(Bytes::from(bytes)))
-                            }
-                            Err(error) => Err(std::io::Error::other(
-                                error
-                                    .as_string()
-                                    .unwrap_or_else(|| "request stream failed".to_owned()),
-                            )),
-                        }),
-                ),
-                None => Box::pin(futures::stream::empty()),
-            };
+        let chunks: std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<http_body::Frame<Bytes>, std::io::Error>,
+                    >,
+            >,
+        > = match request.body() {
+            Some(stream) => Box::pin(
+                wasm_streams::ReadableStream::from_raw(stream.unchecked_into())
+                    .into_stream()
+                    .map(|chunk| match chunk {
+                        Ok(value) => {
+                            let array: js_sys::Uint8Array =
+                                value.unchecked_into();
+                            let mut bytes = vec![0u8; array.length() as usize];
+                            array.copy_to(&mut bytes);
+                            Ok(http_body::Frame::data(Bytes::from(bytes)))
+                        }
+                        Err(error) => Err(std::io::Error::other(
+                            error.as_string().unwrap_or_else(|| {
+                                "request stream failed".to_owned()
+                            }),
+                        )),
+                    }),
+            ),
+            None => Box::pin(futures::stream::empty()),
+        };
         let body = StreamBody::new(chunks);
 
         let mut builder = Request::builder().method(method).uri(uri);
@@ -226,7 +250,9 @@ impl Handler {
             *map = headers;
         }
         let request = builder.body(body).map_err(|error| {
-            HandlerError::RequestConversion(format!("request assembly failed: {error}"))
+            HandlerError::RequestConversion(format!(
+                "request assembly failed: {error}"
+            ))
         })?;
 
         let ingested = ingest(request, config, expiry)
@@ -288,9 +314,10 @@ impl Handler {
         let readable_stream = if http_body::Body::is_end_stream(&body) {
             None
         } else {
-            let stream = wasm_streams::ReadableStream::from_stream(BodyStream {
-                inner: Box::pin(body),
-            });
+            let stream =
+                wasm_streams::ReadableStream::from_stream(BodyStream {
+                    inner: Box::pin(body),
+                });
             Some(stream.into_raw())
         };
 
