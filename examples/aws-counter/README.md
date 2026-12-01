@@ -62,6 +62,22 @@ uses `GetItem` and `UpdateItem` with `ADD`.
 hydration scripts to be emitted; `cargo lambda watch` does not read the
 cargo-leptos metadata that normally supplies it.
 
+## Deployment notes
+
+**Front the function with a function URL, or handle the stage prefix.**
+Lambda function URLs deliver the request path exactly as the client sent
+it, which is what the router registrations assume. API Gateway instead
+prepends the stage (`/prod`, `/staging`) to every path; routes registered
+without that prefix then miss. If you front the function with API
+Gateway, either strip the stage in a mapping or register routes under it.
+
+**Increments are atomic but not exactly-once.** The counter uses
+DynamoDB's `ADD` in one `UpdateItem`, so concurrent increments never lose
+updates. What it cannot distinguish is a retry: if the SDK retries a
+request whose original actually succeeded, the click counts twice. For a
+demo counter that is the right trade; a production counter would key
+writes on a client-supplied idempotency token.
+
 ## Deploy
 
 ```sh

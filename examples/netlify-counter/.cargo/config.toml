@@ -1,0 +1,11 @@
+# `option_env!("LEPTOS_OUTPUT_NAME")` in the Leptos configuration reads the
+# compile-time environment of whatever shell ran the build; on Windows, in
+# Docker, and in CI there is no such shell assignment, so hydration script
+# tags used to come out empty unless every entrypoint remembered it. Cargo
+# applies [env] to every rustc invocation in the build - dependencies
+# included - which makes the wiring part of the project rather than part
+# of the operator's memory. A shell assignment still wins because `force`
+# defaults to false.
+[env]
+LEPTOS_OUTPUT_NAME = "netlify_counter"
+

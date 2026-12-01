@@ -65,6 +65,17 @@ where
         .await
         .map_err(ServeError::Bind)?;
 
+    // The shutdown future is created once and pinned outside the loop:
+    // recreating it per iteration would open a window where a signal that
+    // fires between a completed accept and the next registration is never
+    // observed, because tokio's signal streams only deliver notifications
+    // that arrive while a receiver exists. One continuous receiver means
+    // the race between an in-flight accept and SIGTERM resolves in favor
+    // of shutdown no matter which the select happens to poll first.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut connections = tokio::task::JoinSet::new();
+
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -72,7 +83,7 @@ where
                     continue;
                 };
                 let service = service.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let io = TokioIo::new(stream);
                     let service_fn =
                         hyper::service::service_fn(move |request| {
@@ -108,9 +119,19 @@ where
                         .await;
                 });
             }
-            () = shutdown_signal() => break,
+            () = &mut shutdown => break,
         }
     }
+
+    // Stopping the accept loop is only half of the shutdown contract; the
+    // other half is that connections already in flight finish before the
+    // process exits. Awaiting the join set is what makes the platform's
+    // termination grace period belong to in-flight requests rather than
+    // cutting them off when the runtime drops. The platform's own deadline
+    // (SIGKILL after the grace period) is the outer bound, so this wait
+    // needs no timeout of its own.
+    drop(listener);
+    while connections.join_next().await.is_some() {}
     Ok(())
 }
 

@@ -7,6 +7,22 @@ isolate, speaking the standard Fetch API. No compatibility shim, no
 vendor crate: Netlify Edge is Deno, and Deno is WinterCG, so the export
 signature *is* the contract.
 
+## Why the wasm is embedded in the JavaScript
+
+The edge function is one self-contained JavaScript file: `embed-wasm.mjs`
+inlines the wasm bytes as base64 into the wasm-bindgen glue and
+instantiates synchronously. Both choices are deliberate. A runtime fetch
+of a `.wasm` binary depends on how the platform bundler treats binary
+assets, which is exactly the kind of behavior that differs between a
+local harness and production; embedding makes the module plain
+JavaScript that every bundler handles identically. Synchronous
+instantiation registers the handler during initial evaluation, which is
+the edge-runtime contract - listeners that appear only after evaluation
+do not exist as far as the isolate is concerned. The production module
+shipped here is byte-for-byte the artifact validated inside the runtime.
+The bundle is gitignored as generated output: the documented build
+pipeline regenerates it before every deploy.
+
 ## How the edge targets differ
 
 - **Everything is wasm here.** Unlike the native-binary platforms, the

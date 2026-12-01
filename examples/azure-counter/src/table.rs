@@ -108,6 +108,12 @@ impl TableEndpoint {
             .header("authorization", authorization)
             .header("x-ms-date", &date)
             .header("x-ms-version", "2019-02-02")
+            // The OData version headers are part of the Table service
+            // request contract on every operation, independent of the
+            // accept negotiation. Emulators accept their absence; the
+            // hosted service is documented to require them.
+            .header("dataserviceversion", "3.0")
+            .header("maxdataserviceversion", "3.0;NetFx")
             .header("accept", "application/json;odata=nometadata");
         for (name, value) in extra {
             request = request.header(*name, *value);
@@ -158,8 +164,14 @@ pub async fn read(endpoint: &TableEndpoint, table: &str, partition: &str, row: &
         .headers()
         .get("etag")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("*")
-        .to_owned();
+        .map(str::to_owned);
+    let Some(etag) = etag else {
+        // A successful read without an ETag violates the service contract.
+        // Falling back to `*` would make the guarded write unconditional,
+        // silently dropping the optimistic concurrency - the one property
+        // the retry loop exists for.
+        return Err("table read returned no ETag".to_string());
+    };
     if !response.status().is_success() {
         return Err(format!("table read failed with {}", response.status()));
     }

@@ -6,7 +6,9 @@ compatibility_date = "2026-04-22"
 # the lib's ssr feature into the worker module. wrangler runs this for both
 # `wrangler dev` and `wrangler deploy`.
 [build]
-command = "cargo leptos build --release && LEPTOS_OUTPUT_NAME=cf_counter worker-build --release --features ssr"
+# LEPTOS_OUTPUT_NAME comes from .cargo/config.toml rather than an inline
+# assignment: cmd.exe has no such syntax, so the inline form blocked Windows.
+command = "cargo leptos build --release && worker-build --release --features ssr"
 
 # Static assets are served by the platform without invoking the worker:
 # /pkg/... (hydration wasm, js, css) and everything under public/.
