@@ -67,6 +67,18 @@ tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "
 web-time = { version = "1.1", optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+wasm-streams = { version = "0.7", optional = true }
+js-sys = { version = "0.3", optional = true }
+gloo-timers = { version = "0.3", optional = true, features = ["futures"] }
+web-sys = { version = "0.3", optional = true, features = [
+    "Headers",
+    "ReadableStream",
+    "Request",
+    "Response",
+    "ResponseInit",
+] }
 
 [[bench]]
 name = "route_discovery"
@@ -133,6 +145,7 @@ wasip3 = ["dep:wasip3"]
 workers = ["dep:worker", "dep:getrandom", "dep:getrandom03"]
 aws = ["dep:lambda_http", "any_spawner/tokio"]
 serve = ["dep:hyper", "dep:hyper-util", "dep:tokio", "any_spawner/tokio"]
+edge = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:wasm-streams", "dep:js-sys", "dep:gloo-timers", "dep:web-sys", "dep:getrandom", "dep:getrandom03"]
 islands-router = ["tachys/islands"]
 tracing = ["dep:tracing", "dep:web-time"]
 
