@@ -21,6 +21,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use thiserror::Error;
 
+// Hardening note: hyper without a timer imposes no deadline on receiving
+// complete HTTP/1 headers, so a client can hold a socket open indefinitely
+// before the request-body policy ever applies. Container platforms front
+// the listener with their own ingress timeout, which is the deployment
+// shape this harness targets; applications exposing the listener directly
+// should drive [`Handler`](crate::handler::serve::Handler) themselves with
+// a hyper `Timer` rather than relying on the convenience harness.
+
 /// Errors returned by the bundled server harness.
 #[derive(Debug, Error)]
 #[non_exhaustive]
