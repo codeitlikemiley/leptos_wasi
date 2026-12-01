@@ -11,7 +11,8 @@
 //   not exist as far as the isolate is concerned.
 //
 // Usage: node embed-wasm.mjs <pkg-dir> <name> <netlify|vercel> <out-file>
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 const [pkgDir, name, platform, outFile] = process.argv.slice(2);
 const glue = readFileSync(`${pkgDir}/${name}.js`, 'utf8');
@@ -49,5 +50,6 @@ export default async function edge(request) {
 export const config = { runtime: "edge" };
 `;
 
+mkdirSync(dirname(outFile), { recursive: true });
 writeFileSync(outFile, stripped + bootstrap + tail);
 console.log(`embedded ${(wasmB64.length * 3 / 4 / 1024 / 1024).toFixed(1)} MB wasm into ${outFile}`);
