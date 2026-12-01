@@ -112,6 +112,13 @@ impl Handler {
     /// standard request contexts such as [`http::request::Parts`] have been
     /// installed. This is the only handler hook for request-dependent
     /// application context; route-discovery context is request-independent.
+    ///
+    /// # Errors
+    ///
+    /// Rendering cannot currently fail on this target - nothing is
+    /// collected the way Lambda requires - so the `Result` is uniform with
+    /// the other adapters rather than load-bearing: applications targeting
+    /// more than one platform write the same handler chain everywhere.
     pub async fn handle_with_context<IV>(
         self,
         app: impl Fn() -> IV + 'static + Send + Clone,

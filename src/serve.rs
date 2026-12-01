@@ -108,7 +108,7 @@ where
                         .await;
                 });
             }
-            _ = shutdown_signal() => break,
+            () = shutdown_signal() => break,
         }
     }
     Ok(())
@@ -121,21 +121,15 @@ async fn shutdown_signal() {
         // covers the interactive Ctrl+C case. Either one ends the accept
         // loop, so listen for both rather than first-one-wins racily.
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(term) => term,
-            Err(_) => {
-                // Signal registration failing is exotic enough that waiting
-                // on ctrl-c alone is the honest fallback.
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
+        // Signal registration failing is exotic enough that waiting on
+        // ctrl-c alone is the honest fallback either way.
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
         };
-        let mut int = match signal(SignalKind::interrupt()) {
-            Ok(int) => int,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
+        let Ok(mut int) = signal(SignalKind::interrupt()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
         };
         tokio::select! {
             _ = term.recv() => {}
