@@ -1,7 +1,11 @@
 // Local validation harness: mimics the Netlify edge split in plain Deno.
 // /pkg/* answers from target/site like the CDN would; everything else
-// forwards to the wasm module exactly as the production glue does.
-import { fetch as handle } from "./netlify/edge-functions/pkg/netlify_counter.js";
+// forwards to the wasm module. The import is the generated bundle, not
+// the raw wasm-bindgen glue: the glue is --target web and does not
+// initialize itself, while the bundle instantiates synchronously at
+// module scope and is byte-for-byte the production artifact. Run the
+// build pipeline in the README first.
+import handle from "./netlify/edge-functions/ssr.js";
 
 const SITE = "target/site";
 

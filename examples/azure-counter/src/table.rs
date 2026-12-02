@@ -160,6 +160,12 @@ pub async fn read(endpoint: &TableEndpoint, table: &str, partition: &str, row: &
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
+    // Error statuses before anything header-shaped: a failed read carries
+    // no ETag, so extracting it first would report a missing ETag where
+    // the real failure is the service's status.
+    if !response.status().is_success() {
+        return Err(format!("table read failed with {}", response.status()));
+    }
     let etag = response
         .headers()
         .get("etag")
@@ -172,9 +178,6 @@ pub async fn read(endpoint: &TableEndpoint, table: &str, partition: &str, row: &
         // the retry loop exists for.
         return Err("table read returned no ETag".to_string());
     };
-    if !response.status().is_success() {
-        return Err(format!("table read failed with {}", response.status()));
-    }
     let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
     let count = body.get("cnt").and_then(|value| value.as_i64()).unwrap_or(0) as i32;
     Ok(Some((count, etag)))

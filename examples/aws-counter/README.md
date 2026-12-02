@@ -70,6 +70,10 @@ it, which is what the router registrations assume. API Gateway instead
 prepends the stage (`/prod`, `/staging`) to every path; routes registered
 without that prefix then miss. If you front the function with API
 Gateway, either strip the stage in a mapping or register routes under it.
+The `lambda_http` adapter inserts the prefix itself for named stages and
+leaves `$default` stage paths unprefixed;
+`AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH` disables the insertion when the
+mapping already strips it.
 
 **Increments are atomic but not exactly-once.** The counter uses
 DynamoDB's `ADD` in one `UpdateItem`, so concurrent increments never lose
@@ -81,7 +85,13 @@ writes on a client-supplied idempotency token.
 ## Deploy
 
 ```sh
-cargo leptos build --release
+# Assets first, and only assets: rust-embed captures target/site when the
+# server crate compiles, and a full `cargo leptos build` compiles the
+# server in parallel with asset generation - the binary can embed a
+# partially populated site, and a following cargo lambda build would then
+# reuse that cached artifact. Frontend-only first makes the embed correct
+# by construction.
+cargo leptos build --release --frontend-only
 cargo lambda build --release
 cargo lambda deploy --iam-role <arn-of-a-lambda-execution-role>
 ```

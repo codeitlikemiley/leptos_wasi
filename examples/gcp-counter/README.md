@@ -47,7 +47,6 @@ Then in another terminal:
 cargo leptos build
 GOOGLE_CLOUD_PROJECT=test-project \
 FIRESTORE_EMULATOR_HOST=127.0.0.1:8680 \
-LEPTOS_OUTPUT_NAME=gcp_counter \
 ./target/debug/gcp-counter
 ```
 

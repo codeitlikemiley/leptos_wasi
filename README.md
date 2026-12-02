@@ -27,7 +27,7 @@ holds.
 |---|---|---|---|---|
 | **Cloudflare Workers** | `workers` | wasm isolate | [`examples/cf-counter`](./examples/cf-counter) | real production deploy |
 | **Netlify Edge** | `edge` | wasm isolate | [`examples/netlify-counter`](./examples/netlify-counter) | real Deno roundtrip |
-| **Vercel Edge** | `edge` | wasm isolate | [`examples/vercel-counter`](./examples/vercel-counter) | real `edge-runtime` roundtrip |
+| **Vercel Edge** | `edge` | wasm isolate | [`examples/vercel-counter`](./examples/vercel-counter) | `edge-runtime` roundtrip of the module; `?module` loading needs real deploy |
 | **AWS Lambda** | `aws` | native binary | [`examples/aws-counter`](./examples/aws-counter) | Lambda emulator + DynamoDB protocol |
 | **Google Cloud Run** | `serve` | native binary | [`examples/gcp-counter`](./examples/gcp-counter) | Firestore emulator, streaming proven |
 | **Azure Container Apps** | `serve` | native binary | [`examples/azure-counter`](./examples/azure-counter) | azurite signed-REST roundtrip |
@@ -36,6 +36,14 @@ holds.
 The three adapter families cover their platform class, not just the
 listed vendor: `serve` is correct for Fly.io, a VPS, or Kubernetes;
 `edge` targets any runtime speaking the standard Fetch API.
+
+On reading the validation column honestly: the harnesses are the vendors'
+own runtimes or faithful emulators, but they cannot enforce every
+production restriction - the Vercel row is the worked example. The Edge
+runtime forbids compiling wasm from bytes, which only a real deployment
+(or `vercel dev`) exercises through the `?module` pipeline; the harness
+validates the module's behavior, not the loading contract. Each example
+README states precisely what its validation does and does not prove.
 
 ### Templates
 
