@@ -14,9 +14,14 @@ Vercel's Edge runtime disables compiling wasm from bytes at runtime:
 available in the isolate, full stop. The one supported path is the
 `?module` import: Vercel's build pipeline pre-compiles the binary and the
 import yields a `WebAssembly.Module`, which the glue then only
-*instantiates* - wasm-bindgen's `initSync` skips its compile branch when
-handed an already-compiled module. `api/edge.js` is therefore committed
-source with that import shape, not a generated bundle.
+*instantiates*. `api/edge.js` is therefore committed source with that
+import shape, not a generated bundle. Initialization uses the async
+default rather than `initSync` on purpose: `initSync` branches on
+`instanceof WebAssembly.Module`, a prototype-chain check that fails for
+objects carried across a realm boundary - exactly how `vercel dev`
+injects the module it compiles outside the isolate - while the async
+initializer hands the module straight to `WebAssembly.instantiate`,
+whose type check is realm-agnostic.
 
 This is also why the packaging differs from the Netlify example despite
 the shared adapter: Netlify Edge is Deno, where byte compilation is

@@ -31,7 +31,7 @@ holds.
 | **AWS Lambda** | `aws` | native binary | [`examples/aws-counter`](./examples/aws-counter) | Lambda emulator + DynamoDB protocol |
 | **Google Cloud Run** | `serve` | native binary | [`examples/gcp-counter`](./examples/gcp-counter) | Firestore emulator, streaming proven |
 | **Azure Container Apps** | `serve` | native binary | [`examples/azure-counter`](./examples/azure-counter) | azurite signed-REST roundtrip |
-| **Wasmtime / Spin** | `wasip2` / `wasip3` | WASI component | [`examples/counter`](./examples/counter) | full CI matrix, browser hydration |
+| **Wasmtime / Spin** | `wasip2` / `wasip3` | WASI component | [`examples/counter`](./examples/counter) | full CI matrix; browser hydration lane is Wasmtime |
 
 The three adapter families cover their platform class, not just the
 listed vendor: `serve` is correct for Fly.io, a VPS, or Kubernetes;
@@ -75,11 +75,19 @@ publication access to the upstream `leptos_wasi` package is not available.
 The dependency alias and library target remain `leptos_wasi`, so Rust
 import paths are unchanged.
 
-```toml
-# WASI Preview 2 (default)
-leptos_wasi = { package = "leptos-wasi-runtime", version = "0.5.5" }
+For the WASI Preview 2 component targets (the default):
 
-# Any other target: default-features = false plus the platform feature
+```toml
+[dependencies]
+leptos_wasi = { package = "leptos-wasi-runtime", version = "0.5.5" }
+```
+
+For every other target, replace that one key - TOML allows only one
+`leptos_wasi` entry - turning off the default component features and
+naming the platform feature:
+
+```toml
+[dependencies]
 leptos_wasi = { package = "leptos-wasi-runtime", version = "0.5.5", default-features = false, features = ["serve"] }
 ```
 
@@ -233,10 +241,18 @@ pub async fn fetch(request: web_sys::Request) -> Result<web_sys::Response, JsErr
 The whole application - SSR, server functions, backend - is one wasm
 module. The examples document the edge-specific facts: `std::env` is
 empty so configuration reaches the runtime's own environment through
-reflection, `SendWrapper` witnesses the single-threaded invariant for
-JavaScript-valued futures, and the deployable artifact is a
-self-contained JavaScript bundle with the wasm bytes embedded (see each
-example's `embed-wasm.mjs` for why).
+reflection, and `SendWrapper` witnesses the single-threaded invariant
+for JavaScript-valued futures.
+
+Packaging differs per platform because the runtimes differ. Netlify Edge
+is Deno: byte compilation is legal but the bundler carries only
+JavaScript, so the wasm is embedded as base64 into one self-contained
+file (`embed-wasm.mjs`). Vercel's Edge runtime forbids compiling wasm
+from bytes outright - `WebAssembly.compile` and `instantiate` of a
+buffer are disabled in the isolate - so the wasm ships as a binary asset
+imported through the platform's `?module` contract, which pre-compiles
+it at build time. The same adapter serves both because the platform
+difference lives entirely in the packaging layer, not the module.
 
 ### AWS Lambda entrypoint
 
@@ -469,7 +485,11 @@ with splitting, and deploy the complete `target/site/pkg` directory:
 
 ```bash
 cargo leptos build --release --split --frontend-only
-cargo build --lib --target wasm32-wasip2   --release --no-default-features --features ssr
+# The server component compiles outside cargo-leptos, and the WASI counter
+# carries no .cargo/config.toml - set the output name inline or the
+# hydration references render empty.
+LEPTOS_OUTPUT_NAME=counter \
+  cargo build --lib --target wasm32-wasip2 --release --no-default-features --features ssr
 ```
 
 Keep Cargo Leptos `hash-files` disabled for this WASI flow. Current Leptos

@@ -77,69 +77,74 @@ where
     // recreating it per iteration would open a window where a signal that
     // fires between a completed accept and the next registration is never
     // observed, because tokio's signal streams only deliver notifications
-    // that arrive while a receiver exists. One continuous receiver means
-    // the race between an in-flight accept and SIGTERM resolves in favor
-    // of shutdown no matter which the select happens to poll first.
+    // that arrive while a receiver exists. The select is biased so a
+    // signal that is already pending wins over a simultaneous accept -
+    // otherwise the loop could keep accepting while shutdown waits.
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    let mut connections = tokio::task::JoinSet::new();
+    // Connections are watched rather than join-setted. The watcher is
+    // what makes the drain below able to finish: when the signal fires it
+    // tells every hyper connection to close after its current request, so
+    // an idle keep-alive cannot hold the process open. Detaching the
+    // spawned tasks is deliberate - a join set nobody polls during normal
+    // operation accumulates one record per completed connection for the
+    // process lifetime, and the watcher already knows how to wait for
+    // every connection it tracks.
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
 
     loop {
         tokio::select! {
+            biased;
+            () = &mut shutdown => break,
             accepted = listener.accept() => {
                 let Ok((stream, _peer)) = accepted else {
                     continue;
                 };
                 let service = service.clone();
-                connections.spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service_fn =
-                        hyper::service::service_fn(move |request| {
-                            let response = service(request);
-                            async move {
-                                response.await.map(|response| {
-                                    response.map(|body| {
-                                        // `throw_error::Error` deliberately
-                                        // implements no `std::error::Error`,
-                                        // which hyper requires of body
-                                        // streams; rewrap the failure into
-                                        // an io error. A body that fails
-                                        // mid-stream kills the connection
-                                        // either way, so the representation
-                                        // only carries the message.
-                                        http_body_util::BodyExt::map_err(
-                                            body,
-                                            |error| {
-                                                std::io::Error::other(
-                                                    error.to_string(),
-                                                )
-                                            },
-                                        )
-                                    })
+                let io = TokioIo::new(stream);
+                let service_fn = hyper::service::service_fn(move |request| {
+                    let response = service(request);
+                    async move {
+                        response.await.map(|response| {
+                            response.map(|body| {
+                                // `throw_error::Error` deliberately implements
+                                // no `std::error::Error`, which hyper requires
+                                // of body streams; rewrap the failure into an
+                                // io error. A body that fails mid-stream kills
+                                // the connection either way, so the
+                                // representation only carries the message.
+                                http_body_util::BodyExt::map_err(body, |error| {
+                                    std::io::Error::other(error.to_string())
                                 })
-                            }
-                        });
-                    // A connection-level error - the client vanished, the
-                    // protocol was violated - ends that connection only; it
-                    // is not a server failure.
-                    let _ = auto::Builder::new(TokioExecutor::new())
-                        .serve_connection(io, service_fn)
-                        .await;
+                            })
+                        })
+                    }
                 });
+                // A connection-level error - the client vanished, the
+                // protocol was violated - ends that connection only; it is
+                // not a server failure, and the detached task simply drops it.
+                //  borrows the builder, so the connection
+                // is converted to its owned form before crossing into the
+                // task - the same shape hyper-util's graceful example uses.
+                let connection = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, service_fn)
+                    .into_owned();
+                tokio::spawn(graceful.watch(connection));
             }
-            () = &mut shutdown => break,
         }
     }
 
     // Stopping the accept loop is only half of the shutdown contract; the
     // other half is that connections already in flight finish before the
-    // process exits. Awaiting the join set is what makes the platform's
-    // termination grace period belong to in-flight requests rather than
-    // cutting them off when the runtime drops. The platform's own deadline
-    // (SIGKILL after the grace period) is the outer bound, so this wait
-    // needs no timeout of its own.
+    // process exits. `shutdown` first signals every watched connection to
+    // close gracefully - in-flight responses complete, idle keep-alives
+    // close instead of hanging the drain - and then resolves when the last
+    // one does, which is what makes the platform's termination grace
+    // period belong to in-flight requests rather than cutting them off.
+    // The platform's own deadline (SIGKILL after the grace period) is the
+    // outer bound, so this wait needs no timeout of its own.
     drop(listener);
-    while connections.join_next().await.is_some() {}
+    graceful.shutdown().await;
     Ok(())
 }
 
