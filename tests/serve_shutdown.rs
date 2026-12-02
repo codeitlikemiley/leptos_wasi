@@ -8,7 +8,8 @@
 #![cfg(all(feature = "serve", unix))]
 #![expect(
     clippy::unwrap_used,
-    reason = "a failed unwrap in an integration test should abort the test"
+    clippy::panic,
+    reason = "a failed unwrap or explicit panic in an integration test should abort the test"
 )]
 
 use bytes::Bytes;
@@ -51,10 +52,16 @@ async fn shutdown_completes_in_flight_and_closes_idle() {
     let addr = probe.local_addr().expect("local addr");
     drop(probe);
 
-    let server = tokio::spawn(run(addr, |request: Request<Incoming>| {
+    let slow_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let handler_notify = slow_entered.clone();
+    let server = tokio::spawn(run(addr, move |request: Request<Incoming>| {
         let slow = request.uri().path() == "/slow";
+        let entered = handler_notify.clone();
         async move {
             if slow {
+                // Handshake, not timing: the test signals only after this
+                // fires, so the request is provably in flight at shutdown.
+                entered.notify_one();
                 tokio::time::sleep(Duration::from_millis(600)).await;
             }
             let body = if slow { "slow-done" } else { "fast" };
@@ -84,7 +91,12 @@ async fn shutdown_completes_in_flight_and_closes_idle() {
     idle.write_all(b"GET /fast HTTP/1.1\r\nHost: x\r\n\r\n")
         .await
         .expect("write fast");
-    let fast = read_until(&mut idle, b"fast").await;
+    let fast = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_until(&mut idle, b"fast"),
+    )
+    .await
+    .expect("fast response never arrived - server accepted but did not answer");
     assert!(
         fast.windows(4).any(|w| w == b"fast"),
         "fast response never arrived: {}",
@@ -102,7 +114,9 @@ async fn shutdown_completes_in_flight_and_closes_idle() {
         (buf, inflight)
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(3), slow_entered.notified())
+        .await
+        .expect("slow handler never entered - cannot prove in-flight shutdown");
     // SIGTERM is the container-platform contract the implementation
     // listens for. tokio's registered handler consumes it, so the test
     // process survives; if the handler were missing the process would
@@ -140,9 +154,10 @@ async fn shutdown_completes_in_flight_and_closes_idle() {
     let closed =
         tokio::time::timeout(Duration::from_secs(2), idle.read(&mut chunk))
             .await;
-    let still_readable = matches!(closed, Ok(Ok(n)) if n > 0);
-    assert!(
-        !still_readable,
-        "idle keep-alive still readable after shutdown"
-    );
+    match closed {
+        // EOF or reset: the close was actually observed.
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!("idle keep-alive still readable after shutdown ({n} bytes)"),
+        Err(_) => panic!("idle keep-alive close never observed - read timed out"),
+    }
 }
