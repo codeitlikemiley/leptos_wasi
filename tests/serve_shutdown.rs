@@ -157,7 +157,11 @@ async fn shutdown_completes_in_flight_and_closes_idle() {
     match closed {
         // EOF or reset: the close was actually observed.
         Ok(Ok(0)) | Ok(Err(_)) => {}
-        Ok(Ok(n)) => panic!("idle keep-alive still readable after shutdown ({n} bytes)"),
-        Err(_) => panic!("idle keep-alive close never observed - read timed out"),
+        Ok(Ok(n)) => {
+            panic!("idle keep-alive still readable after shutdown ({n} bytes)")
+        }
+        Err(_) => {
+            panic!("idle keep-alive close never observed - read timed out")
+        }
     }
 }
