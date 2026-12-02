@@ -18,7 +18,7 @@ FROM rust:slim-bookworm AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && cargo install cargo-leptos --locked \
+    && cargo install cargo-leptos --locked --version 0.3.11 \
     && rustup target add wasm32-unknown-unknown
 WORKDIR /app
 COPY . .
@@ -28,7 +28,10 @@ WORKDIR /app/examples/gcp-counter
 # parallel with asset generation - the embed can capture a partially
 # populated site. Sequencing explicitly makes the embedded content
 # independent of cargo-leptos' internal scheduling; the server-only pass
-# does not wipe target/site and reuses every cached dependency.
+# does not wipe target/site and reuses every cached dependency. The
+# version pin matters: the server-only pass only preserves the generated
+# assets since cargo-leptos 0.3.10 - earlier versions wipe target/site
+# unconditionally before the server compile, which would embed nothing.
 RUN cargo leptos build --release --frontend-only \
     && cargo leptos build --release --server-only
 
