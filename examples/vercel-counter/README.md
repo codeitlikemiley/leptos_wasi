@@ -106,4 +106,8 @@ production - treat the harness as necessary evidence, not sufficient.
 
 `vercel.json` routes everything except `/pkg/*` through the edge
 function while the CDN serves `target/site` directly. Set the two
-Upstash variables in the Vercel environment and `vercel deploy`.
+Upstash variables in the Vercel environment and `vercel deploy`. The
+CLI workflow is the supported path because the wasm artifacts are
+build output: a Git-connected deployment checks out a tree that does
+not contain them, so it needs its own build step compiling the module
+and running wasm-bindgen before Vercel's pipeline takes over.
