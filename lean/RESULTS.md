@@ -139,3 +139,45 @@ outlet; no single item is above 7% of the profile.
 Checks: the router's own 54 tests plus a parser equivalence test pass, and
 `nested_route_sees_params_query_and_matched_path` passes against both the
 stock and the patched router.
+
+## Round 6: no cost for unused response options and streaming
+
+Round 4 made every request pay for features it might not use. Removed:
+
+- `ResponseOptions` is now a handle to per-request thread-local state that is
+  only allocated when a handler changes the response, instead of an
+  `Arc<Mutex<..>>` created and put in the reactive context on every request.
+- The executor reuses one waker per thread instead of allocating one per
+  `drive` call.
+- A body that is ready without waiting is taken directly and written without
+  going through the executor; a single chunk is written without a copy.
+
+Same setup as before. Median of 3 runs, req/s / p50 / p99; all three builds
+were measured in the same run. Two runs are shown because the machine was
+5-8% slower overall during the second.
+
+Run A (ready-body path in `deliver` only):
+
+| Endpoint | Bare component | Lean now | Lean round 3 |
+|---|---:|---:|---:|
+| Plaintext | 113,578 / 0.56 / 1.09 | 102,155 / 0.61 / 1.26 | 105,415 / 0.59 / 1.23 |
+| JSON | 112,588 / 0.56 / 1.13 | 98,628 / 0.63 / 1.30 | 100,811 / 0.62 / 1.29 |
+| Path param | 111,582 / 0.56 / 1.15 | 109,896 / 0.57 / 1.18 | 109,645 / 0.57 / 1.17 |
+| SSR `/` | – | 68,959 / 0.91 / 1.91 | 63,131 / 1.00 / 2.06 |
+| SSR `/cached` | – | 107,735 / 0.58 / 1.20 | 112,991 / 0.55 / 1.11 |
+
+Run B (final code, server-function bodies also taken directly):
+
+| Endpoint | Bare component | Lean now | Lean round 3 |
+|---|---:|---:|---:|
+| Plaintext | 103,817 / 0.59 / 1.29 | 99,223 / 0.63 / 1.37 | 100,095 / 0.63 / 1.30 |
+| JSON | 105,464 / 0.59 / 1.29 | 95,344 / 0.65 / 1.44 | 97,055 / 0.64 / 1.42 |
+| Path param | 104,084 / 0.59 / 1.28 | 105,499 / 0.59 / 1.28 | 107,064 / 0.58 / 1.25 |
+| SSR `/` | – | 64,037 / 0.96 / 2.27 | 57,496 / 1.09 / 2.34 |
+| SSR `/cached` | – | 98,318 / 0.62 / 1.43 | 106,288 / 0.58 / 1.28 |
+
+Plaintext and JSON are within 1-3% of round 3, inside the spread of single
+runs. `/cached` reads 5-8% lower in both runs although its code path is the
+same as in round 3 apart from clearing an empty thread-local; this is not
+explained. Peak RSS was 30-34 MiB for the lean builds and 25 MiB for the bare
+component.
