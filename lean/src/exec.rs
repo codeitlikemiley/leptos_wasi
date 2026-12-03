@@ -18,6 +18,11 @@ use wasi::io::poll::Pollable;
 
 thread_local! {
     static TASKS: RefCell<VecDeque<PinnedLocalFuture<()>>> = const { RefCell::new(VecDeque::new()) };
+    // One waker per thread: building it per `drive` call costs an allocation.
+    static FLAG: (Arc<Flag>, Waker) = {
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        (flag.clone(), Waker::from(flag))
+    };
     static WAITS: RefCell<Waits> = const { RefCell::new(Waits { next: 0, entries: Vec::new() }) };
 }
 
@@ -74,8 +79,7 @@ pub fn drive<T>(
     future: impl Future<Output = T>,
     mut on_stall: impl FnMut(),
 ) -> Option<T> {
-    let flag = Arc::new(Flag(AtomicBool::new(false)));
-    let waker = Waker::from(flag.clone());
+    let (flag, waker) = FLAG.with(Clone::clone);
     let mut cx = Context::from_waker(&waker);
     let mut future = pin!(future);
     loop {

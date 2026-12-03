@@ -20,7 +20,7 @@ mod io;
 
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
     header,
@@ -34,7 +34,6 @@ use std::{
     collections::HashMap,
     future::{Future, ready},
     pin::Pin,
-    sync::{Arc, Mutex},
 };
 pub use wasi::http::types::{IncomingRequest, ResponseOutparam};
 
@@ -90,14 +89,20 @@ struct Overrides {
 /// Lets a server function or a component change the response status and
 /// headers. For a streamed page, changes made after the first flush are
 /// too late to apply.
-#[derive(Clone, Default)]
-pub struct ResponseOptions(Arc<Mutex<Overrides>>);
+#[derive(Clone, Copy, Default)]
+pub struct ResponseOptions(());
+
+thread_local! {
+    // Per-request state lives here, not in the reactive owner, so a request
+    // that never changes its response allocates nothing for it.
+    static OVERRIDES: RefCell<Option<Overrides>> = const { RefCell::new(None) };
+}
 
 impl ResponseOptions {
     fn edit(&self, change: impl FnOnce(&mut Overrides)) {
-        if let Ok(mut overrides) = self.0.lock() {
-            change(&mut overrides);
-        }
+        OVERRIDES.with_borrow_mut(|overrides| {
+            change(overrides.get_or_insert_with(Overrides::default))
+        });
     }
 
     pub fn set_status(&self, status: StatusCode) {
@@ -126,46 +131,49 @@ impl ResponseOptions {
         }
     }
 
-    fn apply(&self, reply: &mut Reply) {
-        self.edit(|o| {
-            if let Some(status) = o.status {
-                reply.status = status;
-            }
-            let mut last = None;
-            for (name, value) in o.headers.drain() {
-                // `drain` yields the name once per run of equal names.
-                match name.or(last.clone()) {
-                    Some(name) if last.as_ref() == Some(&name) => {
-                        reply.headers.append(name, value);
-                    }
-                    Some(name) => {
-                        last = Some(name.clone());
-                        reply.headers.insert(name, value);
-                    }
-                    None => {}
+    fn clear() {
+        OVERRIDES.with_borrow_mut(|overrides| *overrides = None);
+    }
+
+    fn apply(reply: &mut Reply) {
+        let Some(mut o) = OVERRIDES.with_borrow_mut(Option::take) else {
+            return;
+        };
+        if let Some(status) = o.status {
+            reply.status = status;
+        }
+        let mut last = None;
+        for (name, value) in o.headers.drain() {
+            // `drain` yields the name once per run of equal names.
+            match name.or(last.clone()) {
+                Some(name) if last.as_ref() == Some(&name) => {
+                    reply.headers.append(name, value);
                 }
+                Some(name) => {
+                    last = Some(name.clone());
+                    reply.headers.insert(name, value);
+                }
+                None => {}
             }
-        });
+        }
     }
 }
 
 /// The [`ResponseOptions`] of the request being handled.
 pub fn use_response() -> ResponseOptions {
-    use_context().unwrap_or_default()
+    ResponseOptions(())
 }
 
 /// The reactive scope a streamed reply must be polled in.
 struct Scope {
     owner: Owner,
-    options: ResponseOptions,
 }
 
 impl Scope {
     fn new() -> Self {
-        let owner = Owner::new();
-        let options = ResponseOptions::default();
-        owner.with(|| provide_context(options.clone()));
-        Self { owner, options }
+        Self {
+            owner: Owner::new(),
+        }
     }
 }
 
@@ -295,6 +303,7 @@ impl App {
         target: &str,
         method: Method,
     ) -> Option<(Reply, Option<Scope>)> {
+        ResponseOptions::clear();
         let path = target.split('?').next().unwrap_or_default();
         if let Some(handler) =
             self.server_fns.get(&(path, method.clone())).copied()
@@ -314,13 +323,30 @@ impl App {
             let response =
                 exec::drive(Some(&scope.owner), handler(req), || {})?;
             let (parts, body) = response.into_parts();
-            let chunks = body
-                .into_data_stream()
-                .filter_map(|chunk| ready(chunk.ok()));
+            let mut chunks = body.into_data_stream();
+            // A body that is one ready chunk needs no stream at all.
+            let mut ready_chunks = Vec::new();
+            let ended = scope.owner.with(|| {
+                loop {
+                    match chunks.next().now_or_never() {
+                        Some(Some(chunk)) => ready_chunks.extend(chunk.ok()),
+                        Some(None) => break true,
+                        None => break false,
+                    }
+                }
+            });
+            let body = if ended && ready_chunks.len() <= 1 {
+                Body::Full(ready_chunks.pop().unwrap_or_default())
+            } else {
+                let rest = chunks.filter_map(|chunk| ready(chunk.ok()));
+                Body::Stream(Box::pin(
+                    futures::stream::iter(ready_chunks).chain(rest),
+                ))
+            };
             let reply = Reply {
                 status: parts.status,
                 headers: parts.headers,
-                body: Body::Stream(Box::pin(chunks)),
+                body,
             };
             return Some((reply, Some(scope)));
         }
@@ -407,6 +433,9 @@ fn deliver(mut reply: Reply, scope: Option<Scope>, out: &mut dyn Output) {
     let body = std::mem::replace(&mut reply.body, Body::Full(Bytes::new()));
     let mut stream = match body {
         Body::Full(bytes) => {
+            if scope.is_some() {
+                ResponseOptions::apply(&mut reply);
+            }
             out.start(reply.status, &reply.headers);
             out.write(&bytes);
             out.end();
@@ -414,7 +443,42 @@ fn deliver(mut reply: Reply, scope: Option<Scope>, out: &mut dyn Output) {
         }
         Body::Stream(stream) => stream,
     };
-    let buffer = RefCell::new(Vec::new());
+    // Take whatever the stream has without waiting. A body that ends here
+    // skips the executor, and a single chunk is written without a copy.
+    let mut only = None;
+    let mut ready = Vec::new();
+    let mut take_ready = || loop {
+        match stream.next().now_or_never() {
+            Some(Some(chunk)) if only.is_none() && ready.is_empty() => {
+                only = Some(chunk);
+            }
+            Some(Some(chunk)) => {
+                if let Some(first) = only.take() {
+                    ready.extend_from_slice(&first);
+                }
+                ready.extend_from_slice(&chunk);
+            }
+            Some(None) => break true,
+            None => break false,
+        }
+    };
+    let ended = match &scope {
+        Some(scope) => scope.owner.with(take_ready),
+        None => take_ready(),
+    };
+    if ended {
+        if scope.is_some() {
+            ResponseOptions::apply(&mut reply);
+        }
+        out.start(reply.status, &reply.headers);
+        out.write(only.as_deref().unwrap_or(&ready));
+        out.end();
+        return;
+    }
+    if let Some(first) = only {
+        ready.extend_from_slice(&first);
+    }
+    let buffer = RefCell::new(ready);
     let reply = RefCell::new(reply);
     let out = RefCell::new(out);
     let flush = |force: bool| {
@@ -425,8 +489,8 @@ fn deliver(mut reply: Reply, scope: Option<Scope>, out: &mut dyn Output) {
         }
         if !out.started() {
             let mut reply = reply.borrow_mut();
-            if let Some(scope) = &scope {
-                scope.options.apply(&mut reply);
+            if scope.is_some() {
+                ResponseOptions::apply(&mut reply);
             }
             out.start(reply.status, &reply.headers);
         }
