@@ -64,3 +64,33 @@ request: 44% rendering through `NestedRoutesView` (async route building,
 memos), 29% building the view (12% is `url::Url::parse` of the request URL
 against a constant base, redone every request), 18% dropping the reactive
 owner. All of it is inside `leptos_router` 0.8.17, not the adapter.
+
+## Round 4: host I/O, streaming and response options
+
+Same setup (Wasmtime 50.0.0, oha, 64 connections, 5 s warmup, 10 s runs,
+server CPUs 0-3, client CPUs 4-7), three stacks interleaved in one run.
+req/s / p50 ms / p99 ms, median of 3.
+
+| Stack | Plaintext | JSON | Path param | SSR `/` | SSR `/cached` |
+|---|---:|---:|---:|---:|---:|
+| Bare component | 111,177 / 0.56 / 1.18 | 110,829 / 0.56 / 1.17 | 111,040 / 0.56 / 1.14 | - | - |
+| Lean, this round | 98,202 / 0.64 / 1.31 | 98,787 / 0.64 / 1.29 | 108,234 / 0.58 / 1.20 | 60,536 / 1.04 / 2.21 | 108,210 / 0.58 / 1.19 |
+| Lean, previous round | 106,969 / 0.59 / 1.15 | 104,917 / 0.60 / 1.21 | 110,630 / 0.57 / 1.19 | 63,485 / 0.99 / 2.04 | 109,225 / 0.57 / 1.19 |
+
+Peak RSS: lean 30-34 MiB, bare 25-26 MiB. Server functions and SSR are 5-8%
+below the previous round on the median; individual runs overlap (plaintext
+97-103k vs 101-108k). Those two paths now create a per-request scope for
+`ResponseOptions` and go through the streaming body path.
+
+Host calls for one warm request:
+
+| Path | Calls | Extra over the 9 of the fast path |
+|---|---:|---|
+| `/plain`, `/json`, `/users/12345`, `/` | 9 | none |
+| `/sleep` (server function awaiting a 20 ms timer) | 11 | `subscribe-duration`, `poll` |
+| `/slow` (`<Suspense>` awaiting a 50 ms timer) | 12 | `subscribe-duration`, `poll`, second `blocking-write-and-flush` |
+
+`/slow` arrived as two chunks 42 ms apart (136 bytes with the fallback, then
+43 bytes). `/fetch` returned the body of a local HTTP server through
+`outgoing-handler`. `/old` answered 302 with `location: /`; `/teapot`
+answered 418 with two `set-cookie` headers.
