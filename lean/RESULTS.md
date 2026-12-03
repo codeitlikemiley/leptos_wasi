@@ -94,3 +94,48 @@ Host calls for one warm request:
 43 bytes). `/fetch` returned the body of a local HTTP server through
 `outgoing-handler`. `/old` answered 302 with `location: /`; `/teapot`
 answered 418 with two `set-cookie` headers.
+
+## Round 5: patched `leptos_router` server render path
+
+`vendor/leptos_router` is `leptos_router` 0.8.17 with two server-only changes,
+wired in through `[patch.crates-io]`:
+
+- `RequestUrl::parse` splits plain origin-form targets (`/path?query`) itself
+  and only falls back to the `url` crate when a byte would need normalising or
+  decoding.
+- Nested routes render through `server_nested_route`, which provides the route
+  params and matched path as plain data (`ServerRoute`) instead of building two
+  memos, a URL signal copy and a boxed loader future per route level. Hooks
+  build a memo only when a component asks for one.
+
+Same setup as the earlier rounds (Wasmtime 50.0.0, precompiled P2 component,
+`-O opt-level=2 -C cache=y --max-instance-reuse-count 20000
+-S http-outgoing-body-buffer-chunks=64`, oha, 64 connections, 5 s warmup, 10 s
+runs, server CPUs 0-3, client CPUs 4-7). Median of 3 runs, req/s / p50 / p99,
+both builds measured in the same run:
+
+| Endpoint | Patched router | Stock router |
+|---|---:|---:|
+| SSR `/` | 69,768 / 0.90 / 1.88 ms | 56,240 / 1.11 / 2.36 ms |
+| Plaintext | 100,490 / 0.63 / 1.25 ms | 97,611 / 0.64 / 1.31 ms |
+| SSR `/cached` | 104,852 / 0.59 / 1.25 ms | 110,448 / 0.57 / 1.16 ms |
+
+Peak RSS was 30-35 MiB for both. Host calls are unchanged (9 on `/`).
+Plaintext and `/cached` do not touch the router; their differences are
+run-to-run spread.
+
+Native per-request SSR cost (`cargo test --release ssr_cost -- --ignored`):
+
+| Variant | Stock | URL fast path | + server route path |
+|---|---:|---:|---:|
+| Routed `/` | 10,928 ns | 9,893 ns | 7,817 ns |
+| Routed `/?a=1` | 11,547 ns | 10,591 ns | 8,092 ns |
+| No router `/` | 938 ns | 945 ns | 935 ns |
+
+The rest of the routed cost is spread over reactive owner creation and
+teardown, allocation, and the `Suspend`/`OwnedView` wrappers around each
+outlet; no single item is above 7% of the profile.
+
+Checks: the router's own 54 tests plus a parser equivalence test pass, and
+`nested_route_sees_params_query_and_matched_path` passes against both the
+stock and the patched router.

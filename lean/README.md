@@ -56,3 +56,11 @@ wasmtime serve -S cli=y --max-instance-reuse-count 20000 \
 ```
 
 Results are in `RESULTS.md`.
+
+## Patched router
+
+`vendor/leptos_router` is `leptos_router` 0.8.17 with a cheaper server render
+path (plain URL fast path, no per-route memos or loader futures during SSR).
+The workspace uses it through `[patch.crates-io]`; an application that depends
+on this crate needs the same patch entry to get the routed-SSR gain. See
+`RESULTS.md`, round 5.

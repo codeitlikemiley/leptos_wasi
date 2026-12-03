@@ -4,7 +4,8 @@
 use super::*;
 use futures::stream;
 use leptos_router::{
-    components::{Route, Router, Routes},
+    components::{A, Outlet, ParentRoute, Route, Router, Routes},
+    hooks::{use_matched, use_params_map, use_query_map},
     path,
 };
 use server_fn::codec::{GetUrl, PostUrl};
@@ -134,6 +135,32 @@ fn Old() -> impl IntoView {
     view! { <p>"moved"</p> }
 }
 
+#[component]
+fn Team() -> impl IntoView {
+    let params = use_params_map();
+    let matched = use_matched();
+    view! {
+        <section>
+            {move || params.read().get("team")} "@" {move || matched.get()} "|"
+            <Outlet />
+        </section>
+    }
+}
+
+#[component]
+fn Member() -> impl IntoView {
+    let params = use_params_map();
+    let query = use_query_map();
+    let matched = use_matched();
+    view! {
+        <p>
+            {move || params.read().get("team")} "/" {move || params.read().get("id")} "?"
+            {move || query.read().get("tab")} "@" {move || matched.get()}
+        </p>
+        <A href="edit">"edit"</A>
+    }
+}
+
 fn shell() -> impl IntoView {
     view! {
         <Router>
@@ -141,6 +168,9 @@ fn shell() -> impl IntoView {
                 <Route path=path!("") view=|| view! { <h1>"home"</h1> } />
                 <Route path=path!("teapot") view=Teapot />
                 <Route path=path!("old") view=Old />
+                <ParentRoute path=path!("teams/:team") view=Team>
+                    <Route path=path!("members/:id") view=Member />
+                </ParentRoute>
             </Routes>
         </Router>
     }
@@ -172,6 +202,19 @@ fn call(app: &App, method: Method, target: &str, request: &Fake) -> Recorded {
 
 fn get(app: &App, target: &str) -> Recorded {
     call(app, Method::GET, target, &Fake::new(""))
+}
+
+#[test]
+fn nested_route_sees_params_query_and_matched_path() {
+    let out = get(&app(), "/teams/red/members/7?tab=open");
+    assert_eq!(out.status(), StatusCode::OK);
+    let text = out.text().replace("<!>", "");
+    assert!(text.contains("red@/teams/red|"), "{text}");
+    assert!(text.contains("red/7?open@/teams/red/members/7"), "{text}");
+    assert!(
+        text.contains("href=\"/teams/red/members/7/edit\""),
+        "{text}"
+    );
 }
 
 #[test]
@@ -343,4 +386,29 @@ fn stream_is_flushed_when_it_has_to_wait() {
         .collect();
     assert_eq!(writes, ["early", "late"]);
     assert!(out.0.ended);
+}
+
+/// Not a test: prints native time per uncached SSR request.
+/// `cargo test --release -p leptos-wasi-lean -- --ignored --nocapture ssr_cost`
+#[test]
+#[ignore]
+fn ssr_cost() {
+    const ROUNDS: u32 = 200_000;
+    let routed = app();
+    let bare = App::new().ssr(|| view! { <h1>"home"</h1> });
+    for (name, app, target) in [
+        ("routed /", &routed, "/"),
+        ("routed /?a=1", &routed, "/?a=1"),
+        ("no router /", &bare, "/"),
+    ] {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                std::hint::black_box(get(app, target));
+            }
+            best = best.min(start.elapsed().as_nanos() as f64 / ROUNDS as f64);
+        }
+        println!("{name}: {best:.0} ns/request");
+    }
 }
