@@ -181,3 +181,25 @@ runs. `/cached` reads 5-8% lower in both runs although its code path is the
 same as in round 3 apart from clearing an empty thread-local; this is not
 explained. Peak RSS was 30-34 MiB for the lean builds and 25 MiB for the bare
 component.
+
+## Wasmtime `Config` sweep (round 3 build)
+
+Same setup as before; each row adds flags to the baseline
+(`-O opt-level=2 -C cache=y --max-instance-reuse-count 20000
+-S http-outgoing-body-buffer-chunks=64`). Median of 3 runs, req/s; RSS in MiB.
+`wasmtime serve` already runs 4 worker threads when pinned to 4 CPUs.
+
+| Config | Plaintext | SSR `/` | Peak RSS |
+|---|---:|---:|---:|
+| Baseline | 100,800 | 62,353 | 31-33 |
+| `pooling-allocator=y` | 101,997 | 64,041 | 30 |
+| Pooling + keep 64 MiB memory, 1 MiB tables and stacks resident, 1000 warm slots | 96,182 | 64,668 | 63-65 |
+| `memory-reservation=8G`, `memory-guard-size=4G`, `memory-may-move=n` | 99,864 | 59,530 | 30-32 |
+| `-C inlining=y` | 99,978 | 53,676 | 32 |
+| All of the above | 103,931 | 55,265 | 55-63 |
+| Baseline with 8 worker threads on 4 CPUs | 90,308 | 58,605 | 32 |
+
+Run-to-run spread is about ±5%. No setting gives a gain outside that spread;
+`inlining=y` and oversubscribed threads are clearly slower on SSR. With
+instances reused 20000 times, instantiation and memory setup are rare, so the
+memory options have little to act on.
