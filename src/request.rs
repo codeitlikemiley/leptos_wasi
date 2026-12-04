@@ -68,6 +68,8 @@ impl Held {
 
 struct Current {
     held: Held,
+    inline_headers: Option<&'static [u8]>,
+    inline_body: Option<&'static [u8]>,
     headers: Option<HeaderMap>,
 }
 
@@ -77,8 +79,20 @@ thread_local! {
 
 /// Makes `held` the current request until [`end`].
 pub(crate) fn begin(held: Held) {
+    begin_direct(held, None, None);
+}
+
+/// Makes `held` the current request with optional mailbox-inlined raw
+/// headers and body until [`end`].
+pub(crate) fn begin_direct(
+    held: Held,
+    inline_headers: Option<&'static [u8]>,
+    inline_body: Option<&'static [u8]>,
+) {
     CURRENT.set(Some(Current {
         held,
+        inline_headers,
+        inline_body,
         headers: None,
     }));
 }
@@ -93,7 +107,10 @@ pub(crate) fn end() -> Option<Held> {
 pub fn with_headers<T>(f: impl FnOnce(&HeaderMap) -> T) -> T {
     let fetched = CURRENT.with_borrow(|current| match current {
         Some(current) if current.headers.is_none() => {
-            Some(current.held.source().headers())
+            Some(match current.inline_headers {
+                Some(raw) => parse_raw_headers(raw),
+                None => current.held.source().headers(),
+            })
         }
         _ => None,
     });
@@ -127,9 +144,10 @@ pub fn request_header(name: impl header::AsHeaderName) -> Option<HeaderValue> {
 }
 
 /// Whether the request has header `name` (lowercase). Uses the fetched
-/// headers if present, or else asks the host for this one name only.
+/// headers if present, scans inline mailbox headers if available, or else
+/// asks the host for this one name only.
 #[cfg_attr(
-    not(feature = "islands-router"),
+    not(any(test, feature = "islands-router")),
     expect(dead_code, reason = "only the islands router asks for one header")
 )]
 pub(crate) fn has_header(name: &str) -> bool {
@@ -138,6 +156,10 @@ pub(crate) fn has_header(name: &str) -> bool {
             headers: Some(headers),
             ..
         }) => headers.contains_key(name),
+        Some(Current {
+            inline_headers: Some(raw),
+            ..
+        }) => raw_has_header(raw, name.as_bytes()),
         Some(current) => current.held.source().has_header(name),
         None => false,
     })
@@ -161,9 +183,59 @@ pub(crate) fn read_body(policy: BodyPolicy) -> Result<Bytes, Refused> {
         return Err(Refused::TooLarge);
     }
     CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_body: Some(body),
+            ..
+        }) => {
+            if body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
+            }
+            // Copy out of the shared mailbox buffer before returning: the
+            // host reuses it on the next request.
+            Ok(if body.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(body)
+            })
+        }
         Some(current) => current.held.source().body(policy),
         None => Ok(Bytes::new()),
     })
+}
+
+#[cfg_attr(
+    not(any(test, feature = "islands-router")),
+    expect(dead_code, reason = "only the islands router asks for one header")
+)]
+fn raw_has_header(raw: &[u8], name: &[u8]) -> bool {
+    raw.split(|byte| *byte == b'\n').any(|line| {
+        line.iter()
+            .position(|byte| *byte == b':')
+            .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(name))
+    })
+}
+
+fn parse_raw_headers(raw: &[u8]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        let start = value
+            .iter()
+            .position(|byte| *byte != b' ')
+            .unwrap_or(value.len());
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name),
+            HeaderValue::from_bytes(&value[start..]),
+        ) {
+            map.append(name, value);
+        }
+    }
+    map
 }
 
 /// The declared body length. Repeated headers must agree, and each value
@@ -189,4 +261,131 @@ pub(crate) fn content_length(
         }
     }
     Ok(declared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct PanicSource {
+        headers_calls: Cell<usize>,
+        has_header_calls: Cell<usize>,
+        body_calls: Cell<usize>,
+        fallback_headers: HeaderMap,
+        fallback_body: Bytes,
+    }
+
+    impl PanicSource {
+        fn new(fallback_headers: HeaderMap, fallback_body: Bytes) -> Rc<Self> {
+            Rc::new(Self {
+                headers_calls: Cell::new(0),
+                has_header_calls: Cell::new(0),
+                body_calls: Cell::new(0),
+                fallback_headers,
+                fallback_body,
+            })
+        }
+    }
+
+    impl Source for PanicSource {
+        fn headers(&self) -> HeaderMap {
+            self.headers_calls.set(self.headers_calls.get() + 1);
+            self.fallback_headers.clone()
+        }
+        fn has_header(&self, name: &str) -> bool {
+            self.has_header_calls.set(self.has_header_calls.get() + 1);
+            self.fallback_headers.contains_key(name)
+        }
+        fn body(&self, policy: BodyPolicy) -> Result<Bytes, Refused> {
+            self.body_calls.set(self.body_calls.get() + 1);
+            if self.fallback_body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
+            }
+            Ok(self.fallback_body.clone())
+        }
+    }
+
+    fn fake(source: &Rc<PanicSource>) -> Held {
+        let cloned = Rc::clone(source);
+        Held::Fake(cloned)
+    }
+
+    #[test]
+    fn inline_headers_and_body_skip_wasi_source() {
+        let source = PanicSource::new(HeaderMap::new(), Bytes::new());
+        let raw_headers: &'static [u8] =
+            b"Content-Type: application/x-www-form-urlencoded\r\nX-Repeat: one\r\nX-Repeat: two\r\nIslands-Router: true\r\nContent-Length: 4\r\n";
+        let raw_body: &'static [u8] = b"a=12";
+        begin_direct(fake(&source), Some(raw_headers), Some(raw_body));
+
+        // Zero-alloc scan does not trigger HeaderMap parsing or WASI calls.
+        assert!(has_header("islands-router"));
+        assert!(!has_header("missing"));
+        assert!(!headers_loaded());
+        assert_eq!(source.has_header_calls.get(), 0);
+        assert_eq!(source.headers_calls.get(), 0);
+
+        // Reading body checks Content-Length and copies out of the mailbox.
+        let body = read_body(BodyPolicy::default()).unwrap();
+        assert_eq!(body.as_ref(), b"a=12");
+        assert!(headers_loaded());
+        assert_eq!(source.headers_calls.get(), 0);
+        assert_eq!(source.body_calls.get(), 0);
+
+        // Repeated headers are preserved.
+        let repeats: Vec<_> = with_headers(|h| {
+            h.get_all("x-repeat")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        });
+        assert_eq!(repeats, vec!["one", "two"]);
+
+        // Policy limits still apply to inline bodies.
+        assert_eq!(
+            read_body(BodyPolicy {
+                max_bytes: 3,
+                timeout: None
+            }),
+            Err(Refused::TooLarge)
+        );
+        let _ = end();
+    }
+
+    #[test]
+    fn inline_body_rejects_bad_content_length_and_falls_back_independently() {
+        // Conflicting Content-Length is refused even with inline body.
+        let source = PanicSource::new(HeaderMap::new(), Bytes::new());
+        begin_direct(
+            fake(&source),
+            Some(b"content-length: 2\r\ncontent-length: 4\r\n"),
+            Some(b"hi"),
+        );
+        assert_eq!(read_body(BodyPolicy::default()), Err(Refused::BadLength));
+        let _ = end();
+
+        // Inline headers + WASI fallback body.
+        let source =
+            PanicSource::new(HeaderMap::new(), Bytes::from_static(b"large"));
+        begin_direct(fake(&source), Some(b"content-length: 5\r\n"), None);
+        assert_eq!(
+            read_body(BodyPolicy::default()).unwrap().as_ref(),
+            b"large"
+        );
+        assert_eq!(source.headers_calls.get(), 0);
+        assert_eq!(source.body_calls.get(), 1);
+        let _ = end();
+
+        // WASI fallback headers + inline body.
+        let mut fallback = HeaderMap::new();
+        fallback.insert(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+        let source = PanicSource::new(fallback, Bytes::new());
+        begin_direct(fake(&source), None, Some(b"ok"));
+        assert_eq!(read_body(BodyPolicy::default()).unwrap().as_ref(), b"ok");
+        assert_eq!(source.headers_calls.get(), 1);
+        assert_eq!(source.body_calls.get(), 0);
+        let _ = end();
+    }
 }

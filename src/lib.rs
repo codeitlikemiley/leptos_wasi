@@ -564,10 +564,14 @@ impl App {
 
     /// Handles one request.
     pub fn handle(&self, request: IncomingRequest, out: ResponseOutparam) {
-        if let Some((method, target)) = direct::take_request() {
-            request::begin(Held::Wasi(request));
+        if let Some(direct) = direct::take_request() {
+            request::begin_direct(
+                Held::Wasi(request),
+                direct.headers,
+                direct.body,
+            );
             let mut out = direct::Direct::new(Sink::new(out));
-            self.serve(target, method, &mut out);
+            self.serve(direct.target, direct.method, &mut out);
             exec::reset();
             out.finish();
             // The custom host releases the request; a drop would be a call.
