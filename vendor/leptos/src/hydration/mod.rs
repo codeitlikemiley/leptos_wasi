@@ -126,21 +126,36 @@ pub fn HydrationScripts(
     }
 
     let root = root.unwrap_or_default();
-    let (js_href, wasm_href, script_body) = cached_hydration_scripts(
-        &options,
-        islands,
-        islands_router,
-        &root,
-    );
     let nonce = crate::nonce::use_nonce();
     let modulepreload_crossorigin = nonce.as_ref().map(|_| "");
-    let external_src = EXTERNAL_SCRIPT_URL.get().copied();
-    let inline_body = if external_src.is_some() {
-        None
-    } else if use_context::<IslandsRouterNavigation>().is_some() {
-        Some(Oco::Borrowed(" "))
-    } else {
-        Some(script_body)
+    // Only the registered configuration is served externally; any other
+    // one keeps its script inline, so a page never loads another
+    // configuration's bootstrap.
+    let external = EXTERNAL_SCRIPT.get().filter(|external| {
+        external.key.matches(&options, islands, islands_router, &root)
+    });
+    let (js_href, wasm_href, external_src, inline_body) = match external {
+        Some(external) => (
+            Oco::Borrowed(external.js_href.as_str()),
+            Oco::Borrowed(external.wasm_href.as_str()),
+            Some(external.url.as_str()),
+            None,
+        ),
+        None => {
+            let (js_href, wasm_href, script_body) = cached_hydration_scripts(
+                &options,
+                islands,
+                islands_router,
+                &root,
+            );
+            let inline_body =
+                if use_context::<IslandsRouterNavigation>().is_some() {
+                    Oco::Borrowed(" ")
+                } else {
+                    script_body
+                };
+            (js_href, wasm_href, None, Some(inline_body))
+        }
     };
     view! {
         <link
@@ -164,17 +179,60 @@ pub fn HydrationScripts(
 }
 
 static FIRST_SCRIPTS: OnceLock<CachedScripts> = OnceLock::new();
-static EXTERNAL_SCRIPT_URL: OnceLock<&'static str> = OnceLock::new();
+static EXTERNAL_SCRIPT: OnceLock<ExternalScript> = OnceLock::new();
 
-/// Serve `<HydrationScripts>` as an external `<script type="module" src=url>`
-/// instead of inlining ~13 KB of static JS into every HTML `<head>`.
-pub fn set_external_hydration_script(url: &'static str) {
-    let _ = EXTERNAL_SCRIPT_URL.set(url);
+const EXTERNAL_SCRIPT_NAME: &str = "__leptos_hydration";
+
+/// The one `<HydrationScripts>` configuration served as an external file.
+struct ExternalScript {
+    key: ScriptKey,
+    js_href: String,
+    wasm_href: String,
+    /// `{root}/__leptos_hydration.{hash of body}.js`
+    url: String,
+    body: String,
 }
 
-/// Returns the cached hydration script body once `<HydrationScripts>` has run.
-pub fn external_hydration_script_body() -> Option<&'static str> {
-    FIRST_SCRIPTS.get().map(|c| c.script_body.as_str())
+/// Serves this `<HydrationScripts>` configuration as an external
+/// `<script type="module" src=..>` instead of inlining ~13 KB of static JS
+/// into every HTML `<head>`. Pass the same values as the component's props.
+///
+/// The URL is `{root}/__leptos_hydration.{hash}.js`, where the hash is of
+/// the script body, so the file can be cached forever: a new build that
+/// changes the body changes the URL. Serve it with
+/// [`external_hydration_script`].
+///
+/// One configuration per process: the first call wins, and a
+/// `<HydrationScripts>` with any other configuration stays inline.
+pub fn register_external_hydration_script(
+    options: &LeptosOptions,
+    islands: bool,
+    islands_router: bool,
+    root: &str,
+) {
+    EXTERNAL_SCRIPT.get_or_init(|| {
+        let (js_href, wasm_href, body) =
+            build_scripts(options, islands, islands_router, root);
+        // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+        let hash = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        ExternalScript {
+            key: ScriptKey::new(options, islands, islands_router, root),
+            js_href,
+            wasm_href,
+            url: format!("{root}/{EXTERNAL_SCRIPT_NAME}.{hash:016x}.js"),
+            body,
+        }
+    });
+}
+
+/// The body of the external hydration script, if `path` is its URL.
+pub fn external_hydration_script(path: &str) -> Option<&'static str> {
+    EXTERNAL_SCRIPT
+        .get()
+        .filter(|external| external.url == path)
+        .map(|external| external.body.as_str())
 }
 
 #[derive(PartialEq, Eq)]
@@ -186,6 +244,42 @@ struct ScriptKey {
     islands: bool,
     islands_router: bool,
     root: String,
+}
+
+impl ScriptKey {
+    fn new(
+        options: &LeptosOptions,
+        islands: bool,
+        islands_router: bool,
+        root: &str,
+    ) -> Self {
+        Self {
+            output_name: options.output_name.to_string(),
+            site_pkg_dir: options.site_pkg_dir.to_string(),
+            hash_file: options.hash_file.to_string(),
+            hash_files: options.hash_files,
+            islands,
+            islands_router,
+            root: root.to_string(),
+        }
+    }
+
+    fn matches(
+        &self,
+        options: &LeptosOptions,
+        islands: bool,
+        islands_router: bool,
+        root: &str,
+    ) -> bool {
+        self.islands == islands
+            && self.islands_router == islands_router
+            && self.hash_files == options.hash_files
+            && self.output_name == options.output_name.as_ref()
+            && self.site_pkg_dir == options.site_pkg_dir.as_ref()
+            && self.root == root
+            && (!options.hash_files
+                || self.hash_file == options.hash_file.as_ref())
+    }
 }
 
 struct CachedScripts {
@@ -270,29 +364,13 @@ fn cached_hydration_scripts(
         let (js_href, wasm_href, script_body) =
             build_scripts(options, islands, islands_router, root);
         CachedScripts {
-            key: ScriptKey {
-                output_name: options.output_name.to_string(),
-                site_pkg_dir: options.site_pkg_dir.to_string(),
-                hash_file: options.hash_file.to_string(),
-                hash_files: options.hash_files,
-                islands,
-                islands_router,
-                root: root.to_string(),
-            },
+            key: ScriptKey::new(options, islands, islands_router, root),
             js_href,
             wasm_href,
             script_body,
         }
     });
-    if first.key.islands == islands
-        && first.key.islands_router == islands_router
-        && first.key.hash_files == options.hash_files
-        && first.key.output_name == options.output_name.as_ref()
-        && first.key.site_pkg_dir == options.site_pkg_dir.as_ref()
-        && first.key.root == root
-        && (!options.hash_files
-            || first.key.hash_file == options.hash_file.as_ref())
-    {
+    if first.key.matches(options, islands, islands_router, root) {
         return (
             Oco::Borrowed(first.js_href.as_str()),
             Oco::Borrowed(first.wasm_href.as_str()),
@@ -304,14 +382,7 @@ fn cached_hydration_scripts(
         std::sync::Mutex::new(Vec::new());
     let mut others = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = others.iter().find(|entry| {
-        entry.key.islands == islands
-            && entry.key.islands_router == islands_router
-            && entry.key.hash_files == options.hash_files
-            && entry.key.output_name == options.output_name.as_ref()
-            && entry.key.site_pkg_dir == options.site_pkg_dir.as_ref()
-            && entry.key.root == root
-            && (!options.hash_files
-                || entry.key.hash_file == options.hash_file.as_ref())
+        entry.key.matches(options, islands, islands_router, root)
     }) {
         return (
             Oco::Counted(std::sync::Arc::clone(&hit.js_href)),
@@ -325,15 +396,7 @@ fn cached_hydration_scripts(
     let wasm_href: std::sync::Arc<str> = wasm_href.into();
     let script_body: std::sync::Arc<str> = script_body.into();
     others.push(CachedScriptsArc {
-        key: ScriptKey {
-            output_name: options.output_name.to_string(),
-            site_pkg_dir: options.site_pkg_dir.to_string(),
-            hash_file: options.hash_file.to_string(),
-            hash_files: options.hash_files,
-            islands,
-            islands_router,
-            root: root.to_string(),
-        },
+        key: ScriptKey::new(options, islands, islands_router, root),
         js_href: std::sync::Arc::clone(&js_href),
         wasm_href: std::sync::Arc::clone(&wasm_href),
         script_body: std::sync::Arc::clone(&script_body),

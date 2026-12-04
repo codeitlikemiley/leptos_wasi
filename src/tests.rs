@@ -950,6 +950,55 @@ fn csp_header_carries_the_page_nonce() {
     assert!(!cached.text().contains("nonce="), "{}", cached.text());
 }
 
+// The registration is process-wide, so this is the only test that makes one.
+#[cfg(feature = "external-hydration")]
+#[test]
+fn registered_hydration_scripts_are_external_and_others_stay_inline() {
+    fn options(name: &str) -> leptos::config::LeptosOptions {
+        leptos::config::LeptosOptions::builder()
+            .output_name(name)
+            .build()
+    }
+    let app = App::new()
+        .external_hydration_scripts(&options("ext"), Hydration::Full, "/base")
+        .ssr(|| {
+            view! {
+                <HydrationScripts options=options("ext") root="/base" />
+                <HydrationScripts options=options("other") />
+            }
+        });
+    let html = get(&app, "/").text();
+    let url = html
+        .split_once("src=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(url, _)| url.to_owned())
+        .expect("external script");
+    let hash = url
+        .strip_prefix("/base/__leptos_hydration.")
+        .and_then(|rest| rest.strip_suffix(".js"))
+        .expect(&url);
+    assert_eq!(hash.len(), 16, "{url}");
+    assert_eq!(html.matches(" src=").count(), 1, "{html}");
+    // Each bootstrap names its own files: only the other one is inline.
+    assert!(!html.contains("\"ext\""), "{html}");
+    assert!(html.contains("\"other\""), "{html}");
+
+    // Served without rendering the shell, so before any page as well.
+    let cold = App::new().ssr(|| -> () { panic!("rendered the shell") });
+    let script = get(&cold, &url);
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(
+        script.header(header::CACHE_CONTROL),
+        ["public, max-age=31536000, immutable"]
+    );
+    assert!(script.text().contains("\"/base\""), "{}", script.text());
+    assert!(script.text().contains("\"ext\""), "{}", script.text());
+
+    // Any other name, an older build's hash included, is not the script.
+    let stale = get(&app, "/base/__leptos_hydration.0000000000000000.js");
+    assert_eq!(stale.header(header::CACHE_CONTROL), Vec::<String>::new());
+}
+
 const SPLIT_MANIFEST: &str =
     r#"{"lazy_a": ["chunk_1", "chunk_2"], "lazy_b": ["chunk_2"]}"#;
 
