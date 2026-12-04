@@ -98,6 +98,9 @@ pub(crate) fn take_request() -> Option<(Method, &'static str)> {
         return None;
     }
     mailbox.state.set(0);
+    // The host copied the last reply before this request; holding it while
+    // the next one renders would double the peak memory.
+    LAST.with_borrow_mut(|(_, body)| *body = Bytes::new());
     let target_len = usize::try_from(mailbox.target_len.get())
         .ok()
         .filter(|len| *len <= TARGET_CAPACITY)?;
@@ -227,5 +230,6 @@ mod tests {
         request(0, b"/", 5000);
         assert_eq!(take_request(), None);
         assert_eq!(mailbox.state.get(), 0);
+        LAST.with_borrow(|(_, body)| assert!(body.is_empty(), "released"));
     }
 }
