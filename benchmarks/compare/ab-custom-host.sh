@@ -3,10 +3,13 @@
 # Usage: ./ab-custom-host.sh <base-host> <base-core.wasm> <cand-host> <cand-core.wasm> [rounds]
 # Prints round,side,endpoint,req/s. Run ./build.sh first for target/site.
 set -euo pipefail
+declare -A HOSTS=([base]=$(realpath "$1") [cand]=$(realpath "$3"))
+declare -A CORES=([base]=$(realpath "$2") [cand]=$(realpath "$4"))
 cd "$(dirname "$0")"
 OHA=${OHA:-oha}
 SITE=$PWD/target/site
-declare -A HOSTS=([base]=$1 [cand]=$3) CORES=([base]=$2 [cand]=$4)
+pid=
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null' EXIT
 ROUNDS=${5:-5}
 ADDR=127.0.0.1:18096
 FORM="Content-Type: application/x-www-form-urlencoded"
@@ -29,6 +32,6 @@ for round in $(seq "$ROUNDS"); do
     run "increment_count" POST /api/increment_count "current=41&operation_id=bench" "$FORM"
     run "hello (GET json)" GET /api/hello ""
     run "static counter.js" GET /pkg/counter.js ""
-    kill $pid; wait $pid 2>/dev/null || true
+    kill $pid; wait $pid 2>/dev/null || true; pid=
   done
 done
