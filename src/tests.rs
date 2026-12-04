@@ -1037,7 +1037,7 @@ fn registered_hydration_scripts_are_external_and_others_stay_inline() {
         .map(|(url, _)| url.to_owned())
         .expect("external script");
     let hash = url
-        .strip_prefix("https://example.test/café/__leptos_hydration.")
+        .strip_prefix("/caf%C3%A9/__leptos_hydration.")
         .and_then(|rest| rest.strip_suffix(".js"))
         .expect(&url);
     assert_eq!(hash.len(), 16, "{url}");
@@ -1047,11 +1047,11 @@ fn registered_hydration_scripts_are_external_and_others_stay_inline() {
     assert!(!html.contains("\"ext\""), "{html}");
     assert!(html.contains("\"other\""), "{html}");
 
-    // Served without rendering the shell, using the path the browser sends
-    // (origin dropped, non-ASCII percent-encoded), not the raw emitted URL.
-    let browser_path = format!("/caf%C3%A9/__leptos_hydration.{hash}.js");
+    // The `src` has no host, so whatever host `root` names, the browser asks
+    // the page's own origin, and sends the path exactly as emitted. Served
+    // without rendering the shell.
     let cold = App::new().ssr(|| -> () { panic!("rendered the shell") });
-    let script = get(&cold, &browser_path);
+    let script = get(&cold, &url);
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(
         script.header(header::CACHE_CONTROL),
@@ -1063,7 +1063,8 @@ fn registered_hydration_scripts_are_external_and_others_stay_inline() {
         script.text()
     );
     assert!(script.text().contains("\"ext\""), "{}", script.text());
-    assert!(leptos::hydration::external_hydration_script(&url).is_none());
+    let with_host = format!("{root}/__leptos_hydration.{hash}.js");
+    assert!(leptos::hydration::external_hydration_script(&with_host).is_none());
 
     // Any other name, an older build's hash included, is not the script.
     let stale = get(&app, "/caf%C3%A9/__leptos_hydration.0000000000000000.js");

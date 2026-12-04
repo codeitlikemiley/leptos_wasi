@@ -506,6 +506,12 @@ impl App {
     /// match the shell's `<HydrationScripts>` props (`root` is `""` when
     /// the prop is unset).
     ///
+    /// The script is always requested from the page's own origin, at the
+    /// path of `root`: a host in `root` (a CDN for the JS and wasm files)
+    /// does not apply to it. A `root` whose path cannot be matched
+    /// reliably (relative, or with `.` segments, a query or a fragment)
+    /// is not registered and stays inline.
+    ///
     /// One configuration per component instance: the first call wins, and
     /// a `<HydrationScripts>` with different props keeps its inline script.
     /// Needs `leptos` patched to `vendor/leptos`.

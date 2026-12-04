@@ -138,7 +138,7 @@ pub fn HydrationScripts(
         Some(external) => (
             Oco::Borrowed(external.js_href.as_str()),
             Oco::Borrowed(external.wasm_href.as_str()),
-            Some(external.url.as_str()),
+            Some(external.request_path.as_str()),
             None,
         ),
         None => {
@@ -188,9 +188,9 @@ struct ExternalScript {
     key: ScriptKey,
     js_href: String,
     wasm_href: String,
-    /// Emitted `<script src=...>`: `{root}/__leptos_hydration.{hash of body}.js`
-    url: String,
-    /// Browser-serialized HTTP request path matched by [`external_hydration_script`].
+    /// `{path of root}/__leptos_hydration.{hash of body}.js`, as a browser
+    /// serializes it: both the emitted `<script src=...>` and the request
+    /// path matched by [`external_hydration_script`].
     request_path: String,
     body: String,
 }
@@ -199,10 +199,15 @@ struct ExternalScript {
 /// `<script type="module" src=..>` instead of inlining ~13 KB of static JS
 /// into every HTML `<head>`. Pass the same values as the component's props.
 ///
-/// The URL is `{root}/__leptos_hydration.{hash}.js`, where the hash is of
-/// the script body, so the file can be cached forever: a new build that
-/// changes the body changes the URL. Serve it with
-/// [`external_hydration_script`].
+/// The URL is `{path}/__leptos_hydration.{hash}.js`, where `path` is the
+/// path of `root` and the hash is of the script body, so the file can be
+/// cached forever: a new build that changes the body changes the URL. Serve
+/// it with [`external_hydration_script`].
+///
+/// The `src` never names a host, so the script is always requested from the
+/// page's own origin, which is the app that serves it. A `root` on another
+/// host (a CDN for the JS and wasm files) still applies to those files, but
+/// that host need not know this script.
 ///
 /// One configuration per process: the first call wins, and a
 /// `<HydrationScripts>` with any other configuration — or with a `root`
@@ -229,7 +234,6 @@ pub fn register_external_hydration_script(
             key: ScriptKey::new(options, islands, islands_router, root),
             js_href,
             wasm_href,
-            url: format!("{root}/{filename}"),
             request_path: format!("{request_prefix}/{filename}"),
             body,
         }
