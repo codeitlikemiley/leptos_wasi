@@ -599,6 +599,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.root == 'true'
     name: Ten-minute soak / ${{ matrix.host }} / ${{ matrix.preview }}
+    # Ten minutes per lane times the matrix is the most expensive thing in
+    # this workflow, and its value is comparative: it answers "did this
+    # change cost performance", which most changes cannot. It runs on
+    # pushes to main (fresh baselines need continuous mainline data) and
+    # on pull requests only when labeled `soak` - the opt-in for work
+    # that is actually about speed.
+    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'soak')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:

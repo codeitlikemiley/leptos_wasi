@@ -7,6 +7,26 @@ isolate, speaking the standard Fetch API. No compatibility shim, no
 vendor crate: Netlify Edge is Deno, and Deno is WinterCG, so the export
 signature *is* the contract.
 
+## Why the wasm is embedded in the JavaScript
+
+The edge function is one self-contained JavaScript file: `embed-wasm.mjs`
+inlines the wasm bytes as base64 into the wasm-bindgen glue and
+instantiates synchronously. Both choices are deliberate. A runtime fetch
+of a `.wasm` binary depends on how the platform bundler treats binary
+assets, which is exactly the kind of behavior that differs between a
+local harness and production - and Netlify's bundler carries only
+JavaScript in the first place, so a separate `.wasm` binary cannot ship
+at all. Byte compilation is legal here: Netlify Edge is Deno, which
+places no restriction on `new WebAssembly.Module(bytes)` - unlike the
+Vercel isolate, where the same approach is forbidden outright (see the
+vercel-counter README). Synchronous
+instantiation registers the handler during initial evaluation, which is
+the edge-runtime contract - listeners that appear only after evaluation
+do not exist as far as the isolate is concerned. The production module
+shipped here is byte-for-byte the artifact validated inside the runtime.
+The bundle is gitignored as generated output: the documented build
+pipeline regenerates it before every deploy.
+
 ## How the edge targets differ
 
 - **Everything is wasm here.** Unlike the native-binary platforms, the
@@ -43,12 +63,18 @@ because Netlify Edge is Deno.
 # Hydration bundle + static assets into target/site
 cargo leptos build
 
-# The edge module itself: wasm with the output name baked in, then
-# wasm-bindgen glue for Deno
-LEPTOS_OUTPUT_NAME=netlify_counter cargo build \
-  --features ssr --target wasm32-unknown-unknown --profile wasm-release
+# The edge server module itself. cargo leptos build does not produce it:
+# it builds the browser hydration wasm and (for binary targets) a native
+# server, while the edge target is wasm with the ssr feature. The output
+# name comes from .cargo/config.toml - no inline env needed.
+cargo build --lib --features ssr \
+  --target wasm32-unknown-unknown --profile wasm-release
+
+# wasm-bindgen glue, then the self-contained edge bundle
 wasm-bindgen target/wasm32-unknown-unknown/wasm-release/netlify_counter.wasm \
-  --out-dir netlify/edge-functions/pkg --target deno
+  --out-dir netlify/edge-functions/pkg --target web
+node embed-wasm.mjs netlify/edge-functions/pkg netlify_counter netlify \
+  netlify/edge-functions/ssr.js
 ```
 
 ## Local validation

@@ -61,15 +61,34 @@ hydration bundle into `target/site`, the server binary embeds that
 directory at compile time through rust-embed, and the distroless runtime
 image carries one static binary.
 
+The example depends on the runtime crate by path, so the Docker build
+context is the **repository root**, not this directory:
+
 ```sh
-az containerapp up \
+# from the repository root
+docker build -f examples/azure-counter/Dockerfile -t <registry>.azurecr.io/azure-counter .
+docker push <registry>.azurecr.io/azure-counter
+```
+
+Ingress is explicit: without `--ingress` and `--target-port` the app is
+created with no HTTP endpoint at all. The connection string carries the
+account key, so it goes in as a **secret reference**, never a plain
+environment variable - plain values are readable by anyone with read
+access on the Container Apps template:
+
+```sh
+az containerapp create \
   --name azure-counter \
   --resource-group <group> \
   --environment <env> \
-  --source . \
-  --env-vars AZURE_STORAGE_CONNECTION_STRING='<real connection string>'
+  --image <registry>.azurecr.io/azure-counter \
+  --ingress external --target-port 8080 \
+  --secrets storage-conn='<real connection string>' \
+  --env-vars AZURE_STORAGE_CONNECTION_STRING=secretref:storage-conn
 ```
 
-Container Apps injects `PORT`; the binary reads it. The real connection
-string uses the cloud endpoints - no `TableEndpoint` override - and the
-signing code handles the host-style canonicalization automatically.
+The binary listens on `PORT` with 8080 as the fallback; Container Apps
+does not inject `PORT`, so the target port above matches the fallback.
+The real connection string uses the cloud endpoints - no `TableEndpoint`
+override - and the signing code handles the host-style canonicalization
+automatically.

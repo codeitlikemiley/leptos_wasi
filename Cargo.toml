@@ -52,7 +52,7 @@ tracing = { version = "0.1.44", optional = true }
 worker = { version = "0.9", default-features = false, features = ["http"], optional = true }
 lambda_http = { version = "1.3", optional = true }
 hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
-hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"], optional = true }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "tokio"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "time", "signal"], optional = true }
 # The WinterCG edge deps compile on every target even though they only run
 # on wasm32 - that is what lets host CI typecheck the adapter, the same

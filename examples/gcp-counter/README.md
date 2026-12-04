@@ -47,7 +47,6 @@ Then in another terminal:
 cargo leptos build
 GOOGLE_CLOUD_PROJECT=test-project \
 FIRESTORE_EMULATOR_HOST=127.0.0.1:8680 \
-LEPTOS_OUTPUT_NAME=gcp_counter \
 ./target/debug/gcp-counter
 ```
 
@@ -64,8 +63,15 @@ the builder stage runs `cargo leptos build` (hydration bundle into
 `target/site`) before compiling the release binary that embeds it, and
 the runtime stage is distroless - no shell, one binary, nothing else.
 
+The example depends on the runtime crate by path, so the Docker build
+context is the **repository root**, not this directory:
+
 ```sh
-gcloud run deploy gcp-counter --source . \
+# from the repository root
+docker build -f examples/gcp-counter/Dockerfile -t gcr.io/<project>/gcp-counter .
+docker push gcr.io/<project>/gcp-counter
+gcloud run deploy gcp-counter \
+  --image gcr.io/<project>/gcp-counter \
   --region asia-southeast1 --allow-unauthenticated \
   --set-env-vars GOOGLE_CLOUD_PROJECT=<your-project-id>
 ```

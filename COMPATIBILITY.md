@@ -2,9 +2,12 @@
 
 Two contracts are in force. They are not the same tuple.
 
-The package version is `leptos-wasi-runtime` 0.5.0, the first release
-carrying the Cloudflare Workers adapter. crates.io 0.4.2 (2026-08-05)
-predates it and still declares `wasip3` 0.7.0.
+The package version is `leptos-wasi-runtime` 0.5.5. The 0.5.x series
+carries the deployment adapter families: `workers` (Cloudflare) in 0.5.0,
+`aws` (Lambda) in 0.5.1, `serve` (containers: Cloud Run, Azure Container
+Apps) in 0.5.2, and `edge` (WinterCG isolates: Netlify Edge, Vercel Edge)
+in 0.5.4. crates.io 0.4.2 (2026-08-05) predates the series and still
+declares `wasip3` 0.7.0.
 
 ## Library pins on this revision
 

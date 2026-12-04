@@ -108,6 +108,12 @@ impl TableEndpoint {
             .header("authorization", authorization)
             .header("x-ms-date", &date)
             .header("x-ms-version", "2019-02-02")
+            // The OData version headers are part of the Table service
+            // request contract on every operation, independent of the
+            // accept negotiation. Emulators accept their absence; the
+            // hosted service is documented to require them.
+            .header("dataserviceversion", "3.0")
+            .header("maxdataserviceversion", "3.0;NetFx")
             .header("accept", "application/json;odata=nometadata");
         for (name, value) in extra {
             request = request.header(*name, *value);
@@ -154,15 +160,24 @@ pub async fn read(endpoint: &TableEndpoint, table: &str, partition: &str, row: &
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
+    // Error statuses before anything header-shaped: a failed read carries
+    // no ETag, so extracting it first would report a missing ETag where
+    // the real failure is the service's status.
+    if !response.status().is_success() {
+        return Err(format!("table read failed with {}", response.status()));
+    }
     let etag = response
         .headers()
         .get("etag")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("*")
-        .to_owned();
-    if !response.status().is_success() {
-        return Err(format!("table read failed with {}", response.status()));
-    }
+        .map(str::to_owned);
+    let Some(etag) = etag else {
+        // A successful read without an ETag violates the service contract.
+        // Falling back to `*` would make the guarded write unconditional,
+        // silently dropping the optimistic concurrency - the one property
+        // the retry loop exists for.
+        return Err("table read returned no ETag".to_string());
+    };
     let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
     let count = body.get("cnt").and_then(|value| value.as_i64()).unwrap_or(0) as i32;
     Ok(Some((count, etag)))

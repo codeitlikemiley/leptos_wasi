@@ -1,9 +1,9 @@
-# The publish directory carries exactly what the hydration pipeline emits:
-# the CDN answers /pkg/* before the edge function is consulted.
-[publish]
-publish = "target/site"
-
 [build]
+# The publish directory carries exactly what the hydration pipeline emits:
+# the CDN answers /pkg/* before the edge function is consulted. It belongs
+# in [build]: a top-level [publish] table is not part of the schema, so
+# Netlify silently ignored it.
+publish = "target/site"
 # wasm-bindgen output is committed-adjacent build product; the deploy docs
 # in the example README run the full pipeline.
 command = "echo artifacts prebuilt"
