@@ -683,6 +683,61 @@ fn modes_shell() -> impl IntoView {
     }
 }
 
+/// Reads the location first in a scope that is gone before the render.
+#[component]
+fn ScopedLocation() -> impl IntoView {
+    use leptos_router::hooks::use_location;
+    let scope = Owner::new();
+    let _first = scope.with(use_location);
+    drop(scope);
+    let pathname = use_location().pathname;
+    view! { <p>{move || pathname.get()}</p> }
+}
+
+#[test]
+fn location_outlives_the_scope_that_first_read_it() {
+    let app = App::new().ssr(|| view! { <Router><ScopedLocation /></Router> });
+    let text = get(&app, "/here").text();
+    assert!(text.contains("<p>/here</p>"), "{text}");
+}
+
+/// A link whose target is only known once a resource has loaded.
+#[component]
+fn LateLink() -> impl IntoView {
+    let user = Resource::new(
+        || (),
+        |()| async {
+            YieldOnce(false).await;
+            42
+        },
+    );
+    let href = move || {
+        user.get()
+            .map_or_else(|| "/".to_owned(), |id| format!("/users/{id}"))
+    };
+    view! {
+        <Suspense fallback=|| "loading">
+            <A href=href>"profile"</A>
+        </Suspense>
+    }
+}
+
+#[test]
+fn link_to_a_pending_resource_renders_the_loaded_target() {
+    use leptos_router::SsrMode;
+    let app = App::new().ssr(|| {
+        view! {
+            <Router>
+                <Routes fallback=|| "Not found">
+                    <Route path=path!("") view=LateLink ssr=SsrMode::Async />
+                </Routes>
+            </Router>
+        }
+    });
+    let text = get(&app, "/").text();
+    assert!(text.contains("href=\"/users/42\""), "{text}");
+}
+
 fn is_out_of_order(text: &str) -> bool {
     let fallback = text.find("loading");
     let template = text.find("<template");

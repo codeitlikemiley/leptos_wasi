@@ -1,10 +1,6 @@
-use crate::components::RouterContext;
-#[cfg(not(feature = "ssr"))]
-use crate::hooks::use_resolved_path;
+use crate::{components::RouterContext, hooks::use_resolved_path};
 use leptos::{children::Children, oco::Oco, prelude::*};
-#[cfg(not(feature = "ssr"))]
-use reactive_graph::computed::ArcMemo;
-use reactive_graph::owner::use_context;
+use reactive_graph::{computed::ArcMemo, owner::use_context};
 use std::{borrow::Cow, rc::Rc};
 
 /// Describes a value that is either a static or a reactive URL, i.e.,
@@ -13,12 +9,23 @@ pub trait ToHref {
     /// Converts the (static or reactive) URL into a function that can be called to
     /// return the URL.
     fn to_href(&self) -> Box<dyn Fn() -> String + '_>;
+
+    /// Whether the URL is a fixed string, so that it never has to be read
+    /// again after the link is created.
+    #[doc(hidden)]
+    fn is_static(&self) -> bool {
+        false
+    }
 }
 
 impl ToHref for &str {
     fn to_href(&self) -> Box<dyn Fn() -> String> {
         let s = self.to_string();
         Box::new(move || s.clone())
+    }
+
+    fn is_static(&self) -> bool {
+        true
     }
 }
 
@@ -27,12 +34,20 @@ impl ToHref for String {
         let s = self.clone();
         Box::new(move || s.clone())
     }
+
+    fn is_static(&self) -> bool {
+        true
+    }
 }
 
 impl ToHref for Cow<'_, str> {
     fn to_href(&self) -> Box<dyn Fn() -> String + '_> {
         let s = self.to_string();
         Box::new(move || s.clone())
+    }
+
+    fn is_static(&self) -> bool {
+        true
     }
 }
 
@@ -41,12 +56,20 @@ impl ToHref for Oco<'_, str> {
         let s = self.to_string();
         Box::new(move || s.clone())
     }
+
+    fn is_static(&self) -> bool {
+        true
+    }
 }
 
 impl ToHref for Rc<str> {
     fn to_href(&self) -> Box<dyn Fn() -> String + '_> {
         let s = self.to_string();
         Box::new(move || s.clone())
+    }
+
+    fn is_static(&self) -> bool {
+        true
     }
 }
 
@@ -126,37 +149,64 @@ where
 {
     #[cfg(feature = "ssr")]
     {
+        /// A fixed target is resolved once, without a memo. A reactive one
+        /// is read when the attributes render, so a link inside
+        /// `<Suspense>` gets the target its resources load.
+        #[derive(Clone)]
+        enum Target {
+            Fixed(String),
+            Reactive(ArcMemo<String>),
+        }
+
+        impl Target {
+            fn get(&self) -> String {
+                match self {
+                    Self::Fixed(path) => path.clone(),
+                    Self::Reactive(path) => path.get(),
+                }
+            }
+        }
+
         let router = use_context::<RouterContext>()
             .expect("tried to use <A/> outside a <Router/>.");
-        let raw_href = href.to_href()();
-        let resolved = if raw_href.starts_with('/') {
-            raw_href
+        let href = if href.is_static() {
+            let raw_href = href.to_href()();
+            Target::Fixed(if raw_href.starts_with('/') {
+                raw_href
+            } else {
+                let matched = use_context::<crate::hooks::ServerRoute>()
+                    .map(|r| r.matched.to_string())
+                    .or_else(|| {
+                        use_context::<crate::hooks::Matched>()
+                            .map(|m| m.0.get())
+                    });
+                router
+                    .resolve_path(&raw_href, matched.as_deref())
+                    .into_owned()
+            })
         } else {
-            let matched = use_context::<crate::hooks::ServerRoute>()
-                .map(|r| r.matched.to_string())
-                .or_else(|| {
-                    use_context::<crate::hooks::Matched>().map(|m| m.0.get())
-                });
-            router
-                .resolve_path(&raw_href, matched.as_deref())
-                .into_owned()
+            Target::Reactive(use_resolved_path(move || href.to_href()()))
         };
         let is_active = {
-            let path = normalize_path(&resolved);
-            let current = router.current_url.read_untracked();
-            let loc = current.path();
-            if exact {
-                loc == path
-            } else {
-                is_active_for(&path, loc, strict_trailing_slash)
+            let href = href.clone();
+            let current_url = router.current_url;
+            move || {
+                let path = normalize_path(&href.get());
+                current_url.with(|loc| {
+                    let loc = loc.path();
+                    if exact {
+                        loc == path
+                    } else {
+                        is_active_for(&path, loc, strict_trailing_slash)
+                    }
+                })
             }
         };
-        let aria_current = if is_active { Some("page") } else { None };
         view! {
             <a
-                href=resolved
+                href=move || href.get()
                 target=target
-                aria-current=aria_current
+                aria-current=move || if is_active() { Some("page") } else { None }
                 data-noscroll=!scroll
             >
                 {children()}

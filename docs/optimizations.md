@@ -155,8 +155,9 @@ comparison app:
   about +47.0%, islands-router nav +35.8%.
 - **Lighter SSR router** (`vendor/leptos_router` builds `Location` and
   `State` lazily via `OnceLock` in `RouterContext` on SSR, skips the no-op
-  redirect hook, and resolves `<A>` statically on SSR without an `ArcMemo`
-  per link): 1-CPU A/B on top of external `HydrationScripts`: counter +8.7%,
+  redirect hook, and resolves an `<A>` whose `href` is a fixed string once
+  on SSR, without an `ArcMemo` per link; a closure `href` is still read
+  when the attributes render): 1-CPU A/B on top of external `HydrationScripts`: counter +8.7%,
   about +16.6%, islands-router nav +16.2%.
 
 Combined custom host A/B against post-PR #60 `ultra`, median of 5 rounds,
