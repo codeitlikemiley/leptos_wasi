@@ -9,7 +9,9 @@ cd "$(dirname "$0")"
 OHA=${OHA:-oha}
 SITE=$PWD/target/site
 pid=
-trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null' EXIT
+stop() { [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; }
+trap stop EXIT
+trap 'exit 130' INT TERM
 ROUNDS=${5:-5}
 ADDR=127.0.0.1:18096
 FORM="Content-Type: application/x-www-form-urlencoded"
