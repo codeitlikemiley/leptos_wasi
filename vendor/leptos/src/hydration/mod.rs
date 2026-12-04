@@ -294,6 +294,11 @@ pub fn external_hydration_request_prefix(root: &str) -> Option<String> {
     if path_prefix.split('/').any(|seg| seg == "." || seg == "..") {
         return None;
     }
+    // The prefix is emitted without a host, and a `src` that starts with
+    // `//` names a host, not a path on the page's origin.
+    if path_prefix == "/" || path_prefix.starts_with("//") {
+        return None;
+    }
 
     Some(percent_encode_path(path_prefix))
 }
