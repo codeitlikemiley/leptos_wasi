@@ -188,8 +188,10 @@ struct ExternalScript {
     key: ScriptKey,
     js_href: String,
     wasm_href: String,
-    /// `{root}/__leptos_hydration.{hash of body}.js`
+    /// Emitted `<script src=...>`: `{root}/__leptos_hydration.{hash of body}.js`
     url: String,
+    /// Browser-serialized HTTP request path matched by [`external_hydration_script`].
+    request_path: String,
     body: String,
 }
 
@@ -203,13 +205,18 @@ struct ExternalScript {
 /// [`external_hydration_script`].
 ///
 /// One configuration per process: the first call wins, and a
-/// `<HydrationScripts>` with any other configuration stays inline.
+/// `<HydrationScripts>` with any other configuration — or with a `root`
+/// whose request path cannot be matched reliably by the adapter — stays
+/// inline.
 pub fn register_external_hydration_script(
     options: &LeptosOptions,
     islands: bool,
     islands_router: bool,
     root: &str,
 ) {
+    let Some(request_prefix) = external_hydration_request_prefix(root) else {
+        return;
+    };
     EXTERNAL_SCRIPT.get_or_init(|| {
         let (js_href, wasm_href, body) =
             build_scripts(options, islands, islands_router, root);
@@ -217,22 +224,123 @@ pub fn register_external_hydration_script(
         let hash = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
             (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
+        let filename = format!("{EXTERNAL_SCRIPT_NAME}.{hash:016x}.js");
         ExternalScript {
             key: ScriptKey::new(options, islands, islands_router, root),
             js_href,
             wasm_href,
-            url: format!("{root}/{EXTERNAL_SCRIPT_NAME}.{hash:016x}.js"),
+            url: format!("{root}/{filename}"),
+            request_path: format!("{request_prefix}/{filename}"),
             body,
         }
     });
 }
 
-/// The body of the external hydration script, if `path` is its URL.
+/// The body of the external hydration script, if `path` is its
+/// browser-serialized request path.
 pub fn external_hydration_script(path: &str) -> Option<&'static str> {
     EXTERNAL_SCRIPT
         .get()
-        .filter(|external| external.url == path)
+        .filter(|external| external.request_path == path)
         .map(|external| external.body.as_str())
+}
+
+/// Computes the browser-serialized HTTP request path prefix for `root`
+/// when `{root}/__leptos_hydration.<hash>.js` is requested from the
+/// adapter, or `None` if `root` cannot be served reliably (so the script
+/// should stay inline).
+#[doc(hidden)]
+pub fn external_hydration_request_prefix(root: &str) -> Option<String> {
+    if root.is_empty() {
+        return Some(String::new());
+    }
+    // `"{root}/{filename}"` with `root == "/"` would become `"//{filename}"`,
+    // which browsers parse as a scheme-relative URL with `{filename}` as host.
+    if root == "/" {
+        return None;
+    }
+
+    let path_prefix = if let Some(rest) = strip_http_or_scheme_relative(root) {
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty()
+            || authority.bytes().any(|b| {
+                b <= 0x20 || b == 0x7F || matches!(b, b'?' | b'#' | b'\\')
+            })
+        {
+            return None;
+        }
+        path
+    } else if root.starts_with('/') {
+        root
+    } else {
+        // Relative roots depend on the current page URL, and non-HTTP(S)
+        // schemes are not served by the HTTP adapter.
+        return None;
+    };
+
+    if path_prefix
+        .bytes()
+        .any(|b| b <= 0x1F || b == 0x7F || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return None;
+    }
+    if path_prefix.split('/').any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+
+    Some(percent_encode_path(path_prefix))
+}
+
+fn strip_http_or_scheme_relative(root: &str) -> Option<&str> {
+    if let Some(rest) = root.strip_prefix("//") {
+        return Some(rest);
+    }
+    let (scheme, rest) = root.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Percent-encodes a URL path according to the WHATWG URL path
+/// percent-encode set while preserving existing `%XX` escapes.
+fn percent_encode_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let needs_encode = b <= 0x20
+            || b >= 0x7F
+            || matches!(b, b'"' | b'<' | b'>' | b'`' | b'{' | b'}');
+        if needs_encode {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
 }
 
 #[derive(PartialEq, Eq)]

@@ -1014,11 +1014,19 @@ fn registered_hydration_scripts_are_external_and_others_stay_inline() {
             .output_name(name)
             .build()
     }
+    let root = "https://example.test/café";
     let app = App::new()
-        .external_hydration_scripts(&options("ext"), Hydration::Full, "/base")
-        .ssr(|| {
+        // Unservable root is ignored (stays inline and does not claim the slot).
+        .external_hydration_scripts(
+            &options("bad"),
+            Hydration::Full,
+            "relative/base",
+        )
+        .external_hydration_scripts(&options("ext"), Hydration::Full, root)
+        .ssr(move || {
             view! {
-                <HydrationScripts options=options("ext") root="/base" />
+                <HydrationScripts options=options("bad") root="relative/base" />
+                <HydrationScripts options=options("ext") root=root />
                 <HydrationScripts options=options("other") />
             }
         });
@@ -1029,29 +1037,75 @@ fn registered_hydration_scripts_are_external_and_others_stay_inline() {
         .map(|(url, _)| url.to_owned())
         .expect("external script");
     let hash = url
-        .strip_prefix("/base/__leptos_hydration.")
+        .strip_prefix("https://example.test/café/__leptos_hydration.")
         .and_then(|rest| rest.strip_suffix(".js"))
         .expect(&url);
     assert_eq!(hash.len(), 16, "{url}");
     assert_eq!(html.matches(" src=").count(), 1, "{html}");
-    // Each bootstrap names its own files: only the other one is inline.
+    // Each bootstrap names its own files: only the unregistered/unservable ones are inline.
+    assert!(html.contains("\"bad\""), "{html}");
     assert!(!html.contains("\"ext\""), "{html}");
     assert!(html.contains("\"other\""), "{html}");
 
-    // Served without rendering the shell, so before any page as well.
+    // Served without rendering the shell, using the path the browser sends
+    // (origin dropped, non-ASCII percent-encoded), not the raw emitted URL.
+    let browser_path = format!("/caf%C3%A9/__leptos_hydration.{hash}.js");
     let cold = App::new().ssr(|| -> () { panic!("rendered the shell") });
-    let script = get(&cold, &url);
+    let script = get(&cold, &browser_path);
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(
         script.header(header::CACHE_CONTROL),
         ["public, max-age=31536000, immutable"]
     );
-    assert!(script.text().contains("\"/base\""), "{}", script.text());
+    assert!(
+        script.text().contains("\"https://example.test/café\""),
+        "{}",
+        script.text()
+    );
     assert!(script.text().contains("\"ext\""), "{}", script.text());
+    assert!(leptos::hydration::external_hydration_script(&url).is_none());
 
     // Any other name, an older build's hash included, is not the script.
-    let stale = get(&app, "/base/__leptos_hydration.0000000000000000.js");
+    let stale = get(&app, "/caf%C3%A9/__leptos_hydration.0000000000000000.js");
     assert_eq!(stale.header(header::CACHE_CONTROL), Vec::<String>::new());
+}
+
+#[cfg(feature = "external-hydration")]
+#[test]
+fn external_hydration_root_serialization_and_rejection() {
+    use leptos::hydration::external_hydration_request_prefix as prefix;
+
+    for (root, expected) in [
+        ("", ""),
+        ("/base", "/base"),
+        ("/café", "/caf%C3%A9"),
+        ("/caf%C3%A9", "/caf%C3%A9"),
+        ("/my app", "/my%20app"),
+        ("https://example.test", ""),
+        ("https://example.test/base", "/base"),
+        ("https://example.test/café", "/caf%C3%A9"),
+        ("http://example.test:8080/app", "/app"),
+        ("//cdn.example.test/base", "/base"),
+    ] {
+        assert_eq!(prefix(root).as_deref(), Some(expected), "{root}");
+    }
+
+    for root in [
+        "/",
+        "relative",
+        "relative/base",
+        "/base?v=1",
+        "/base#frag",
+        "/a/../b",
+        "/a/./b",
+        "/base\\sub",
+        "https://",
+        "https://example.test?v=1",
+        "ftp://example.test/base",
+        "data:text/javascript,",
+    ] {
+        assert_eq!(prefix(root), None, "{root}");
+    }
 }
 
 const SPLIT_MANIFEST: &str =
