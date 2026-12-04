@@ -107,6 +107,8 @@ binaries; both default to `HOST`.
   timer, plus the Phase 8 host with `--idle-timeout-ms 0`, 3 rounds
 - `abi-mailbox-1thread.csv`: previous host and guest vs both with the
   `lean:mailbox` ABI, `ab1.sh`, 5 rounds
+- `abi-mailbox-4thread.csv`: the same pair, 4 workers on 4 CPUs, 64
+  connections, 5 rounds
 - `abi-mailbox-fallback-1thread.csv`: previous vs mailbox host, both running
   the previous guest (no mailbox export), 3 rounds
 

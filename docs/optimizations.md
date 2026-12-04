@@ -172,18 +172,37 @@ previous ones
 | SSR `/` | 41,872 | 44,911 | +7.3% |
 | SSR `/cached` | 91,386 | 104,776 | +14.7% |
 
+Same, 4 workers on 4 CPUs, 64 connections
+([CSV](../benchmarks/host/results/abi-mailbox-4thread.csv)):
+
+| Endpoint | Before | Mailbox | Change |
+|---|---:|---:|---:|
+| `/plain` | 363,183 | 372,428 | +2.5% |
+| `/json` | 354,909 | 369,670 | +4.2% |
+| `/users/12345` | 368,672 | 372,872 | +1.1% |
+| SSR `/` | 171,467 | 182,598 | +6.5% |
+| SSR `/cached` | 372,301 | 372,582 | +0.1% |
+
+Every row except SSR `/` sits at the load generator's ceiling of about
+370–390k req/s, so on 4 CPUs only uncached SSR shows the gain.
+
 The new host running a module without the mailbox stays within the gate:
 −1.5% to +2.9%
 ([CSV](../benchmarks/host/results/abi-mailbox-fallback-1thread.csv)).
 
 Comparison app on the custom host, 4 CPUs, 64 connections, 5 rounds
-([CSV](../benchmarks/compare/results/abi-mailbox-custom-host-4cpu.csv)):
+([CSV](../benchmarks/compare/results/abi-mailbox-custom-host-4cpu.csv),
+[script](../benchmarks/compare/ab-custom-host.sh)):
 
 | Endpoint | Before | Mailbox | Change |
 |---|---:|---:|---:|
-| Counter page | 28,220 | 28,176 | −0.2% |
-| `GET /api/hello` (JSON) | 349,868 | 370,760 | +6.0% |
-| `POST /api/get_count` | 167,524 | 180,440 | +7.7% |
+| Counter page | 28,341 | 28,103 | −0.8% |
+| About page | 40,603 | 40,770 | +0.4% |
+| Islands-router nav | 40,356 | 40,639 | +0.7% |
+| `POST /api/get_count` | 166,572 | 180,863 | +8.6% |
+| `POST /api/increment_count` | 141,784 | 148,373 | +4.6% |
+| `GET /api/hello` (JSON) | 356,789 | 369,094 | +3.4% |
+| Static `counter.js` (host `--assets`) | 301,675 | 299,506 | −0.7% |
 
 The counter page is bound by rendering, so removing 11 calls doesn't show
 there. These runs use their own same-run base, so they are not comparable
