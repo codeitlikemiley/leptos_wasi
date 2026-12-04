@@ -701,29 +701,29 @@ fn location_outlives_the_scope_that_first_read_it() {
     assert!(text.contains("<p>/here</p>"), "{text}");
 }
 
-/// A link whose target is only known once a resource has loaded.
+/// A link whose target is only known once the data before it has loaded.
+/// A signal stands in for the resource: a `Resource` spawns onto state the
+/// parallel test threads share.
 #[component]
 fn LateLink() -> impl IntoView {
-    let user = Resource::new(
-        || (),
-        |()| async {
-            YieldOnce(false).await;
-            42
-        },
-    );
+    let user = RwSignal::new(None::<u32>);
     let href = move || {
         user.get()
             .map_or_else(|| "/".to_owned(), |id| format!("/users/{id}"))
     };
     view! {
         <Suspense fallback=|| "loading">
+            {Suspend::new(async move {
+                YieldOnce(false).await;
+                user.set(Some(42));
+            })}
             <A href=href>"profile"</A>
         </Suspense>
     }
 }
 
 #[test]
-fn link_to_a_pending_resource_renders_the_loaded_target() {
+fn link_to_late_data_renders_the_loaded_target() {
     use leptos_router::SsrMode;
     let app = App::new().ssr(|| {
         view! {
