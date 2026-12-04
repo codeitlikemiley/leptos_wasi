@@ -135,9 +135,63 @@ CPUs can send, so those rows show a ceiling, not a ranking.
 - Recycling after a trap, timeout or memory limit is per instance; the next
   request gets a fresh one.
 
+### Mailbox: no host calls for ready responses
+
+The adapter exports `lean:mailbox`, the address of a fixed block in its
+memory: a layout version, a state word, the method, the target (up to 4096
+bytes), and the reply's status and header/body pointers. The host finds it
+once per instance. For each request it writes the method and target there
+and calls `handle`. When the response is ready without waiting, the
+adapter encodes its headers as `name: value\r\n` lines and leaves the status
+and pointers in the mailbox. The host checks the status, the bounds and every
+header line, drops `content-length` and `transfer-encoding`, and does the
+HTTP framing itself.
+
+| | Host calls (buffered `GET`) | Calls into wasm |
+|---|---:|---:|
+| `wasi:http` imports | 11 (9 plus 2 resource drops) | 2 (`cabi_realloc`, `handle`) |
+| Mailbox | 0 | 1 |
+
+What still goes through `wasi:http`, unchanged: request headers and bodies
+(read only when used), streamed or waiting responses (`/slow` 12 calls,
+`/sleep` 3), outbound HTTP, targets over 4096 bytes and unknown methods.
+
+Other hosts never set the state word, so on `wasmtime serve` the same
+component pays one memory read per request. A custom import was ruled out:
+`wasm-component-ld` refuses to encode a component that imports anything
+outside its WIT world.
+
+One worker on one CPU, 5 rounds, candidate host and guest against the
+previous ones
+([CSV](../benchmarks/host/results/abi-mailbox-1thread.csv)):
+
+| Endpoint | Before | Mailbox | Change |
+|---|---:|---:|---:|
+| `/json` | 80,741 | 88,542 | +9.7% |
+| `/users/12345` | 94,513 | 107,540 | +13.8% |
+| SSR `/` | 41,872 | 44,911 | +7.3% |
+| SSR `/cached` | 91,386 | 104,776 | +14.7% |
+
+The new host running a module without the mailbox stays within the gate:
+−1.5% to +2.9%
+([CSV](../benchmarks/host/results/abi-mailbox-fallback-1thread.csv)).
+
+Comparison app on the custom host, 4 CPUs, 64 connections, 5 rounds
+([CSV](../benchmarks/compare/results/abi-mailbox-custom-host-4cpu.csv)):
+
+| Endpoint | Before | Mailbox | Change |
+|---|---:|---:|---:|
+| Counter page | 28,220 | 28,176 | −0.2% |
+| `GET /api/hello` (JSON) | 349,868 | 370,760 | +6.0% |
+| `POST /api/get_count` | 167,524 | 180,440 | +7.7% |
+
+The counter page is bound by rendering, so removing 11 calls doesn't show
+there. These runs use their own same-run base, so they are not comparable
+with the five-server table.
+
 ### Request target preloaded
 
-The target is copied into guest memory before `handle` instead of through a
+Without the mailbox, the target is copied into guest memory before `handle` instead of through a
 nested `cabi_realloc` call inside the import, which avoids a second fiber
 stack per request. `--no-epoch` SSR went from 159k to 166k req/s (different
 runs).

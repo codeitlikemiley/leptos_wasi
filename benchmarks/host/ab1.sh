@@ -10,12 +10,14 @@ PATHS=("$@")
 [ ${#PATHS[@]} -eq 0 ] && PATHS=(/json /users/12345 / /cached)
 OHA=${OHA:-oha}
 HOST=${HOST:-${BENCH_OUT:-$PWD/out}/lean-wasmtime-host}
+# Set these to compare host builds as well as guests.
+BASE_HOST=${BASE_HOST:-$HOST} CANDIDATE_HOST=${CANDIDATE_HOST:-$HOST}
 ADDR=127.0.0.1:18095
 for round in $(seq "$ROUNDS"); do
   for side in base candidate; do
-    dir=$BASE
-    [ "$side" = candidate ] && dir=$CANDIDATE
-    taskset -c 0 "$HOST" --threads 1 --addr "$ADDR" "$dir/lean-core.wasm" \
+    dir=$BASE host=$BASE_HOST
+    [ "$side" = candidate ] && dir=$CANDIDATE host=$CANDIDATE_HOST
+    taskset -c 0 "$host" --threads 1 --addr "$ADDR" "$dir/lean-core.wasm" \
       >/dev/null 2>&1 &
     pid=$!
     sleep 0.5
