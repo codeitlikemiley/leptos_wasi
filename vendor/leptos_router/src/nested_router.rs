@@ -723,7 +723,7 @@ where
         let url_signal = url.clone();
         let view = Mutex::new(view);
         Arc::new(move |child_owner| {
-            let view = view.lock().or_poisoned().clone();
+            let view = view.lock().or_poisoned().clone_isolated();
             render_server_route(
                 view,
                 Arc::clone(&matched),
@@ -1203,18 +1203,19 @@ fn render_server_route<V: ChooseView>(
             MatchedRoute(matched, view),
             route_owner,
         )),
-        None => route_owner.with(|| {
-            ServerRouteView::Pending(
-                Suspend::new(Box::pin(async move {
-                    let view =
-                        SendWrapper::new(ScopedFuture::new(view.choose()));
-                    let view = view.await;
-                    OwnedView::new(MatchedRoute(matched, view)).into_any()
-                })
-                    as Pin<Box<dyn Future<Output = AnyView> + Send>>)
-                .into_any(),
-            )
-        }),
+        None => ServerRouteView::Pending(
+            Suspend::new(Box::pin(async move {
+                let fut = route_owner
+                    .with(|| SendWrapper::new(ScopedFuture::new(view.choose())));
+                let view = fut.await;
+                OwnedView::new_with_owner(
+                    MatchedRoute(matched, view),
+                    route_owner,
+                )
+                .into_any()
+            }) as Pin<Box<dyn Future<Output = AnyView> + Send>>)
+            .into_any(),
+        ),
     }
 }
 

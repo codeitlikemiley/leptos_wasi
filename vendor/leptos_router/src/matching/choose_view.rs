@@ -16,6 +16,13 @@ where
     fn try_choose_sync(&self) -> Option<AnyView> {
         None
     }
+
+    /// Clones this chooser with an independent preload slot (e.g. `Lazy<T>`)
+    /// so repeated server `<Outlet/>` evaluations do not overwrite each
+    /// other's preloaded state. Client navigation uses `Clone` instead.
+    fn clone_isolated(&self) -> Self {
+        self.clone()
+    }
 }
 
 impl<F, View> ChooseView for F
@@ -46,6 +53,10 @@ where
     async fn preload(&self) {
         *self.data.write_value() = Some(T::data());
         T::preload().await;
+    }
+
+    fn clone_isolated(&self) -> Self {
+        Self::new()
     }
 }
 
@@ -126,6 +137,13 @@ where
             Either::Right(f) => f.try_choose_sync(),
         }
     }
+
+    fn clone_isolated(&self) -> Self {
+        match self {
+            Either::Left(f) => Either::Left(f.clone_isolated()),
+            Either::Right(f) => Either::Right(f.clone_isolated()),
+        }
+    }
 }
 
 macro_rules! tuples {
@@ -151,6 +169,12 @@ macro_rules! tuples {
             fn try_choose_sync(&self) -> Option<AnyView> {
                 match self {
                     $($either::$ty(f) => f.try_choose_sync(),)*
+                }
+            }
+
+            fn clone_isolated(&self) -> Self {
+                match self {
+                    $($either::$ty(f) => $either::$ty(f.clone_isolated()),)*
                 }
             }
         }

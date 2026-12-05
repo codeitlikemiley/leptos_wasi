@@ -484,6 +484,103 @@ fn lazy_route_preserves_preloaded_data_when_view_yields() {
 }
 
 #[test]
+fn lazy_route_sees_params_before_after_yield_and_during_render() {
+    use leptos_router::{Lazy, LazyRoute};
+
+    struct MemberLazyRoute;
+
+    impl LazyRoute for MemberLazyRoute {
+        fn data() -> Self {
+            Self
+        }
+
+        async fn view(_this: Self) -> AnyView {
+            let before = use_params_map().read().get("id").unwrap_or_default();
+            leptos::task::tick().await;
+            let after = use_params_map().read().get("id").unwrap_or_default();
+            let params = use_params_map();
+            view! {
+                <p>
+                    "before="{before}"|after="{after}"|render="
+                    {move || params.read().get("id").unwrap_or_default()}
+                </p>
+            }
+            .into_any()
+        }
+    }
+
+    let app = App::new().ssr(|| {
+        let lazy = Lazy::<MemberLazyRoute>::new();
+        view! {
+            <Router>
+                <Routes fallback=|| "not found">
+                    <Route path=path!("/members/:id") view=lazy />
+                </Routes>
+            </Router>
+        }
+    });
+
+    let out = get(&app, "/members/7");
+    assert_eq!(out.status(), StatusCode::OK);
+    let html = without_branch_markers(&out.text().replace("<!>", ""));
+    assert!(html.contains("<p>before=7|after=7|render=7</p>"), "{html}");
+}
+
+#[test]
+fn dual_outlet_lazy_child_preserves_per_outlet_preloaded_snapshots() {
+    use leptos_router::{Lazy, LazyRoute};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DUAL_SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+
+    #[component]
+    fn DualLayout() -> impl IntoView {
+        view! {
+            <section><Outlet /></section>
+            <aside><Outlet /></aside>
+        }
+    }
+
+    struct DualLazyChild {
+        snapshot: usize,
+    }
+
+    impl LazyRoute for DualLazyChild {
+        fn data() -> Self {
+            let snapshot = DUAL_SNAPSHOTS.fetch_add(1, Ordering::SeqCst) + 1;
+            Self { snapshot }
+        }
+
+        async fn view(this: Self) -> AnyView {
+            leptos::task::tick().await;
+            view! { <p>"snapshot="{this.snapshot}</p> }.into_any()
+        }
+    }
+
+    DUAL_SNAPSHOTS.store(0, Ordering::SeqCst);
+    let app = App::new().ssr(|| {
+        let lazy = Lazy::<DualLazyChild>::new();
+        view! {
+            <Router>
+                <Routes fallback=|| "not found">
+                    <ParentRoute path=path!("/dual-lazy") view=DualLayout>
+                        <Route path=path!("/child") view=lazy />
+                    </ParentRoute>
+                </Routes>
+            </Router>
+        }
+    });
+
+    let out = get(&app, "/dual-lazy/child");
+    assert_eq!(out.status(), StatusCode::OK);
+    let html = without_branch_markers(&out.text().replace("<!>", ""));
+    assert!(html.contains("<p>snapshot=1</p>"), "{html}");
+    assert!(html.contains("<p>snapshot=2</p>"), "{html}");
+    assert!(!html.contains("<p>snapshot=3</p>"), "{html}");
+    assert_eq!(DUAL_SNAPSHOTS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn empty_server_outlet_emits_option_placeholder_before_sibling() {
     #[component]
     fn LeafWithOutlet() -> impl IntoView {
