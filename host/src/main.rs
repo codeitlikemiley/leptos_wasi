@@ -338,6 +338,7 @@ impl Pool {
             guest.store.set_epoch_deadline(ticks);
         }
         let outcome = {
+            let started = tokio::time::Instant::now();
             let mut call = std::pin::pin!(guest.handle.call_async(
                 &mut guest.store,
                 (INCOMING_REQUEST, RESPONSE_OUTPARAM),
@@ -347,7 +348,9 @@ impl Pool {
             match std::future::Future::poll(call.as_mut(), &mut cx) {
                 std::task::Poll::Ready(result) => Ok(result),
                 std::task::Poll::Pending => {
-                    tokio::time::timeout(self.options.timeout, call).await
+                    let remaining =
+                        self.options.timeout.saturating_sub(started.elapsed());
+                    tokio::time::timeout(remaining, call).await
                 }
             }
         };
