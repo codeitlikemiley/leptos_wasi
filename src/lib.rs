@@ -634,7 +634,7 @@ impl App {
             };
             let mut req = Request::new(body);
             if !get || self.headers == RequestHeaders::Always || self.parts {
-                *req.headers_mut() = request_headers();
+                *req.headers_mut() = request::headers_for_request();
             }
             *req.uri_mut() = target.parse().ok()?;
             let parts = self.parts.then(|| parts(target, &method)).flatten();
@@ -670,7 +670,7 @@ impl App {
                     reply.headers.remove(header::LOCATION);
                 }
             }
-            if request::headers_loaded() {
+            if request::headers_loaded() || request::inline_may_accept_html() {
                 with_headers(|headers| {
                     forms::apply(
                         &mut reply.status,

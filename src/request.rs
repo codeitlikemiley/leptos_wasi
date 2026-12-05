@@ -174,9 +174,69 @@ pub(crate) fn headers_loaded() -> bool {
     })
 }
 
+/// Returns an owned `HeaderMap` for a server-function `Request`.
+///
+/// When headers arrived inline via the mailbox and have not been cached in
+/// `CURRENT.headers` yet, parses directly into a fresh `HeaderMap` instead
+/// of populating the cache and immediately cloning it.
+pub(crate) fn headers_for_request() -> HeaderMap {
+    let inline = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    match inline {
+        Some(raw) => parse_raw_headers(raw),
+        None => request_headers(),
+    }
+}
+
+/// Fast zero-allocation check for whether inline mailbox headers might
+/// accept HTML (used to decide whether `forms::apply` needs full headers).
+pub(crate) fn inline_may_accept_html() -> bool {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_headers: Some(raw),
+            ..
+        }) => raw.split(|byte| *byte == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                return false;
+            };
+            if !line[..colon].eq_ignore_ascii_case(b"accept") {
+                return false;
+            }
+            let value = &line[colon + 1..];
+            contains_ascii_ignore_case(value, b"text/html")
+                || contains_ascii_ignore_case(value, b"application/xhtml+xml")
+        }),
+        _ => false,
+    })
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Checks `Content-Length` against the policy, then reads the body.
 pub(crate) fn read_body(policy: BodyPolicy) -> Result<Bytes, Refused> {
-    let declared = with_headers(content_length)?;
+    let inline_raw = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    let declared = match inline_raw {
+        Some(raw) => raw_content_length(raw)?,
+        None => with_headers(content_length)?,
+    };
     if declared.is_some_and(|len| {
         usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
     }) {
@@ -215,8 +275,31 @@ fn raw_has_header(raw: &[u8], name: &[u8]) -> bool {
     })
 }
 
+fn raw_content_length(raw: &[u8]) -> Result<Option<u64>, Refused> {
+    let mut declared = None;
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        if !line[..colon].eq_ignore_ascii_case(b"content-length") {
+            continue;
+        }
+        let value = &line[colon + 1..];
+        let start = value
+            .iter()
+            .position(|byte| *byte != b' ')
+            .unwrap_or(value.len());
+        let Ok(value) = HeaderValue::from_bytes(&value[start..]) else {
+            continue;
+        };
+        parse_content_length_value(value.as_bytes(), &mut declared)?;
+    }
+    Ok(declared)
+}
+
 fn parse_raw_headers(raw: &[u8]) -> HeaderMap {
-    let mut map = HeaderMap::new();
+    let mut map = HeaderMap::with_capacity(8);
     for line in raw.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
@@ -245,22 +328,30 @@ pub(crate) fn content_length(
 ) -> Result<Option<u64>, Refused> {
     let mut declared = None;
     for value in headers.get_all(header::CONTENT_LENGTH) {
-        for part in value.as_bytes().split(|byte| *byte == b',') {
-            let part = part.trim_ascii();
-            if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
-                return Err(Refused::BadLength);
-            }
-            let len = std::str::from_utf8(part)
-                .ok()
-                .and_then(|text| text.parse::<u64>().ok())
-                .ok_or(Refused::BadLength)?;
-            if declared.is_some_and(|seen| seen != len) {
-                return Err(Refused::BadLength);
-            }
-            declared = Some(len);
-        }
+        parse_content_length_value(value.as_bytes(), &mut declared)?;
     }
     Ok(declared)
+}
+
+fn parse_content_length_value(
+    bytes: &[u8],
+    declared: &mut Option<u64>,
+) -> Result<(), Refused> {
+    for part in bytes.split(|byte| *byte == b',') {
+        let part = part.trim_ascii();
+        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
+            return Err(Refused::BadLength);
+        }
+        let len = std::str::from_utf8(part)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or(Refused::BadLength)?;
+        if declared.is_some_and(|seen| seen != len) {
+            return Err(Refused::BadLength);
+        }
+        *declared = Some(len);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,20 +418,30 @@ mod tests {
         assert_eq!(source.has_header_calls.get(), 0);
         assert_eq!(source.headers_calls.get(), 0);
 
-        // Reading body checks Content-Length and copies out of the mailbox.
+        // Reading body checks Content-Length without populating CURRENT.headers.
         let body = read_body(BodyPolicy::default()).unwrap();
         assert_eq!(body.as_ref(), b"a=12");
-        assert!(headers_loaded());
+        assert!(!headers_loaded());
+        assert!(!inline_may_accept_html());
         assert_eq!(source.headers_calls.get(), 0);
         assert_eq!(source.body_calls.get(), 0);
 
-        // Repeated headers are preserved.
+        // headers_for_request parses directly without caching + cloning.
+        let owned = headers_for_request();
+        assert_eq!(
+            owned.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(!headers_loaded());
+
+        // Repeated headers are preserved when with_headers caches them.
         let repeats: Vec<_> = with_headers(|h| {
             h.get_all("x-repeat")
                 .iter()
                 .map(|v| v.to_str().unwrap().to_owned())
                 .collect()
         });
+        assert!(headers_loaded());
         assert_eq!(repeats, vec!["one", "two"]);
 
         // Policy limits still apply to inline bodies.
@@ -351,6 +452,15 @@ mod tests {
             }),
             Err(Refused::TooLarge)
         );
+        let _ = end();
+
+        // inline_may_accept_html detects HTML form posts.
+        begin_direct(
+            fake(&source),
+            Some(b"Accept: text/html, application/xhtml+xml\r\n"),
+            Some(b""),
+        );
+        assert!(inline_may_accept_html());
         let _ = end();
     }
 
