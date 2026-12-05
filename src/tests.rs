@@ -377,6 +377,152 @@ fn nested_route_sees_params_query_and_matched_path() {
 }
 
 #[test]
+fn server_outlet_works_inside_suspense_and_multiple_outlets() {
+    #[component]
+    fn SuspenseLayout() -> impl IntoView {
+        let ready = Resource::new(|| (), |()| async { "loaded".to_owned() });
+        view! {
+            <Suspense fallback=|| "loading">
+                {move || {
+                    ready.get().map(|tag| view! { <div>{tag}":"<Outlet /></div> })
+                }}
+            </Suspense>
+        }
+    }
+
+    #[component]
+    fn DualOutletLayout() -> impl IntoView {
+        view! {
+            <section><Outlet /></section>
+            <aside><Outlet /></aside>
+        }
+    }
+
+    #[component]
+    fn Member() -> impl IntoView {
+        let params = use_params_map();
+        move || {
+            let id = params.read().get("id").unwrap_or_default();
+            view! { <span>"member="{id}</span> }
+        }
+    }
+
+    let app = App::new().ssr(|| {
+        view! {
+            <Router>
+                <Routes fallback=|| "not found">
+                    <ParentRoute path=path!("/suspense") view=SuspenseLayout>
+                        <Route path=path!("/members/:id") view=Member />
+                    </ParentRoute>
+                    <ParentRoute path=path!("/dual") view=DualOutletLayout>
+                        <Route path=path!("/members/:id") view=Member />
+                    </ParentRoute>
+                </Routes>
+            </Router>
+        }
+    });
+
+    let suspense_out = get(&app, "/suspense/members/7");
+    assert_eq!(suspense_out.status(), StatusCode::OK);
+    let suspense_html =
+        without_branch_markers(&suspense_out.text().replace("<!>", ""));
+    assert!(
+        suspense_html.contains("loaded:<span>member=7</span>"),
+        "{suspense_html}"
+    );
+
+    let dual_out = get(&app, "/dual/members/9");
+    assert_eq!(dual_out.status(), StatusCode::OK);
+    let dual_html = without_branch_markers(&dual_out.text().replace("<!>", ""));
+    assert_eq!(
+        dual_html.matches("<span>member=9</span>").count(),
+        2,
+        "{dual_html}"
+    );
+}
+
+#[test]
+fn lazy_route_preserves_preloaded_data_when_view_yields() {
+    use leptos_router::{Lazy, LazyRoute};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+
+    struct PendingLazyRoute {
+        snapshot: usize,
+    }
+
+    impl LazyRoute for PendingLazyRoute {
+        fn data() -> Self {
+            let snapshot = SNAPSHOTS.fetch_add(1, Ordering::SeqCst) + 1;
+            Self { snapshot }
+        }
+
+        async fn view(this: Self) -> AnyView {
+            leptos::task::tick().await;
+            view! { <p>"snapshot="{this.snapshot}</p> }.into_any()
+        }
+    }
+
+    SNAPSHOTS.store(0, Ordering::SeqCst);
+    let app = App::new().ssr(|| {
+        let lazy = Lazy::<PendingLazyRoute>::new();
+        view! {
+            <Router>
+                <Routes fallback=|| "not found">
+                    <Route path=path!("/lazy") view=lazy />
+                </Routes>
+            </Router>
+        }
+    });
+
+    let out = get(&app, "/lazy");
+    assert_eq!(out.status(), StatusCode::OK);
+    let html = without_branch_markers(&out.text().replace("<!>", ""));
+    assert!(html.contains("<p>snapshot=1</p>"), "{html}");
+    assert_eq!(SNAPSHOTS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn empty_server_outlet_emits_option_placeholder_before_sibling() {
+    #[component]
+    fn LeafWithOutlet() -> impl IntoView {
+        view! {
+            <main><Outlet /><footer>"end"</footer></main>
+        }
+    }
+
+    let app = App::new().ssr(|| {
+        view! {
+            <Router>
+                <Routes fallback=|| "not found">
+                    <Route path=path!("/leaf") view=LeafWithOutlet />
+                </Routes>
+            </Router>
+        }
+    });
+
+    let out = get(&app, "/leaf");
+    assert_eq!(out.status(), StatusCode::OK);
+    let html = out.text();
+    // `Option::None` delegates to `()`, which emits `<!>` (and branch markers
+    // when `islands-router` is enabled) so client hydration finds the
+    // placeholder before the sibling `<footer>`.
+    let stripped = without_branch_markers(&html);
+    assert!(
+        stripped.contains("<main><!><footer>end</footer></main>"),
+        "{html}"
+    );
+    #[cfg(feature = "islands-router")]
+    assert!(
+        html.contains(
+            "<main><!--bo-1--><!><!--bc-1--><footer>end</footer></main>"
+        ),
+        "{html}"
+    );
+}
+
+#[test]
 fn get_server_fn_reads_neither_headers_nor_body() {
     let request = Fake::new("");
     let out = call(&app(), Method::GET, "/hello", &request);

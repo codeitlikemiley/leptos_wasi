@@ -10,6 +10,12 @@ where
     fn choose(self) -> impl Future<Output = AnyView>;
 
     fn preload(&self) -> impl Future<Output = ()>;
+
+    /// Fast synchronous path for views that are known to construct without
+    /// awaiting. Returning `None` falls back to awaiting [`Self::choose`].
+    fn try_choose_sync(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 impl<F, View> ChooseView for F
@@ -22,6 +28,10 @@ where
     }
 
     async fn preload(&self) {}
+
+    fn try_choose_sync(&self) -> Option<AnyView> {
+        Some(self().into_any())
+    }
 }
 
 impl<T> ChooseView for Lazy<T>
@@ -85,6 +95,10 @@ impl ChooseView for () {
     }
 
     async fn preload(&self) {}
+
+    fn try_choose_sync(&self) -> Option<AnyView> {
+        Some(().into_any())
+    }
 }
 
 impl<A, B> ChooseView for Either<A, B>
@@ -103,6 +117,13 @@ where
         match self {
             Either::Left(f) => f.preload().await,
             Either::Right(f) => f.preload().await,
+        }
+    }
+
+    fn try_choose_sync(&self) -> Option<AnyView> {
+        match self {
+            Either::Left(f) => f.try_choose_sync(),
+            Either::Right(f) => f.try_choose_sync(),
         }
     }
 }
@@ -124,6 +145,12 @@ macro_rules! tuples {
             async fn preload(&self) {
                 match self {
                     $($either::$ty(f) => f.preload().await,)*
+                }
+            }
+
+            fn try_choose_sync(&self) -> Option<AnyView> {
+                match self {
+                    $($either::$ty(f) => f.try_choose_sync(),)*
                 }
             }
         }
