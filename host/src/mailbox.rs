@@ -485,4 +485,56 @@ mod tests {
         assert_eq!(read(&data, at, REQ_FLAGS), Some(FLAG_BODY));
         assert_eq!(read(&data, at, REQ_HEADERS_LEN), Some(0));
     }
+
+    #[test]
+    fn write_reply_formats_get_head_and_rejects_bad_headers() {
+        let mut data = vec![0; 512];
+        let at = 8u32;
+        assert!(write(&mut data, at, 0, VERSION_V2));
+        assert!(write(&mut data, at, TARGET_CAPACITY, 16));
+        assert!(write(&mut data, at, REQ_HEADERS_CAPACITY, 16));
+        assert!(write(&mut data, at, REQ_BODY_CAPACITY, 16));
+        let mailbox = Mailbox::from_memory(&data, at).unwrap();
+
+        let headers = b"content-type: text/plain\r\ncontent-length: 99\r\n";
+        let body = b"hello";
+        let h_at = 256usize;
+        let b_at = 384usize;
+        data[h_at..h_at + headers.len()].copy_from_slice(headers);
+        data[b_at..b_at + body.len()].copy_from_slice(body);
+
+        let seed_reply = |data: &mut [u8], h_len: usize| {
+            write(data, at, STATE, REPLY);
+            write(data, at, STATUS, 200);
+            write(data, at, HEADERS, u32::try_from(h_at).unwrap());
+            write(data, at, HEADERS + 4, u32::try_from(h_len).unwrap());
+            write(data, at, BODY, u32::try_from(b_at).unwrap());
+            write(data, at, BODY + 4, u32::try_from(body.len()).unwrap());
+        };
+
+        // GET writes body and replaces declared content-length with body.len().
+        seed_reply(&mut data, headers.len());
+        let mut out = Vec::new();
+        assert!(mailbox.write_reply(&mut data, b"GET", &mut out).unwrap());
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\nhello"
+        );
+        assert_eq!(read(&data, at, STATE), Some(0));
+
+        // HEAD omits body and preserves declared content-length.
+        seed_reply(&mut data, headers.len());
+        assert!(mailbox.write_reply(&mut data, b"HEAD", &mut out).unwrap());
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 99\r\n\r\n"
+        );
+
+        // Malformed header errors and clears `out`.
+        let bad = b"bad header: x\r\n";
+        data[h_at..h_at + bad.len()].copy_from_slice(bad);
+        seed_reply(&mut data, bad.len());
+        assert!(mailbox.write_reply(&mut data, b"GET", &mut out).is_err());
+        assert_eq!(out, b"");
+    }
 }
