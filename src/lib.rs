@@ -633,7 +633,9 @@ impl App {
                 }
             };
             let mut req = Request::new(body);
-            if !get || self.headers == RequestHeaders::Always || self.parts {
+            let load_headers =
+                !get || self.headers == RequestHeaders::Always || self.parts;
+            if load_headers {
                 *req.headers_mut() = request::headers_for_request();
             }
             *req.uri_mut() = target.parse().ok()?;
@@ -670,7 +672,9 @@ impl App {
                     reply.headers.remove(header::LOCATION);
                 }
             }
-            if request::headers_loaded() || request::inline_may_accept_html() {
+            if request::headers_loaded()
+                || (load_headers && request::inline_may_accept_html())
+            {
                 with_headers(|headers| {
                     forms::apply(
                         &mut reply.status,
