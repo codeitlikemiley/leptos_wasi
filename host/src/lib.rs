@@ -85,6 +85,10 @@ pub struct Options {
     pub assets_cache_control: Option<String>,
     /// Path to a `.wasm` core module or AOT-precompiled `.cwasm` artifact.
     pub module: Option<String>,
+    /// Optional explicit Wasmtime target triple (e.g.
+    /// `x86_64-unknown-linux-gnu`) to disable host-CPU feature inference
+    /// during `--precompile` for portable cluster-wide `.cwasm` images.
+    pub target: Option<String>,
     /// When set, precompile `module` to this `.cwasm` output path and exit.
     pub precompile_out: Option<String>,
 }
@@ -112,6 +116,7 @@ impl Default for Options {
             assets: Vec::new(),
             assets_cache_control: None,
             module: None,
+            target: None,
             precompile_out: None,
         }
     }
@@ -151,7 +156,8 @@ impl Options {
         if let Ok(val) = std::env::var("LEAN_HOST_ADMIN_ADDR")
             && !val.is_empty()
         {
-            self.admin_addr = Some(val.parse().context("LEAN_HOST_ADMIN_ADDR")?);
+            self.admin_addr =
+                Some(val.parse().context("LEAN_HOST_ADMIN_ADDR")?);
         }
         if let Ok(val) = std::env::var("LEAN_HOST_THREADS") {
             self.threads = parse_threads(&val).context("LEAN_HOST_THREADS")?;
@@ -205,11 +211,17 @@ impl Options {
         {
             self.module = Some(val);
         }
+        if let Ok(val) = std::env::var("LEAN_HOST_TARGET")
+            && !val.is_empty()
+        {
+            self.target = Some(val);
+        }
         Ok(())
     }
 
     fn apply_args(&mut self, args: Vec<String>) -> Result<()> {
         let mut args = args.into_iter();
+        let mut module_from_arg = false;
         while let Some(arg) = args.next() {
             let mut value =
                 || args.next().with_context(|| format!("{arg} needs a value"));
@@ -259,11 +271,15 @@ impl Options {
                 "--assets-cache-control" => {
                     self.assets_cache_control = Some(value()?);
                 }
+                "--target" => {
+                    self.target = Some(value()?);
+                }
                 "--precompile" => {
                     self.precompile_out = Some(value()?);
                 }
-                path if self.module.is_none() && !path.starts_with("--") => {
+                path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
+                    module_from_arg = true;
                 }
                 other => bail!("unexpected argument {other}"),
             }
@@ -936,6 +952,12 @@ fn engine(options: &Options, epoch: bool) -> Result<Engine> {
         u32::try_from(options.threads * options.instances_per_thread)
             .context("too many instances")?;
     let mut config = Config::new();
+    if let Some(target) = &options.target {
+        config
+            .target(target)
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("invalid Wasmtime target {target}"))?;
+    }
     config.cranelift_opt_level(OptLevel::Speed);
     config.epoch_interruption(epoch);
     if options.pooling {
@@ -1060,14 +1082,16 @@ pub fn run_with_state(
                 Some(linker.instantiate_pre(&module)?)
             }
             (None, false) => {
-                bail!("usage: lean-wasmtime-host [options] <core.wasm|core.cwasm>")
+                bail!(
+                    "usage: lean-wasmtime-host [options] <core.wasm|core.cwasm>"
+                )
             }
         };
         if epoch {
             let ticker = eng.clone();
             let ticker_state = Arc::clone(state);
             std::thread::spawn(move || {
-                while !ticker_state.is_draining() {
+                while !ticker_state.is_finished() {
                     std::thread::sleep(EPOCH_TICK);
                     ticker.increment_epoch();
                 }
@@ -1080,7 +1104,7 @@ pub fn run_with_state(
     let bound_workers = Arc::new(AtomicUsize::new(0));
     let signal_state = Arc::clone(state);
     let admin_addr = options.admin_addr;
-    std::thread::spawn(move || {
+    let supervisor = std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1088,17 +1112,25 @@ pub fn run_with_state(
             return;
         };
         rt.block_on(async move {
-            if let Some(addr) = admin_addr {
+            let admin_task = admin_addr.map(|addr| {
                 let admin_state = Arc::clone(&signal_state);
                 tokio::spawn(async move {
                     if let Err(error) = k8s::run_admin(addr, admin_state).await
                     {
                         eprintln!("admin server failed on {addr}: {error:?}");
                     }
-                });
+                })
+            });
+            tokio::select! {
+                () = k8s::wait_for_shutdown_signal() => {
+                    signal_state.begin_drain();
+                    signal_state.notified_finished().await;
+                }
+                () = signal_state.notified_finished() => {}
             }
-            k8s::wait_for_shutdown_signal().await;
-            signal_state.begin_drain();
+            if let Some(task) = admin_task {
+                let _ = task.await;
+            }
         });
     });
 
@@ -1117,8 +1149,18 @@ pub fn run_with_state(
             })
         })
         .collect();
+    let mut first_err = None;
     for worker in workers {
-        worker.join().expect("worker thread")?;
+        if let Err(err) = worker.join().expect("worker thread")
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    state.mark_finished();
+    let _ = supervisor.join();
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1136,8 +1178,8 @@ mod tests {
 
     #[test]
     fn epoch_paths_match_whole_segments() {
-        let mut options = Options::parse_from(Vec::new())
-            .expect("empty args should parse");
+        let mut options =
+            Options::parse_from(Vec::new()).expect("empty args should parse");
         assert!(options.epoch_for(b"/anything"));
         options.epoch_paths = vec!["/api".into()];
         assert!(options.epoch_for(b"/api"));
@@ -1172,6 +1214,31 @@ mod tests {
         assert_eq!(options.shutdown_timeout, Duration::from_secs(5));
         assert_eq!(options.precompile_out.as_deref(), Some("/tmp/out.cwasm"));
         assert_eq!(options.module.as_deref(), Some("app.wasm"));
+    }
+
+    #[test]
+    fn cli_module_overrides_env_default() {
+        let mut options = Options {
+            module: Some("/app/app.cwasm".into()),
+            ..Options::default()
+        };
+        options
+            .apply_args(vec![
+                "--target".into(),
+                "x86_64-unknown-linux-gnu".into(),
+                "/tmp/override.wasm".into(),
+            ])
+            .expect("positional module should override env default");
+        assert_eq!(options.module.as_deref(), Some("/tmp/override.wasm"));
+        assert_eq!(options.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+
+        let err = options
+            .apply_args(vec!["first.wasm".into(), "second.wasm".into()])
+            .expect_err("two positional modules must fail");
+        assert!(
+            err.to_string().contains("second.wasm"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

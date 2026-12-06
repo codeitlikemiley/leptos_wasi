@@ -53,7 +53,9 @@ spec:
             - name: LEAN_HOST_ASSETS
               value: "/pkg=/site/pkg"
             - name: LEAN_HOST_ASSETS_CACHE_CONTROL
-              value: "public, max-age=31536000, immutable"
+              # Revalidate by default for non-hashed asset URLs (e.g. /pkg/counter.css);
+              # use "public, max-age=31536000, immutable" only for content-hashed assets.
+              value: "public, max-age=0, must-revalidate"
             - name: LEAN_HOST_MODULE
               value: "/app/app.cwasm"
           resources:

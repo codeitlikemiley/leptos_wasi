@@ -28,6 +28,7 @@ pub enum MetricsMode {
 pub struct RuntimeState {
     ready: AtomicBool,
     draining: AtomicBool,
+    finished: AtomicBool,
     in_flight: AtomicUsize,
     requests_total: AtomicU64,
     responses_5xx: AtomicU64,
@@ -35,6 +36,7 @@ pub struct RuntimeState {
     track_metrics: bool,
     shutdown: Notify,
     drained: Notify,
+    finished_notify: Notify,
 }
 
 impl RuntimeState {
@@ -43,6 +45,7 @@ impl RuntimeState {
         Arc::new(Self {
             ready: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             requests_total: AtomicU64::new(0),
             responses_5xx: AtomicU64::new(0),
@@ -50,6 +53,7 @@ impl RuntimeState {
             track_metrics: metrics == MetricsMode::Enabled,
             shutdown: Notify::new(),
             drained: Notify::new(),
+            finished_notify: Notify::new(),
         })
     }
 
@@ -67,6 +71,28 @@ impl RuntimeState {
     /// Returns whether graceful shutdown has started.
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    /// Returns whether all worker threads have finished shutting down.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Marks all workers finished, allowing epoch tickers and the admin server
+    /// to exit cleanly after graceful drain completes.
+    pub fn mark_finished(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.finished_notify.notify_waiters();
+        }
+    }
+
+    /// Waits until all workers have finished shutting down.
+    pub async fn notified_finished(&self) {
+        let notified = self.finished_notify.notified();
+        if self.is_finished() {
+            return;
+        }
+        notified.await;
     }
 
     /// Initiates graceful shutdown: flips `/readyz` to 503 and wakes workers.
@@ -174,14 +200,50 @@ impl Drop for InFlightGuard {
 /// quotas when running inside a container, falling back to
 /// [`std::thread::available_parallelism`].
 pub fn detect_threads() -> usize {
-    let host_cpus = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get);
-    if let Some(quota) = read_cgroup_v2_cpus()
-        .or_else(read_cgroup_v1_cpus)
-    {
-        return quota.min(host_cpus).max(1);
+    if let Some(quota) = read_cgroup_v2_cpus().or_else(read_cgroup_v1_cpus) {
+        let capped = match read_cpuset_cpus() {
+            Some(cpuset) => quota.min(cpuset),
+            None => quota,
+        };
+        return capped.max(1);
     }
-    host_cpus.max(1)
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .max(1)
+}
+
+fn read_cpuset_cpus() -> Option<usize> {
+    let content =
+        std::fs::read_to_string("/sys/fs/cgroup/cpuset.cpus.effective")
+            .or_else(|_| {
+                std::fs::read_to_string("/sys/fs/cgroup/cpuset/cpuset.cpus")
+            })
+            .ok()?;
+    parse_cpuset_list(&content)
+}
+
+/// Parses a Linux cpuset list (e.g. `"0-3"`, `"0,2,4-5"`) into a CPU count.
+pub(crate) fn parse_cpuset_list(content: &str) -> Option<usize> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0usize;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if let Some((start, end)) = part.split_once('-') {
+            let start: usize = start.parse().ok()?;
+            let end: usize = end.parse().ok()?;
+            if end < start {
+                return None;
+            }
+            total = total.checked_add(end - start + 1)?;
+        } else {
+            let _: usize = part.parse().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
 }
 
 fn read_cgroup_v2_cpus() -> Option<usize> {
@@ -260,7 +322,7 @@ pub async fn wait_for_shutdown_signal() {
 }
 
 /// Runs the lightweight Kubernetes admin server (`/healthz`, `/readyz`,
-/// `/metrics`) on `addr` until `state` drains.
+/// `/metrics`) on `addr` until all workers finish shutting down.
 ///
 /// # Errors
 ///
@@ -279,23 +341,10 @@ pub async fn run_admin(
                     let _ = handle_admin_connection(stream, &state).await;
                 });
             }
-            () = state.notified_shutdown() => {
-                // Keep answering /healthz and /readyz (now 503) briefly while
-                // main workers drain, or exit when the main process finishes.
-                let accepted = tokio::time::timeout(
-                    Duration::from_millis(50),
-                    listener.accept(),
-                )
-                .await;
-                if let Ok(Ok((stream, _))) = accepted {
-                    let state = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let _ = handle_admin_connection(stream, &state).await;
-                    });
-                }
-            }
+            () = state.notified_finished() => break,
         }
     }
+    Ok(())
 }
 
 async fn handle_admin_connection(
@@ -447,6 +496,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_cpuset_lists() {
+        assert_eq!(parse_cpuset_list("0-3\n"), Some(4));
+        assert_eq!(parse_cpuset_list("0,2,4-5\n"), Some(4));
+        assert_eq!(parse_cpuset_list("0\n"), Some(1));
+        assert_eq!(parse_cpuset_list(""), None);
+    }
+
+    #[test]
     fn runtime_state_transitions_and_metrics() {
         let state = RuntimeState::new(4, MetricsMode::Enabled);
         assert!(!state.is_ready(), "starts not ready");
@@ -478,7 +535,9 @@ mod tests {
         assert!(state.is_draining(), "draining flag set");
         drop(guard);
         assert!(
-            state.render_prometheus().contains("lean_host_in_flight_requests 0"),
+            state
+                .render_prometheus()
+                .contains("lean_host_in_flight_requests 0"),
             "in_flight should return to 0 after guard drop"
         );
     }

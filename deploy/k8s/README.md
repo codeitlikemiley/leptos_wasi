@@ -47,7 +47,10 @@ Update `image:` in `deployment.yaml` to your pushed registry image, then apply:
 kubectl apply -f deploy/k8s/deployment.yaml
 kubectl apply -f deploy/k8s/service.yaml
 kubectl apply -f deploy/k8s/pdb.yaml
+
+# Choose ONE autoscaler (KEDA creates its own HPA and conflicts with hpa.yaml):
+# Option 1: Built-in Kubernetes CPU HPA
 kubectl apply -f deploy/k8s/hpa.yaml
-# Optional: KEDA Prometheus / HTTP scale-to-zero autoscaling
-kubectl apply -f deploy/k8s/keda-scaledobject.yaml
+# Option 2: Prometheus ServiceMonitor + KEDA request-rate autoscaling
+# kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 ```
