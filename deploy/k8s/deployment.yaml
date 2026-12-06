@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leptos-lean-host
+  labels:
+    app.kubernetes.io/name: leptos-lean-host
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: leptos-lean-host
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: leptos-lean-host
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: host
+          image: ghcr.io/example/leptos-lean-host:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: LEAN_HOST_ADDR
+              value: "0.0.0.0:8080"
+            - name: LEAN_HOST_ADMIN_ADDR
+              value: "0.0.0.0:9090"
+            - name: LEAN_HOST_THREADS
+              value: "auto"
+            - name: LEAN_HOST_SHUTDOWN_TIMEOUT_MS
+              value: "15000"
+            - name: LEAN_HOST_ASSETS
+              value: "/pkg=/site/pkg"
+            - name: LEAN_HOST_ASSETS_CACHE_CONTROL
+              value: "public, max-age=31536000, immutable"
+            - name: LEAN_HOST_MODULE
+              value: "/app/app.cwasm"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 1
+            failureThreshold: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            failureThreshold: 3

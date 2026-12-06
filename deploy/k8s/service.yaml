@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: leptos-lean-host
+  labels:
+    app.kubernetes.io/name: leptos-lean-host
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: leptos-lean-host
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: admin
+      protocol: TCP

@@ -1,0 +1,49 @@
+# Optional KEDA autoscaler driven by `lean-wasmtime-host`'s Prometheus
+# `/metrics` endpoint (requires KEDA + Prometheus in the cluster).
+#
+# For SpinKube-style scale-to-zero on HTTP traffic, install the KEDA HTTP
+# Add-on and apply the `HTTPScaledObject` example below. With AOT `.cwasm`
+# precompilation, pods wake from zero in <10 ms.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: leptos-lean-host
+spec:
+  scaleTargetRef:
+    name: leptos-lean-host
+  pollingInterval: 5
+  cooldownPeriod: 60
+  minReplicaCount: 1
+  maxReplicaCount: 50
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        query: sum(rate(lean_host_requests_total{app_kubernetes_io_name="leptos-lean-host"}[30s]))
+        threshold: "5000"
+---
+# Example KEDA HTTP Add-on scale-to-zero manifest (uncomment when KEDA HTTP
+# Add-on is installed):
+#
+# apiVersion: http.keda.sh/v1alpha1
+# kind: HTTPScaledObject
+# metadata:
+#   name: leptos-lean-host-http
+# spec:
+#   hosts:
+#     - leptos.example.com
+#   scaleTargetRef:
+#     name: leptos-lean-host
+#     kind: Deployment
+#     apiVersion: apps/v1
+#     service: leptos-lean-host
+#     port: 80
+#   replicas:
+#     min: 0
+#     max: 50
+#   scaledownPeriod: 300
+#   scalingMetric:
+#     requestRate:
+#       granularity: 1s
+#       targetValue: 5000
+#       window: 1m

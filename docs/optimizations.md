@@ -458,6 +458,15 @@ Added WASI Preview 3 (`wasi:http/handler@0.3.2`, `wasip3 = "0.10.0"`, compiled w
 | `GET /api/hello` (JSON) | 1,255 | **8,002** (p99 5.43 ms) | **7,964** (p99 2.36 ms) | **6.4×** |
 | Static `counter.js` | 389–395 | **7,856** (p99 5.64 ms) | **7,773** (p99 2.29 ms) | **20.2×** |
 
+### Kubernetes-native `lean-wasmtime-host` (AOT `.cwasm`, probes, drain, cgroup threads, Prometheus, distroless OCI)
+
+Made `host/` (`lean-wasmtime-host`) Kubernetes-ready and shim-embeddable (`host/src/lib.rs` + `host/src/k8s.rs`) so any standard Kubernetes cluster can scale the custom Wasmtime host with HPA or KEDA (including scale-to-zero) without custom node shims, while leaving the library surface ready for a future `containerd-shim-wasm` wrapper:
+
+- **AOT `.cwasm` precompilation (`--precompile <out.cwasm> <core.wasm>`)**: precompiles at `docker build` time and loads via `Module::deserialize_file` at pod boot, cutting cold start on `unbundled-module0.wasm` (2.3 MB -> 5.0 MB `.cwasm`) from **356.0 ms** (`/readyz`) / **359.7 ms** (first HTTP 200) down to **2.9 ms** (**124× faster**) / **4.5 ms** (**80× faster**).
+- **Kubernetes lifecycle & observability**: `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) serves `/healthz`, `/readyz` (200 only once all `SO_REUSEPORT` workers bind; 503 immediately on drain), and Prometheus `/metrics` (`lean_host_ready`, `lean_host_draining`, `lean_host_in_flight_requests`, `lean_host_requests_total`, `lean_host_responses_5xx_total`, `lean_host_worker_threads`); `SIGTERM`/`SIGINT` triggers graceful drain up to `--shutdown-timeout-ms` and exits `0`; `--threads auto` (`LEAN_HOST_THREADS=auto`) reads Linux cgroup v2 (`cpu.max`) / v1 (`cpu.cfs_quota_us`) quotas.
+- **OCI image & manifests (`deploy/k8s/`)**: `Dockerfile` (`gcr.io/distroless/cc-debian12:nonroot`, 65 MB uncompressed including AOT `.cwasm` and `/site/pkg`), `deployment.yaml`, `service.yaml`, `pdb.yaml`, `hpa.yaml`, and `keda-scaledobject.yaml`. Verified live with `docker run --cpus=1 --read-only` (`lean_host_worker_threads 1`, `browser_test.py` `PASS docker_k8s`, `docker stop` exit code `0`).
+- **Zero 1-CPU custom-host regression** (`taskset -c 0`, AOT `.cwasm`, `oha -c 16 -z 5s --http-version 1.1`, 100% HTTP 200): counter **15,768**, about **26,869**, `POST /api/get_count` **77,189**, `POST /api/increment_count` **63,499**, `GET /api/hello` **90,346**, static `counter.js` **78,392** req/s.
+
 ## Open
 
 - Routed SSR now costs about 2.7 µs against 0.9 µs without a router (down from
