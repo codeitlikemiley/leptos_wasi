@@ -28,8 +28,9 @@ host/target/release/lean-wasmtime-host --threads 4 \
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--addr` | `127.0.0.1:8080` | Listen address |
-| `--threads` | 4 | Worker threads, each with its own listener and instances |
+| `--addr` (`LEAN_HOST_ADDR`) | `127.0.0.1:8080` | Listen address |
+| `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) |
+| `--threads` (`LEAN_HOST_THREADS`) | 4 | Worker threads (`auto` detects Linux cgroup v2/v1 CPU quota) |
 | `--instances-per-thread` | 64 | Concurrent guest instances per worker |
 | `--max-instance-reuse-count` | 20000 | Requests per instance before it is replaced |
 | `--max-memory-mib` | 256 | Linear memory limit per instance |
@@ -37,12 +38,39 @@ host/target/release/lean-wasmtime-host --threads 4 \
 | `--timeout-ms` | 30000 | Wall-clock limit per request (504) |
 | `--read-timeout-ms` | 10000 | A started request must arrive in full within this (408, then close) |
 | `--idle-timeout-ms` | 60000 | Close a keep-alive connection idle this long; 0 keeps it open |
-| `--assets /prefix=dir` | none | Repeatable; serve files under `prefix` from `dir` before the guest runs |
-| `--assets-cache-control` | none | `Cache-Control` value for `--assets` files |
+| `--shutdown-timeout-ms` (`LEAN_HOST_SHUTDOWN_TIMEOUT_MS`) | 15000 | Graceful drain deadline on `SIGTERM`/`SIGINT` |
+| `--assets /prefix=dir` (`LEAN_HOST_ASSETS`) | none | Repeatable; serve files under `prefix` from `dir` before the guest runs |
+| `--assets-cache-control` (`LEAN_HOST_ASSETS_CACHE_CONTROL`) | none | `Cache-Control` value for `--assets` files |
 | `--epoch-path /prefix` | none | Repeatable; epoch interruption only for paths under this prefix |
 | `--no-epoch` | off | No epoch interruption: faster SSR, but CPU loops can't be stopped |
 | `--no-pooling` | off | On-demand allocation instead of the pooling allocator |
+| `--precompile <out.cwasm>` | none | Compile `<core.wasm>` ahead-of-time to `.cwasm` and exit |
+| `--target <triple>` (`LEAN_HOST_TARGET`) | host | Portable target triple for `--precompile` (e.g. `x86_64-unknown-linux-gnu`) |
 | `--static` | off | Answer with a constant and load no wasm (host-only ceiling) |
+
+## Kubernetes & AOT `.cwasm`
+
+`lean-wasmtime-host` is Kubernetes-ready out of the box (and exposes `host/src/lib.rs`
+as an embeddable library for a future `containerd-shim-wasm` wrapper):
+
+- **AOT `.cwasm` precompilation**: `--precompile` compiles `core.wasm` at image
+  build time (`--target` selects a portable baseline ISA), and `.cwasm` files
+  are auto-detected at startup via `Module::deserialize_file`. Cold start drops
+  from **356.0 ms → 2.9 ms** (`/readyz`, **124×**) and **359.7 ms → 4.5 ms**
+  (first HTTP 200, **80×**).
+- **Probes & Prometheus metrics**: `--admin-addr` serves `/healthz` & `/livez`,
+  `/readyz` (200 only after all workers bind; 503 immediately on drain), and
+  `/metrics` (`lean_host_ready`, `lean_host_draining`,
+  `lean_host_in_flight_requests`, `lean_host_requests_total`,
+  `lean_host_responses_5xx_total`, `lean_host_worker_threads`) with bounded
+  global + per-IP concurrency so metrics callers cannot starve kubelet probes.
+- **Graceful shutdown & cgroup sizing**: `SIGTERM`/`SIGINT` flips `/readyz` to
+  503, drains in-flight requests (including partially received bodies) up to
+  `--shutdown-timeout-ms`, and exits `0`. `--threads auto` sizes workers from
+  cgroup v2 `cpu.max` / v1 `cpu.cfs_quota_us` and `cpuset.cpus`.
+
+See [`deploy/k8s/README.md`](../deploy/k8s/README.md) for the distroless OCI
+`Dockerfile` and Kubernetes / HPA / KEDA manifests.
 
 ## Requests
 

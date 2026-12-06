@@ -158,7 +158,22 @@ wasmtime serve -S cli --addr 0.0.0.0:8080 \
 ```
 
 `wasmtime serve` is portable to any `wasi:http` host. On the counter page it
-does about 36% fewer requests per second than the custom host ([benchmarks](benchmarks.md)).
+does about 42% fewer requests per second than the custom host (35,620 vs 61,584
+req/s on 4 CPUs; see [benchmarks](benchmarks.md)).
+
+## 6. Other deployment targets
+
+- **Kubernetes (custom host + AOT `.cwasm`)**: build a 65 MB distroless OCI
+  image with `<5 ms` cold start, `/healthz`/`/readyz`/Prometheus `/metrics`,
+  `SIGTERM` drain, and HPA/KEDA manifests — see
+  [`deploy/k8s/README.md`](../deploy/k8s/README.md).
+- **Spin 4.x / SpinKube (`wasip3` feature)**: export `wasi:http/handler@0.3.2`
+  via `App::handle_wasip3` for 4.9×–20.2× higher throughput on Spin — see
+  [`benchmarks/compare/spin-p3`](../benchmarks/compare/spin-p3).
+- **Cloudflare Workers (`workers` feature)**: compile for
+  `wasm32-unknown-unknown` with `App::handle_web` — see
+  [`examples/cf-counter`](../examples/cf-counter) and
+  [`benchmarks/compare/workers`](../benchmarks/compare/workers).
 
 ## Browser build
 
