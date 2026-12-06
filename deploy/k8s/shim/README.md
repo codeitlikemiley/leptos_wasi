@@ -60,6 +60,25 @@ node-side AOT precompilation cached in containerd's content store.
   with epoch interruption enabled (incompatible with `--no-epoch` /
   `--epoch-path`).
 
+## Live `containerd 2.4.2` benchmarks
+
+Measured against the **820.9 KiB compressed / 3.52 MB uncompressed** `FROM scratch`
+Wasm OCI image (`ctr run --net-host --runtime io.containerd.lean.v1`, `oha`, 100% HTTP 200):
+
+| Endpoint | 4 CPUs (`-c 64`) | 1 CPU (`LEAN_HOST_THREADS=1`, `-c 16`) |
+|---|---:|---:|
+| `GET /` (counter) | **58,750 req/s** | **14,987 req/s** |
+| `GET /about` | **106,712 req/s** | **26,203 req/s** |
+| `GET /about` (`islands-router`) | **100,869 req/s** | **27,355 req/s** |
+| `POST /api/get_count` | **278,982 req/s** | **67,688 req/s** |
+| `POST /api/increment_count` | **261,884 req/s** | **62,646 req/s** |
+| `GET /api/hello` | **323,563 req/s** | **77,523 req/s** |
+| `GET /pkg/counter.js` | **270,145 req/s** | **65,174 req/s** |
+
+Note: when running raw `ctr` with `FROM scratch` and no `/sys/fs/cgroup` mount,
+pass `LEAN_HOST_THREADS` explicitly if you cap CPU quota (Kubernetes mounts
+cgroupfs so `LEAN_HOST_THREADS=auto` detects pod CPU limits automatically).
+
 ## Standard K8s vs `RuntimeClass: lean`
 
 | Mode | Image size | Node setup | Best for |

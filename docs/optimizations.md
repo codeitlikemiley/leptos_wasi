@@ -471,8 +471,11 @@ Made `host/` (`lean-wasmtime-host`) Kubernetes-ready and shim-embeddable (`host/
 
 Built Option C Phase B in `shim/` (`containerd-shim-wasm = "1.0.1"`) on top of `host/src/lib.rs` (`ModuleSource`, `Options::parse_from_env_and_args`, `precompile_bytes`, `run_with_source`) with zero hot-path or `host/` binary changes:
 
-- **Shim & node-side AOT cache (`shim/src/lib.rs`)**: `LeanShim` (`io.containerd.lean.v1`), `LeanCompiler` (precompiling OCI Wasm layers into containerd's content store under `runwasi.io/precompiled/lean/<cache_key>`), and `LeanSandbox` (`can_handle` accepting OCI layers, `.wasm`, and `.cwasm`; `run_wasi` running `lean_wasmtime_host` inside the container's rootfs & network namespace with `SIGTERM` drain).
-- **`FROM scratch` Wasm OCI image (`deploy/k8s/shim/`)**: `Dockerfile.wasm` packages only `/core.wasm` + `/site/pkg` (**3.52 MB** uncompressed — **18.5× smaller** than the 65 MB distroless image), paired with `runtimeclass.yaml`, `deployment-shim.yaml`, and `installer-daemonset.yaml`.
+- **Shim & node-side AOT cache (`shim/src/lib.rs`)**: `LeanShim` (`io.containerd.lean.v1`), `LeanCompiler` (precompiling OCI Wasm layers into containerd's content store under `runwasi.io/precompiled/lean/<cache_key>`), and `LeanSandbox` (`can_handle` accepting OCI layers and `.wasm` while rejecting untrusted rootfs `.cwasm`; `run_wasi` running `lean_wasmtime_host` inside the container's rootfs & network namespace with `SIGTERM` drain).
+- **`FROM scratch` Wasm OCI image (`deploy/k8s/shim/`)**: `Dockerfile.wasm` packages only `/core.wasm` + `/site/pkg` (**820.9 KiB compressed / 3.52 MB uncompressed** — **18.5× smaller** than the 65 MB distroless image), paired with `runtimeclass.yaml`, `deployment-shim.yaml`, and `installer-daemonset.yaml`.
+- **Live `containerd 2.4.2` benchmarks (`ctr run --net-host --runtime io.containerd.lean.v1`, `oha`, 100% HTTP 200)**:
+  - **4 CPUs (`-c 64`)**: counter **58,750**, about **106,712**, islands-router **100,869**, `POST /api/get_count` **278,982**, `POST /api/increment_count` **261,884**, `GET /api/hello` **323,563**, static `counter.js` **270,145** req/s (beats native Axum and ntex on 7/7 endpoints inside a live containerd sandbox; `SIGTERM` drain verified clean).
+  - **1 CPU (`--cpu-quota 100000 --cpu-period 100000`, `LEAN_HOST_THREADS=1`, `-c 16`)**: counter **14,987**, about **26,203**, islands-router **27,355**, `POST /api/get_count` **67,688**, `POST /api/increment_count` **62,646**, `GET /api/hello` **77,523**, static `counter.js` **65,174** req/s (**3.0×–10.9×** faster than Spin 4.3 WASIp3; **2.4×–7.9×** faster than Cloudflare Workers).
 
 ## Open
 
