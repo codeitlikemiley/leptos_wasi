@@ -10,8 +10,8 @@ cargo build --release
 wasm-tools component unbundle app.wasm --module-dir core -o core/shell.wasm
 # Optional: precompile to AOT .cwasm for <5 ms cold start
 target/release/lean-wasmtime-host --precompile core/app.cwasm core/unbundled-module0.wasm
-target/release/lean-wasmtime-host --threads auto --admin-addr 0.0.0.0:9090 \
-  --addr 0.0.0.0:8080 core/app.cwasm
+target/release/lean-wasmtime-host --threads auto --admin-addr 127.0.0.1:9090 \
+  --addr 127.0.0.1:8080 core/app.cwasm
 ```
 
 Options, behaviour and limits: [docs/custom-host.md](../docs/custom-host.md).

@@ -148,8 +148,8 @@ wasm-tools component unbundle target/wasm32-wasip2/release/my_app.wasm \
 cargo build --release --manifest-path host/Cargo.toml
 # Optional: precompile to AOT .cwasm for <5 ms cold start
 host/target/release/lean-wasmtime-host --precompile core/app.cwasm core/unbundled-module0.wasm
-host/target/release/lean-wasmtime-host --threads auto --admin-addr 0.0.0.0:9090 \
-  --addr 0.0.0.0:8080 core/app.cwasm
+host/target/release/lean-wasmtime-host --threads auto --admin-addr 127.0.0.1:9090 \
+  --addr 127.0.0.1:8080 core/app.cwasm
 ```
 
 Or run the component on any `wasi:http` host:
