@@ -40,9 +40,9 @@ spec:
               install -m 0755 /usr/local/bin/containerd-shim-lean-v1 /host/usr/local/bin/containerd-shim-lean-v1
               has_lean_handler() {
                 awk '
-                  /^\[plugins\."?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))"?\.containerd\.runtimes\.lean\]$/ { in_lean=1; next }
-                  /^\[/ { in_lean=0 }
-                  in_lean && /^[[:space:]]*runtime_type[[:space:]]*=[[:space:]]*["'\'']io\.containerd\.lean\.v1["'\''][[:space:]]*$/ { found=1 }
+                  /^[[:space:]]*\[plugins\.[\047\042]?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))[\047\042]?\.containerd\.runtimes\.lean\][[:space:]]*$/ { in_lean=1; next }
+                  /^[[:space:]]*\[/ { in_lean=0 }
+                  in_lean && /^[[:space:]]*runtime_type[[:space:]]*=[[:space:]]*[\047\042]io\.containerd\.lean\.v1[\047\042][[:space:]]*$/ { found=1 }
                   END { exit(found ? 0 : 1) }
                 '
               }
