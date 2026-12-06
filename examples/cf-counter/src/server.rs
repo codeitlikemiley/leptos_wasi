@@ -1,9 +1,6 @@
 use leptos::config::get_configuration;
 use leptos::prelude::provide_context;
-use leptos_wasi::{
-    App,
-    workers::{WorkerBody, init_workers_spawner},
-};
+use leptos_wasi::{App, workers::init_workers_spawner};
 use std::rc::Rc;
 
 use crate::app::{GetCount, IncrementCount, shell};
@@ -29,10 +26,10 @@ thread_local! {
 /// files and `/style.css` are answered by the platform.
 #[worker::event(fetch)]
 async fn fetch(
-    req: worker::HttpRequest,
+    req: worker::web_sys::Request,
     env: worker::Env,
     _ctx: worker::Context,
-) -> worker::Result<http::Response<WorkerBody>> {
+) -> worker::Result<worker::web_sys::Response> {
     console_error_panic_hook::set_once();
     init_workers_spawner().map_err(worker_error)?;
 
@@ -40,13 +37,10 @@ async fn fetch(
 
     // `Env` is `Send + Sync` (the isolate is single-threaded), so it can be
     // captured directly; server functions recover it with `use_context`.
-    let response = app
-        .handle_worker_with_context(req, move || {
-            provide_context(env);
-        })
-        .await;
-
-    Ok(response)
+    app.handle_web_with_context(req, move || {
+        provide_context(env);
+    })
+    .await
 }
 
 fn worker_error(error: impl std::fmt::Display) -> worker::Error {

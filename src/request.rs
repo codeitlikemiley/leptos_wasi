@@ -99,7 +99,79 @@ thread_local! {
 /// never share `thread_local!` request state.
 #[cfg(feature = "workers")]
 #[derive(Clone)]
-pub(crate) struct WorkerRequestHeaders(pub(crate) std::sync::Arc<HeaderMap>);
+pub(crate) struct WorkerRequestHeaders(
+    pub(crate) std::sync::Arc<LazyWorkerHeaders>,
+);
+
+#[cfg(feature = "workers")]
+pub(crate) struct LazyWorkerHeaders {
+    loaded: std::sync::OnceLock<HeaderMap>,
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    raw: Option<SyncWebRequest>,
+}
+
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+struct SyncWebRequest(worker::web_sys::Request);
+
+// SAFETY: `wasm32` without `atomics` is single-threaded; `Owner` context is
+// only ever accessed on the same isolate thread that received the request.
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+unsafe impl Send for SyncWebRequest {}
+
+// SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+unsafe impl Sync for SyncWebRequest {}
+
+#[cfg(feature = "workers")]
+impl LazyWorkerHeaders {
+    pub(crate) fn eager(headers: HeaderMap) -> Self {
+        let loaded = std::sync::OnceLock::new();
+        let _ = loaded.set(headers);
+        Self {
+            loaded,
+            #[cfg(all(
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            raw: None,
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    pub(crate) fn lazy(request: worker::web_sys::Request) -> Self {
+        Self {
+            loaded: std::sync::OnceLock::new(),
+            raw: Some(SyncWebRequest(request)),
+        }
+    }
+
+    pub(crate) fn get(&self) -> &HeaderMap {
+        self.loaded.get_or_init(|| {
+            #[cfg(all(
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            if let Some(req) = &self.raw {
+                return crate::workers::header_map_from_web_headers(
+                    &req.0.headers(),
+                );
+            }
+            HeaderMap::new()
+        })
+    }
+}
 
 /// Makes `held` the current request until [`end`].
 #[cfg(feature = "wasi")]
@@ -136,7 +208,7 @@ pub fn with_headers<T>(f: impl FnOnce(&HeaderMap) -> T) -> T {
     if let Some(headers) =
         leptos::prelude::use_context::<WorkerRequestHeaders>()
     {
-        return f(&headers.0);
+        return f(headers.0.get());
     }
     #[cfg(feature = "wasi")]
     {

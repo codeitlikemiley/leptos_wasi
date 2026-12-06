@@ -4,10 +4,7 @@
 #![recursion_limit = "256"]
 
 use compare_app::{GetCount, Hello, IncrementCount, options, shell};
-use leptos_wasi_lean::{
-    App, Assets, Hydration,
-    workers::{WorkerBody, init_workers_spawner},
-};
+use leptos_wasi_lean::{App, Assets, Hydration, workers::init_workers_spawner};
 use std::rc::Rc;
 
 #[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
@@ -43,11 +40,11 @@ thread_local! {
 
 #[worker::event(fetch)]
 async fn fetch(
-    req: worker::HttpRequest,
+    req: worker::web_sys::Request,
     _env: worker::Env,
     _ctx: worker::Context,
-) -> worker::Result<http::Response<WorkerBody>> {
+) -> worker::Result<worker::web_sys::Response> {
     let _ = init_workers_spawner();
     let app = APP.with(Rc::clone);
-    Ok(app.handle_worker(req).await)
+    app.handle_web(req).await
 }

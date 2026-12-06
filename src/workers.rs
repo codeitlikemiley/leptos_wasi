@@ -10,7 +10,9 @@
 use crate::{
     App, Body, HTML, Mode, Reply, Rewrite, Scope, WorkerOverrides, forms,
     internal_error, page_body, refusal,
-    request::{self, BodyPolicy, Refused, WorkerRequestHeaders},
+    request::{
+        self, BodyPolicy, LazyWorkerHeaders, Refused, WorkerRequestHeaders,
+    },
 };
 use any_spawner::{CustomExecutor, Executor, ExecutorError};
 use axum::body::Body as AxumBody;
@@ -293,6 +295,13 @@ where
 }
 
 #[derive(Clone, Copy)]
+enum PageNav {
+    Full,
+    #[cfg(feature = "islands-router")]
+    IslandsRouter,
+}
+
+#[derive(Clone, Copy)]
 enum BodyMode {
     Send,
     HeadOnly,
@@ -471,6 +480,197 @@ impl App {
         self.handle_worker_with_context(request, || {}).await
     }
 
+    /// Handles a Cloudflare Worker `web_sys::Request` directly without
+    /// `worker`'s `http::Request`/`http::Response` bridge.
+    ///
+    /// Compared to [`App::handle_worker`], this skips eager JS-to-Wasm
+    /// header iteration on requests that never inspect headers and builds a
+    /// direct buffer `web_sys::Response` for ready bodies instead of piping
+    /// through a JS `ReadableStream` + `FixedLengthStream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`worker::Error`] if creating the JavaScript `Response` or
+    /// `Headers` object fails.
+    pub async fn handle_web(
+        &self,
+        request: worker::web_sys::Request,
+    ) -> worker::Result<worker::web_sys::Response> {
+        self.handle_web_with_context(request, || {}).await
+    }
+
+    /// Like [`App::handle_web`], but invokes `provide_ctx` inside the
+    /// request's reactive [`Owner`] so server functions and components can
+    /// read Worker bindings (such as `worker::Env` via
+    /// `leptos::prelude::provide_context`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`worker::Error`] if creating the JavaScript `Response` or
+    /// `Headers` object fails.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    pub async fn handle_web_with_context(
+        &self,
+        request: worker::web_sys::Request,
+        provide_ctx: impl FnOnce(),
+    ) -> worker::Result<worker::web_sys::Response> {
+        let method_str = request.method();
+        let method = parse_method(&method_str);
+        let body_mode = if method == Method::HEAD {
+            BodyMode::HeadOnly
+        } else {
+            BodyMode::Send
+        };
+        let url_str = request.url();
+        let target = path_and_query_from_url(&url_str);
+        let path = target.split_once('?').map_or(target, |(p, _)| p);
+
+        #[cfg(feature = "tracing")]
+        let _span = tracing::info_span!(
+            "request",
+            method = %method,
+            path = path,
+        )
+        .entered();
+
+        let lookup = if matches!(body_mode, BodyMode::HeadOnly) {
+            Method::GET
+        } else {
+            method
+        };
+
+        if let Some(handler) = self.server_fns.get(&(path, lookup.clone())) {
+            return self
+                .handle_web_server_fn(
+                    *handler,
+                    lookup,
+                    target,
+                    path,
+                    request,
+                    body_mode,
+                    provide_ctx,
+                )
+                .await;
+        }
+
+        if lookup != Method::GET {
+            let reply = Reply::text("Method not allowed")
+                .with_status(StatusCode::METHOD_NOT_ALLOWED);
+            return reply_to_web_response(reply, body_mode, None);
+        }
+
+        if let Some(reply) = self.handle_static_get(path, target) {
+            return reply_to_web_response(reply, body_mode, None);
+        }
+
+        #[cfg(feature = "islands-router")]
+        let nav = if request
+            .headers()
+            .get("islands-router")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            PageNav::IslandsRouter
+        } else {
+            PageNav::Full
+        };
+        #[cfg(not(feature = "islands-router"))]
+        let nav = PageNav::Full;
+
+        let shared_headers = Arc::new(LazyWorkerHeaders::lazy(request));
+        let (reply, scope) = self
+            .handle_worker_page(
+                lookup,
+                target,
+                path,
+                shared_headers,
+                nav,
+                provide_ctx,
+            )
+            .await;
+        reply_to_web_response(reply, body_mode, scope)
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal dispatch helper forwarding decomposed web Request parts"
+    )]
+    async fn handle_web_server_fn(
+        &self,
+        handler: crate::ServerFnHandler,
+        lookup: Method,
+        target: &str,
+        path: &str,
+        request: worker::web_sys::Request,
+        body_mode: BodyMode,
+        provide_ctx: impl FnOnce(),
+    ) -> worker::Result<worker::web_sys::Response> {
+        let load_headers = lookup != Method::GET
+            || self.headers == crate::RequestHeaders::Always
+            || self.parts;
+        let (shared_headers, body) = if lookup == Method::GET {
+            let shared = if load_headers {
+                Arc::new(LazyWorkerHeaders::eager(header_map_from_web_headers(
+                    &request.headers(),
+                )))
+            } else {
+                Arc::new(LazyWorkerHeaders::lazy(request))
+            };
+            (shared, AxumBody::empty())
+        } else {
+            let headers = header_map_from_web_headers(&request.headers());
+            let bytes =
+                match read_web_body_with_policy(&request, &headers, self.body)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(refused) => {
+                        return reply_to_web_response(
+                            refusal(refused),
+                            body_mode,
+                            None,
+                        );
+                    }
+                };
+            (
+                Arc::new(LazyWorkerHeaders::eager(headers)),
+                AxumBody::from(bytes),
+            )
+        };
+        let (reply, scope) = self
+            .run_worker_server_fn(
+                handler,
+                lookup,
+                target,
+                path,
+                shared_headers,
+                body,
+                provide_ctx,
+            )
+            .await;
+        reply_to_web_response(reply, body_mode, scope)
+    }
+
+    /// Native-target stub for [`App::handle_web_with_context`] so
+    /// `--all-features` checks compile on non-`wasm32` hosts.
+    ///
+    /// # Errors
+    ///
+    /// Always returns an error on non-`wasm32` targets.
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    pub async fn handle_web_with_context(
+        &self,
+        _request: worker::web_sys::Request,
+        _provide_ctx: impl FnOnce(),
+    ) -> worker::Result<worker::web_sys::Response> {
+        ready(Err(worker::Error::RustError(
+            "handle_web requires wasm32-unknown-unknown".to_owned(),
+        )))
+        .await
+    }
+
     /// Handles one Cloudflare Workers [`worker::HttpRequest`], calling
     /// `provide_ctx` inside the request's reactive [`Owner`] so server
     /// functions and components can read Worker bindings (such as
@@ -544,15 +744,27 @@ impl App {
             return reply_to_http(reply, body_mode, None);
         }
 
-        self.handle_worker_page(
-            lookup,
-            target,
-            path,
-            headers,
-            body_mode,
-            provide_ctx,
-        )
-        .await
+        #[cfg(feature = "islands-router")]
+        let nav = if headers.contains_key("islands-router") {
+            PageNav::IslandsRouter
+        } else {
+            PageNav::Full
+        };
+        #[cfg(not(feature = "islands-router"))]
+        let nav = PageNav::Full;
+
+        let shared_headers = Arc::new(LazyWorkerHeaders::eager(headers));
+        let (reply, scope) = self
+            .handle_worker_page(
+                lookup,
+                target,
+                path,
+                shared_headers,
+                nav,
+                provide_ctx,
+            )
+            .await;
+        reply_to_http(reply, body_mode, scope)
     }
 
     fn handle_static_get(&self, path: &str, target: &str) -> Option<Reply> {
@@ -621,16 +833,44 @@ impl App {
                 }
             }
         };
+        let shared_headers = Arc::new(LazyWorkerHeaders::eager(headers));
+        let (reply, scope) = self
+            .run_worker_server_fn(
+                handler,
+                lookup,
+                target,
+                path,
+                shared_headers,
+                body,
+                provide_ctx,
+            )
+            .await;
+        reply_to_http(reply, body_mode, scope)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal dispatch helper shared by HttpRequest and web_sys paths"
+    )]
+    async fn run_worker_server_fn(
+        &self,
+        handler: crate::ServerFnHandler,
+        lookup: Method,
+        target: &str,
+        path: &str,
+        shared_headers: Arc<LazyWorkerHeaders>,
+        body: AxumBody,
+        provide_ctx: impl FnOnce(),
+    ) -> (Reply, Option<Scope>) {
         let load_headers = lookup != Method::GET
             || self.headers == crate::RequestHeaders::Always
             || self.parts;
-        let shared_headers = Arc::new(headers);
         let mut req = Request::new(body);
         if load_headers {
-            *req.headers_mut() = (*shared_headers).clone();
+            *req.headers_mut() = shared_headers.get().clone();
         }
         let Ok(uri) = target.parse() else {
-            return reply_to_http(internal_error(), body_mode, None);
+            return (internal_error(), None);
         };
         *req.uri_mut() = uri;
         *req.method_mut() = lookup.clone();
@@ -639,7 +879,7 @@ impl App {
         let overrides = WorkerOverrides::default();
         let parts = self
             .parts
-            .then(|| build_request_parts(&lookup, target, &shared_headers))
+            .then(|| build_request_parts(&lookup, target, shared_headers.get()))
             .flatten();
         scope.owner.with(|| {
             provide_context(WorkerRequestHeaders(Arc::clone(&shared_headers)));
@@ -679,13 +919,13 @@ impl App {
             forms::apply(
                 &mut reply.status,
                 &mut reply.headers,
-                &shared_headers,
+                shared_headers.get(),
             );
         }
 
         let (body, scope_for_body) = drain_axum_body(body, scope);
         reply.body = body;
-        reply_to_http(reply, body_mode, scope_for_body)
+        (reply, scope_for_body)
     }
 
     fn render_worker_stream(
@@ -721,24 +961,22 @@ impl App {
         lookup: Method,
         target: &str,
         path: &str,
-        headers: HeaderMap,
-        body_mode: BodyMode,
+        shared_headers: Arc<LazyWorkerHeaders>,
+        nav: PageNav,
         provide_ctx: impl FnOnce(),
-    ) -> Response<WorkerBody> {
+    ) -> (Reply, Option<Scope>) {
         let Some(page) = self.page.as_ref() else {
-            return reply_to_http(
+            return (
                 Reply::text("Not found").with_status(StatusCode::NOT_FOUND),
-                body_mode,
                 None,
             );
         };
 
         let (slot, mode, status) = self.resolve_page_route(path, target);
 
-        let shared_headers = Arc::new(headers);
         let parts = self
             .parts
-            .then(|| build_request_parts(&lookup, target, &shared_headers))
+            .then(|| build_request_parts(&lookup, target, shared_headers.get()))
             .flatten();
         let scope = new_ssr_scope();
         let overrides = WorkerOverrides::default();
@@ -748,7 +986,9 @@ impl App {
 
         #[cfg(feature = "islands-router")]
         let navigation =
-            slot.is_none() && shared_headers.contains_key("islands-router");
+            slot.is_none() && matches!(nav, PageNav::IslandsRouter);
+        #[cfg(not(feature = "islands-router"))]
+        let _ = nav;
         #[cfg(feature = "islands-router")]
         let mode = if navigation && mode == Mode::OutOfOrder {
             Mode::InOrder
@@ -793,11 +1033,7 @@ impl App {
         if let Some(slot) = slot {
             let page = collect_html(&scope.owner, html, rewrite).await;
             self.cached.borrow_mut()[slot].1 = Some(page.clone());
-            return reply_to_http(
-                Reply::new(StatusCode::OK, HTML, page),
-                body_mode,
-                None,
-            );
+            return (Reply::new(StatusCode::OK, HTML, page), None);
         }
 
         #[cfg_attr(
@@ -815,10 +1051,7 @@ impl App {
                 .insert(header::CONTENT_SECURITY_POLICY, policy);
         }
 
-        finish_worker_page(
-            reply, mode, html, rewrite, scope, &overrides, body_mode,
-        )
-        .await
+        finish_worker_page(reply, mode, html, rewrite, scope, &overrides).await
     }
 
     fn resolve_page_route(
@@ -869,17 +1102,16 @@ async fn finish_worker_page(
     rewrite: Option<Rewrite>,
     scope: Scope,
     overrides: &WorkerOverrides,
-    body_mode: BodyMode,
-) -> Response<WorkerBody> {
+) -> (Reply, Option<Scope>) {
     if mode == Mode::Async {
         let page = collect_html(&scope.owner, html, rewrite).await;
         overrides.apply(&mut reply);
         reply.body = Body::Full(page);
-        return reply_to_http(reply, body_mode, None);
+        return (reply, None);
     }
 
     let Body::Stream(mut stream) = page_body(html, rewrite) else {
-        return reply_to_http(internal_error(), body_mode, None);
+        return (internal_error(), None);
     };
 
     let mut only: Option<Bytes> = None;
@@ -907,7 +1139,7 @@ async fn finish_worker_page(
     if ended {
         let body = only.unwrap_or_else(|| Bytes::from(ready_buf));
         reply.body = Body::Full(body);
-        return reply_to_http(reply, body_mode, None);
+        return (reply, None);
     }
 
     let prefix = if let Some(first) = only {
@@ -919,7 +1151,194 @@ async fn finish_worker_page(
     };
     reply.body =
         Body::Stream(Box::pin(futures::stream::iter(prefix).chain(stream)));
-    reply_to_http(reply, body_mode, Some(scope))
+    (reply, Some(scope))
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(target_arch = "wasm32", not(target_feature = "atomics"))
+    )),
+    expect(dead_code, reason = "used by handle_web on wasm32 and unit tests")
+)]
+fn parse_method(method: &str) -> Method {
+    match method {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "HEAD" => Method::HEAD,
+        "PUT" => Method::PUT,
+        "DELETE" => Method::DELETE,
+        "PATCH" => Method::PATCH,
+        "OPTIONS" => Method::OPTIONS,
+        other => Method::from_bytes(other.as_bytes()).unwrap_or(Method::GET),
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(target_arch = "wasm32", not(target_feature = "atomics"))
+    )),
+    expect(dead_code, reason = "used by handle_web on wasm32 and unit tests")
+)]
+fn path_and_query_from_url(url: &str) -> &str {
+    let after_scheme = match url.find("://") {
+        Some(idx) => &url[idx + 3..],
+        None => url,
+    };
+    let rest = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => return "/",
+    };
+    match rest.find('#') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+pub(crate) fn header_map_from_web_headers(
+    from_headers: &worker::web_sys::Headers,
+) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for entry in from_headers.entries().into_iter().flatten() {
+        let pair: worker::js_sys::Array = entry.into();
+        let Some(key) = pair.get(0).as_string() else {
+            continue;
+        };
+        let Some(val) = pair.get(1).as_string() else {
+            continue;
+        };
+        if let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(key.as_bytes()),
+            HeaderValue::from_str(&val),
+        ) {
+            map.append(name, value);
+        }
+    }
+    map
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+async fn read_web_body_with_policy(
+    request: &worker::web_sys::Request,
+    headers: &HeaderMap,
+    policy: BodyPolicy,
+) -> Result<Bytes, Refused> {
+    let declared = request::content_length(headers)?;
+    if let Some(len) = declared
+        && u64::try_from(policy.max_bytes).is_ok_and(|max| len > max)
+    {
+        return Err(Refused::TooLarge);
+    }
+    if declared == Some(0) {
+        return Ok(Bytes::new());
+    }
+    if declared.is_some() {
+        let promise = request.array_buffer().map_err(|_| Refused::Failed)?;
+        let future = worker::wasm_bindgen_futures::JsFuture::from(promise);
+        let value = match policy.timeout {
+            Some(timeout) => {
+                let mut delay =
+                    std::pin::pin!(worker::Delay::from(clamp_delay(timeout)));
+                let mut fut = std::pin::pin!(future);
+                match futures::future::select(fut.as_mut(), delay.as_mut())
+                    .await
+                {
+                    futures::future::Either::Left((res, _)) => {
+                        res.map_err(|_| Refused::Failed)?
+                    }
+                    futures::future::Either::Right(((), _)) => {
+                        return Err(Refused::TimedOut);
+                    }
+                }
+            }
+            None => future.await.map_err(|_| Refused::Failed)?,
+        };
+        let array = worker::js_sys::Uint8Array::new(&value);
+        let len = usize::try_from(array.byte_length()).unwrap_or(usize::MAX);
+        if len > policy.max_bytes {
+            return Err(Refused::TooLarge);
+        }
+        return Ok(Bytes::from(array.to_vec()));
+    }
+    let Some(stream) = request.body() else {
+        return Ok(Bytes::new());
+    };
+    let body = worker::Body::new(stream);
+    read_body_with_policy(body, headers, policy).await
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn reply_to_web_response(
+    mut reply: Reply,
+    body_mode: BodyMode,
+    scope: Option<Scope>,
+) -> worker::Result<worker::web_sys::Response> {
+    match reply.body {
+        Body::Stream(_) if matches!(body_mode, BodyMode::Send) => {
+            let http_resp = reply_to_http(reply, body_mode, scope);
+            worker::IntoResponse::into_raw(http_resp)
+                .map_err(|err| worker::Error::RustError(err.into().to_string()))
+        }
+        Body::Stream(_) => {
+            let init = build_web_response_init(reply.status, &reply.headers)?;
+            worker::web_sys::Response::new_with_opt_u8_array_and_init(
+                None, &init,
+            )
+            .map_err(Into::into)
+        }
+        Body::Full(bytes) => {
+            if matches!(body_mode, BodyMode::HeadOnly) {
+                if !reply.headers.contains_key(header::CONTENT_LENGTH) {
+                    reply.headers.insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from(bytes.len()),
+                    );
+                }
+                let init =
+                    build_web_response_init(reply.status, &reply.headers)?;
+                return worker::web_sys::Response::new_with_opt_u8_array_and_init(
+                    None, &init,
+                )
+                .map_err(Into::into);
+            }
+            let init = build_web_response_init(reply.status, &reply.headers)?;
+            if bytes.is_empty() {
+                return worker::web_sys::Response::new_with_opt_u8_array_and_init(
+                    None, &init,
+                )
+                .map_err(Into::into);
+            }
+            // SAFETY: `Uint8Array::view` borrows `bytes` in Wasm linear memory
+            // without reallocating; `new_with_opt_buffer_source_and_init`
+            // synchronously copies the bytes into V8's Response buffer before
+            // returning, while `bytes` stays live and untouched.
+            let view = unsafe { worker::js_sys::Uint8Array::view(&bytes) };
+            worker::web_sys::Response::new_with_opt_buffer_source_and_init(
+                Some(&view),
+                &init,
+            )
+            .map_err(Into::into)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn build_web_response_init(
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> worker::Result<worker::web_sys::ResponseInit> {
+    let web_headers = worker::web_sys::Headers::new()?;
+    for (name, value) in headers {
+        if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
+            web_headers.append(name.as_str(), val)?;
+        }
+    }
+    let init = worker::web_sys::ResponseInit::new();
+    init.set_status(status.as_u16());
+    init.set_headers(&web_headers);
+    Ok(init)
 }
 
 #[cfg(test)]
@@ -1116,5 +1535,20 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("/")
         );
+    }
+
+    #[test]
+    fn url_target_and_method_parsing_avoid_allocations() {
+        assert_eq!(path_and_query_from_url("https://example.com"), "/");
+        assert_eq!(path_and_query_from_url("https://example.com/"), "/");
+        assert_eq!(
+            path_and_query_from_url("https://example.com/about?x=1#top"),
+            "/about?x=1"
+        );
+        assert_eq!(path_and_query_from_url("/api/hello?a=b"), "/api/hello?a=b");
+        assert_eq!(parse_method("GET"), Method::GET);
+        assert_eq!(parse_method("POST"), Method::POST);
+        assert_eq!(parse_method("HEAD"), Method::HEAD);
+        assert_eq!(parse_method("CUSTOM").as_str(), "CUSTOM");
     }
 }
