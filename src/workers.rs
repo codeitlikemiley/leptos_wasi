@@ -526,6 +526,50 @@ impl App {
         self.handle_web_with_context(request, || {}).await
     }
 
+    /// Handles a raw `web_sys::Request` synchronously when possible, returning
+    /// either a `web_sys::Response` directly (zero JS `Promise` / microtask
+    /// overhead for synchronous pages, static assets, and ready server
+    /// functions) or a JS `Promise<Response>` when the request must `.await`
+    /// (such as reading a non-empty `POST` body or streaming `<Suspense>`).
+    ///
+    /// Intended for a synchronous `#[wasm_bindgen] pub fn fetch(...) -> JsValue`
+    /// Worker entrypoint.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[must_use]
+    pub fn handle_web_js(
+        app: std::rc::Rc<Self>,
+        request: worker::web_sys::Request,
+    ) -> worker::wasm_bindgen::JsValue {
+        Self::handle_web_js_with_context(app, request, || {})
+    }
+
+    /// Like [`App::handle_web_js`], running `provide_ctx` inside the request's
+    /// reactive `Owner` before server functions or SSR execute.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[must_use]
+    pub fn handle_web_js_with_context(
+        app: std::rc::Rc<Self>,
+        request: worker::web_sys::Request,
+        provide_ctx: impl FnOnce() + 'static,
+    ) -> worker::wasm_bindgen::JsValue {
+        let mut fut = Box::pin(async move {
+            match app.handle_web_with_context(request, provide_ctx).await {
+                Ok(resp) => Ok(worker::wasm_bindgen::JsValue::from(resp)),
+                Err(err) => Err(worker::wasm_bindgen::JsValue::from(err)),
+            }
+        });
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(val)) => val,
+            Poll::Ready(Err(err)) => {
+                worker::js_sys::Promise::reject(&err).into()
+            }
+            Poll::Pending => {
+                worker::wasm_bindgen_futures::future_to_promise(fut).into()
+            }
+        }
+    }
+
     /// Like [`App::handle_web`], but invokes `provide_ctx` inside the
     /// request's reactive [`Owner`] so server functions and components can
     /// read Worker bindings (such as `worker::Env` via

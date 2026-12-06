@@ -38,13 +38,13 @@ thread_local! {
     static APP: Rc<App> = Rc::new(build_app());
 }
 
-#[worker::event(fetch)]
-async fn fetch(
+#[worker::wasm_bindgen::prelude::wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
+pub fn fetch(
     req: worker::web_sys::Request,
     _env: worker::Env,
-    _ctx: worker::Context,
-) -> worker::Result<worker::web_sys::Response> {
+    _ctx: worker::wasm_bindgen::JsValue,
+) -> worker::wasm_bindgen::JsValue {
     let _ = init_workers_spawner();
     let app = APP.with(Rc::clone);
-    app.handle_web(req).await
+    App::handle_web_js(app, req)
 }
