@@ -1,0 +1,23 @@
+[package]
+name = "compare-wasix"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+compare-app = { path = "../app", features = ["ssr"] }
+leptos = { version = "=0.8.22", features = ["ssr"] }
+leptos-wasi-lean = { path = "../../..", default-features = false, features = ["wasix", "meta", "nonce", "islands-router", "external-hydration"] }
+
+[workspace]
+
+[patch.crates-io]
+leptos = { path = "../../../vendor/leptos" }
+leptos_meta = { path = "../../../vendor/leptos_meta" }
+leptos_router = { path = "../../../vendor/leptos_router" }
+tachys = { path = "../../../vendor/tachys" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

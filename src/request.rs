@@ -97,13 +97,13 @@ thread_local! {
 /// Per-request headers installed on the reactive [`leptos::prelude::Owner`]
 /// under `workers` or `wasip3` so concurrent interleaved requests in one
 /// instance never share `thread_local!` request state.
-#[cfg(any(feature = "workers", feature = "wasip3"))]
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
 #[derive(Clone)]
 pub(crate) struct WorkerRequestHeaders(
     pub(crate) std::sync::Arc<LazyWorkerHeaders>,
 );
 
-#[cfg(any(feature = "workers", feature = "wasip3"))]
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
 pub(crate) struct LazyWorkerHeaders {
     loaded: std::sync::OnceLock<HeaderMap>,
     #[cfg(all(
@@ -168,7 +168,7 @@ unsafe impl Send for SyncWebRequest {}
 // SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
 unsafe impl Sync for SyncWebRequest {}
 
-#[cfg(any(feature = "workers", feature = "wasip3"))]
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
 impl LazyWorkerHeaders {
     pub(crate) fn eager(headers: HeaderMap) -> Self {
         let loaded = std::sync::OnceLock::new();
@@ -274,7 +274,7 @@ pub(crate) fn end() -> Option<Held> {
 /// Runs `f` with the request headers, fetching them on first use.
 /// Outside a request, `f` sees an empty map.
 pub fn with_headers<T>(f: impl FnOnce(&HeaderMap) -> T) -> T {
-    #[cfg(any(feature = "workers", feature = "wasip3"))]
+    #[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
     if let Some(headers) =
         leptos::prelude::use_context::<WorkerRequestHeaders>()
     {

@@ -35,6 +35,8 @@ mod routes;
 mod split;
 #[cfg(feature = "wasip3")]
 pub mod wasip3;
+#[cfg(feature = "wasix")]
+pub mod wasix;
 #[cfg(feature = "workers")]
 pub mod workers;
 
@@ -147,15 +149,15 @@ pub(crate) struct Overrides {
 }
 
 /// Per-request [`Overrides`] stored on the reactive [`Owner`] under `workers`
-/// or `wasip3` so concurrent interleaved requests in one instance never share
-/// `thread_local!` response state.
-#[cfg(any(feature = "workers", feature = "wasip3"))]
+/// or `wasip3` or `wasix` so concurrent interleaved requests in one instance
+/// never share `thread_local!` response state.
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
 #[derive(Clone, Default)]
 pub(crate) struct WorkerOverrides(
     std::sync::Arc<std::sync::Mutex<Option<Overrides>>>,
 );
 
-#[cfg(any(feature = "workers", feature = "wasip3"))]
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
 impl WorkerOverrides {
     pub(crate) fn apply(&self, reply: &mut Reply) {
         let taken = self
@@ -184,7 +186,7 @@ thread_local! {
 
 impl ResponseOptions {
     fn edit(change: impl FnOnce(&mut Overrides)) {
-        #[cfg(any(feature = "workers", feature = "wasip3"))]
+        #[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
         if let Some(slot) = leptos::prelude::use_context::<WorkerOverrides>() {
             let mut guard = slot
                 .0
@@ -242,7 +244,12 @@ impl ResponseOptions {
     }
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) fn apply_overrides(reply: &mut Reply, mut o: Overrides) {
     if let Some(status) = o.status {
         reply.status = status;
@@ -269,12 +276,22 @@ pub fn use_response() -> ResponseOptions {
 }
 
 /// The reactive scope a streamed reply must be polled in.
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) struct Scope {
     pub(crate) owner: Owner,
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 impl Scope {
     pub(crate) fn new() -> Self {
         Self {
@@ -1021,7 +1038,12 @@ fn render(
     }
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) fn page_body(
     html: impl Stream<Item = String> + 'static,
     rewrite: Option<Rewrite>,
@@ -1035,14 +1057,24 @@ pub(crate) fn page_body(
 }
 
 /// Per-page edits to the rendered HTML, only built when a feature needs one.
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) struct Rewrite {
     pub(crate) split: Option<(Split, leptos::PrefetchLazyFn)>,
     pub(crate) crossorigin: Option<(String, String)>,
     pub(crate) nonce: Option<String>,
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 impl Rewrite {
     /// Applies every edit in one scan of `<head>` and at most one copy.
     pub(crate) fn chunk(&mut self, chunk: String) -> String {
@@ -1088,19 +1120,34 @@ impl Rewrite {
 }
 
 /// Appends `kept` then `insert` to the rewritten chunk, starting it if needed.
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 fn splice(out: &mut Option<String>, capacity: usize, kept: &str, insert: &str) {
     let out = out.get_or_insert_with(|| String::with_capacity(capacity + 256));
     out.push_str(kept);
     out.push_str(insert);
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) fn internal_error() -> Reply {
     Reply::text("Internal error").with_status(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-#[cfg(any(feature = "wasi", feature = "workers", feature = "wasip3"))]
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasip3",
+    feature = "wasix"
+))]
 pub(crate) fn refusal(refused: Refused) -> Reply {
     let message = match refused {
         Refused::BadLength => "Invalid Content-Length",

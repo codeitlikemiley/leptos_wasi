@@ -1,12 +1,13 @@
 # leptos_wasi ultra
 
-Leptos on WebAssembly servers — **faster than native Axum and ntex** on SSR pages, with sandboxed memory limits, timeouts, and multi-runtime deployment across **Kubernetes**, **Wasmtime**, **Spin 4.x / SpinKube (WASIp3)**, and **Cloudflare Workers**.
+Leptos on WebAssembly servers — **faster than native Axum and ntex** on SSR pages, with sandboxed memory limits, timeouts, and multi-runtime deployment across **Kubernetes**, **Wasmtime**, **Spin 4.x / SpinKube (WASIp3)**, **WASIX / Wasmer Edge**, and **Cloudflare Workers**.
 
 Two parts:
 
 - **The adapter** (`leptos-wasi-lean`, this crate): runs a Leptos app on
   `wasi:http` Preview 2 (`default = ["wasi"]`, 9 host calls/req or 0 on the
   custom host), **WASI Preview 3** (`wasip3` feature for Spin 4.x / SpinKube),
+  **WASIX / Wasmer Edge** (`wasix` feature, direct POSIX TCP HTTP/1.1 server),
   or **Cloudflare Workers** (`workers` feature, direct Web API fast path).
 - **The custom host** (`host/`): a Kubernetes-ready Wasmtime server built for
   this adapter. It calls the app's handler directly over a shared memory
@@ -42,18 +43,18 @@ Median of 3 rotated rounds (`benchmarks/compare/bench.py`), req/s (p99):
 
 ### 1 CPU (16 connections) — all deployment targets
 
-Same app across native servers, Wasmtime, Kubernetes AOT `.cwasm`, Cloudflare
+Same app across native servers, Wasmtime, Kubernetes AOT `.cwasm`, WASIX (`wasmer 7.6.0`), Cloudflare
 Workers (`workerd`), and Spin 4.3 (`WASIp3` vs `WASIp2`), req/s:
 
-| Endpoint | **Lean (custom host / K8s AOT)** | Axum (native) | ntex (native) | Lean (`wasmtime serve`) | Cloudflare (`workerd`) | Spin 4.3 (`WASIp3`) | Spin 4.3 (`WASIp2`) | Orig `leptos_wasi` (`wasmtime serve`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Counter page (`GET /`) | **14,449** (AOT: **15,768**) | 8,520 | 8,067 | 8,982 | 6,172 | 4,933 | 1,004 | 5,549 |
-| About page (`GET /about`) | **26,489** (AOT: **26,869**) | 13,372 | 11,411 | 11,532 | 8,678 | 5,702 | 1,068 | 6,878 |
-| Islands-router nav | **26,888** | 12,960 | 10,713 | 11,410 | 8,396 | 5,514 | 919 | 6,435 |
-| `POST /api/get_count` | **67,062** (AOT: **77,189**) | 68,979 | 68,208 | 14,757 | 11,487 | 6,299 | 1,166 | 12,989 |
-| `POST /api/increment_count` | **59,515** (AOT: **63,499**) | 61,518 | 60,743 | 12,894 | 7,957 | 5,767 | 1,149 | 11,235 |
-| `GET /api/hello` (JSON) | **90,189** (AOT: **90,346**) | 71,344 | 70,153 | 23,249 | 13,609 | 8,002 | 1,255 | 15,301 |
-| Static `counter.js` | **79,680** (AOT: **78,392**) | 15,825 | 10,940 | 13,345 | 11,625 | 7,856 | 389 | 5,688 |
+| Endpoint | **Lean (custom host / K8s AOT)** | Axum (native) | ntex (native) | **WASIX (`wasmer 7.6.0`)** | Lean (`wasmtime serve`) | Cloudflare (`workerd`) | Spin 4.3 (`WASIp3`) | Spin 4.3 (`WASIp2`) | Orig `leptos_wasi` (`wasmtime serve`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Counter page (`GET /`) | **14,449** (AOT: **15,768**) | 8,520 | 8,067 | **6,318** | 8,982 | 6,172 | 4,933 | 1,004 | 5,549 |
+| About page (`GET /about`) | **26,489** (AOT: **26,869**) | 13,372 | 11,411 | **10,911** | 11,532 | 8,678 | 5,702 | 1,068 | 6,878 |
+| Islands-router nav | **26,888** | 12,960 | 10,713 | **11,129** | 11,410 | 8,396 | 5,514 | 919 | 6,435 |
+| `POST /api/get_count` | **67,062** (AOT: **77,189**) | 68,979 | 68,208 | **24,660** | 14,757 | 11,487 | 6,299 | 1,166 | 12,989 |
+| `POST /api/increment_count` | **59,515** (AOT: **63,499**) | 61,518 | 60,743 | **24,388** | 12,894 | 7,957 | 5,767 | 1,149 | 11,235 |
+| `GET /api/hello` (JSON) | **90,189** (AOT: **90,346**) | 71,344 | 70,153 | **26,543** | 23,249 | 13,609 | 8,002 | 1,255 | 15,301 |
+| Static `counter.js` | **79,680** (AOT: **78,392**) | 15,825 | 10,940 | **28,691** | 13,345 | 11,625 | 7,856 | 389 | 5,688 |
 
 ### Kubernetes cold start, containerd shim, & container footprint
 
@@ -93,6 +94,7 @@ comparison app is on
 | **Standard `wasi:http` Preview 2** (`wasmtime serve`, Spin) | `wasi` (default) | [docs/getting-started.md](docs/getting-started.md) |
 | **Spin 4.x / SpinKube (WASIp3)** (`wasi:http/handler@0.3.2`, 4.9×–20.2× over WASIp2) | `wasip3` | [benchmarks/compare/spin-p3](benchmarks/compare/spin-p3) |
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
+| **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1, **6.3k–28.7k req/s** on 1 CPU) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
 
 ## Get started
 
@@ -189,8 +191,8 @@ include complete apps for islands, hydration, and Cloudflare Workers.
   natively by the custom host (`--assets`), with path traversal checks.
 - Outbound HTTP/HTTPS, timers and streamed responses.
 - Request limits: body size, `Content-Length` checks and timeouts.
-- Multi-runtime targets: WASIp2 (`wasi`), WASIp3 (`wasip3`), Cloudflare Workers
-  (`workers`), and Kubernetes-native custom Wasmtime host.
+- Multi-runtime targets: WASIp2 (`wasi`), WASIp3 (`wasip3`), WASIX (`wasix`),
+  Cloudflare Workers (`workers`), and Kubernetes-native custom Wasmtime host.
 
 Each optional feature is off by default, so requests that don't use it don't
 pay for it.
@@ -210,13 +212,13 @@ pay for it.
 
 | Path | Contents |
 |---|---|
-| `src/` | The adapter (`wasi`, `wasip3`, and `workers` backends) |
+| `src/` | The adapter (`wasi`, `wasip3`, `wasix`, and `workers` backends) |
 | `host/` | The Kubernetes-ready custom Wasmtime host (library + CLI) |
 | `shim/` | `containerd-shim-lean-v1` (`containerd-shim-wasm` / `RuntimeClass: lean`) |
 | `deploy/k8s/` | Distroless AOT `Dockerfile`, K8s / HPA / KEDA manifests, and `shim/` (`FROM scratch` Wasm OCI + `RuntimeClass`) |
 | `vendor/` | Patched `leptos`, `leptos_meta`, `leptos_router` and `tachys` |
 | `examples/` | `islands`, `hydrate`, and `cf-counter` (Cloudflare Workers) example apps |
-| `benchmarks/` | Same-app comparison (Axum, ntex, Wasmtime, Workers, Spin WASIp3), host benchmarks, and bench guest |
+| `benchmarks/` | Same-app comparison (Axum, ntex, Wasmtime, Workers, Spin WASIp3, WASIX/Wasmer), host benchmarks, and bench guest |
 | `docs/` | Guides and full benchmark results |
 
 ## Limitations
