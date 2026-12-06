@@ -117,21 +117,21 @@ pub(crate) struct LazyWorkerHeaders {
 ))]
 struct SyncWebRequest(worker::web_sys::Request);
 
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
 // SAFETY: `wasm32` without `atomics` is single-threaded; `Owner` context is
 // only ever accessed on the same isolate thread that received the request.
-#[cfg(all(
-    feature = "workers",
-    target_arch = "wasm32",
-    not(target_feature = "atomics")
-))]
 unsafe impl Send for SyncWebRequest {}
 
-// SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
 #[cfg(all(
     feature = "workers",
     target_arch = "wasm32",
     not(target_feature = "atomics")
 ))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
 unsafe impl Sync for SyncWebRequest {}
 
 #[cfg(feature = "workers")]

@@ -17,7 +17,7 @@ use crate::{
 use any_spawner::{CustomExecutor, Executor, ExecutorError};
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header,
 };
@@ -43,6 +43,33 @@ enum InitState {
 
 static SPAWNER_INIT: OnceLock<InitState> = OnceLock::new();
 
+#[cfg(target_arch = "wasm32")]
+std::thread_local! {
+    /// Short-lived local task queue active ONLY during synchronous
+    /// `drain_ready_chunks` polling (never across an `.await`). Tasks pushed
+    /// while `Some` are polled once synchronously in FIFO order; any task that
+    /// is still `Poll::Pending` is immediately handed off to
+    /// `worker::wasm_bindgen_futures::spawn_local`.
+    static SYNC_QUEUE: std::cell::RefCell<
+        Option<std::collections::VecDeque<any_spawner::PinnedLocalFuture<()>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_or_queue(future: any_spawner::PinnedLocalFuture<()>) {
+    let fallback = SYNC_QUEUE.with(|slot| {
+        if let Some(queue) = slot.borrow_mut().as_mut() {
+            queue.push_back(future);
+            None
+        } else {
+            Some(future)
+        }
+    });
+    if let Some(future) = fallback {
+        worker::wasm_bindgen_futures::spawn_local(future);
+    }
+}
+
 /// [`any_spawner::CustomExecutor`] backed by Cloudflare Workers' JavaScript
 /// microtask queue (`worker::wasm_bindgen_futures::spawn_local`).
 #[derive(Debug, Default)]
@@ -51,14 +78,14 @@ pub struct WorkersExecutor;
 impl CustomExecutor for WorkersExecutor {
     fn spawn(&self, future: any_spawner::PinnedFuture<()>) {
         #[cfg(target_arch = "wasm32")]
-        worker::wasm_bindgen_futures::spawn_local(future);
+        spawn_or_queue(future);
         #[cfg(not(target_arch = "wasm32"))]
         drop(future);
     }
 
     fn spawn_local(&self, future: any_spawner::PinnedLocalFuture<()>) {
         #[cfg(target_arch = "wasm32")]
-        worker::wasm_bindgen_futures::spawn_local(future);
+        spawn_or_queue(future);
         #[cfg(not(target_arch = "wasm32"))]
         drop(future);
     }
@@ -216,7 +243,7 @@ impl<F: Future> Future for OwnerFuture<'_, F> {
 #[cfg(target_arch = "wasm32")]
 fn clamp_delay(timeout: Duration) -> Duration {
     // `worker::Delay` converts to JS `setTimeout` milliseconds (`i32`).
-    const MAX_MS: u128 = i32::MAX as u128;
+    const MAX_MS: u128 = 2_147_483_647;
     let ms = timeout.as_millis().clamp(1, MAX_MS);
     let ms = u64::try_from(ms).unwrap_or(u64::from(u32::MAX));
     Duration::from_millis(ms)
@@ -1095,6 +1122,110 @@ fn build_rewrite(
     })
 }
 
+fn drain_ready_chunks(
+    owner: &Owner,
+    stream: &mut Pin<Box<dyn Stream<Item = Bytes>>>,
+) -> (Option<Bytes>, Vec<u8>, bool) {
+    struct SyncWake(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for SyncWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let wake = Arc::new(SyncWake(std::sync::atomic::AtomicBool::new(false)));
+    let waker = std::task::Waker::from(Arc::clone(&wake));
+    let mut cx = Context::from_waker(&waker);
+    let mut only: Option<Bytes> = None;
+    let mut ready_buf: Vec<u8> = Vec::new();
+    // Cap synchronous self-wakes (such as `leptos::task::tick().await` inside
+    // `leptos_meta::inject_meta_context`) so a misbehaving future cannot spin.
+    let mut self_wakes = 0u8;
+
+    let ended = owner.with(|| {
+        #[cfg(target_arch = "wasm32")]
+        struct SyncQueueGuard;
+        #[cfg(target_arch = "wasm32")]
+        impl Drop for SyncQueueGuard {
+            fn drop(&mut self) {
+                let leftover = SYNC_QUEUE.with(|slot| slot.borrow_mut().take());
+                if let Some(queue) = leftover {
+                    for fut in queue {
+                        worker::wasm_bindgen_futures::spawn_local(fut);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _guard = {
+            SYNC_QUEUE.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() =
+                        Some(std::collections::VecDeque::new());
+                }
+            });
+            SyncQueueGuard
+        };
+
+        loop {
+            wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            match stream.as_mut().poll_next(&mut cx) {
+                Poll::Ready(Some(chunk))
+                    if only.is_none() && ready_buf.is_empty() =>
+                {
+                    only = Some(chunk);
+                }
+                Poll::Ready(Some(chunk)) => {
+                    if let Some(first) = only.take() {
+                        ready_buf.reserve(first.len() + chunk.len() + 64);
+                        ready_buf.extend_from_slice(&first);
+                    }
+                    ready_buf.extend_from_slice(&chunk);
+                }
+                Poll::Ready(None) => break true,
+                Poll::Pending => {
+                    #[cfg(target_arch = "wasm32")]
+                    let drained_any = {
+                        let tasks = SYNC_QUEUE.with(|slot| {
+                            slot.borrow_mut()
+                                .as_mut()
+                                .map(std::mem::take)
+                                .unwrap_or_default()
+                        });
+                        let had = !tasks.is_empty();
+                        for mut task in tasks {
+                            let mut task_cx =
+                                Context::from_waker(std::task::Waker::noop());
+                            if task.as_mut().poll(&mut task_cx).is_pending() {
+                                worker::wasm_bindgen_futures::spawn_local(task);
+                            }
+                        }
+                        had
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let drained_any = false;
+
+                    if (drained_any
+                        || wake.0.load(std::sync::atomic::Ordering::Relaxed))
+                        && self_wakes < 8
+                    {
+                        self_wakes += 1;
+                        continue;
+                    }
+                    break false;
+                }
+            }
+        }
+    });
+
+    (only, ready_buf, ended)
+}
+
 async fn finish_worker_page(
     mut reply: Reply,
     mode: Mode,
@@ -1114,25 +1245,38 @@ async fn finish_worker_page(
         return (internal_error(), None);
     };
 
-    let mut only: Option<Bytes> = None;
-    let mut ready_buf: Vec<u8> = Vec::new();
-    let ended = scope.owner.with(|| {
-        loop {
-            match stream.next().now_or_never() {
-                Some(Some(chunk)) if only.is_none() && ready_buf.is_empty() => {
-                    only = Some(chunk);
-                }
-                Some(Some(chunk)) => {
+    let (mut only, mut ready_buf, mut ended) =
+        drain_ready_chunks(&scope.owner, &mut stream);
+
+    // When `leptos_meta::inject_meta_context` is active, it awaits one
+    // `Executor::tick()` microtask before yielding the first HTML chunk.
+    // Waiting for that first chunk (the shell, which must be ready before any
+    // bytes can be sent anyway) lets synchronous pages finish into `Body::Full`
+    // and use the direct `Uint8Array` `Response` path instead of a JS
+    // `ReadableStream`, while real `<Suspense>` streams still start streaming
+    // immediately once the shell arrives.
+    if !ended && only.is_none() && ready_buf.is_empty() {
+        match OwnerFuture::new(&scope.owner, stream.next()).await {
+            Some(first) => {
+                only = Some(first);
+                let (more_only, more_buf, more_ended) =
+                    drain_ready_chunks(&scope.owner, &mut stream);
+                if let Some(chunk) = more_only {
                     if let Some(first) = only.take() {
                         ready_buf.extend_from_slice(&first);
                     }
                     ready_buf.extend_from_slice(&chunk);
+                } else if !more_buf.is_empty() {
+                    if let Some(first) = only.take() {
+                        ready_buf.extend_from_slice(&first);
+                    }
+                    ready_buf.extend_from_slice(&more_buf);
                 }
-                Some(None) => break true,
-                None => break false,
+                ended = more_ended;
             }
+            None => ended = true,
         }
-    });
+    }
 
     overrides.apply(&mut reply);
 
@@ -1197,21 +1341,40 @@ fn path_and_query_from_url(url: &str) -> &str {
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+mod js_headers_bridge {
+    use worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    #[wasm_bindgen(
+        wasm_bindgen = worker::wasm_bindgen,
+        inline_js = "
+export function flatten_web_headers(h) {
+  let out = '';
+  for (const [k, v] of h) out += k + '\\0' + v + '\\0';
+  return out;
+}
+"
+    )]
+    extern "C" {
+        pub(crate) fn flatten_web_headers(
+            h: &worker::web_sys::Headers,
+        ) -> String;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 pub(crate) fn header_map_from_web_headers(
     from_headers: &worker::web_sys::Headers,
 ) -> HeaderMap {
+    let flat = js_headers_bridge::flatten_web_headers(from_headers);
     let mut map = HeaderMap::new();
-    for entry in from_headers.entries().into_iter().flatten() {
-        let pair: worker::js_sys::Array = entry.into();
-        let Some(key) = pair.get(0).as_string() else {
-            continue;
-        };
-        let Some(val) = pair.get(1).as_string() else {
-            continue;
-        };
+    let mut parts = flat.split('\0');
+    while let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+        if key.is_empty() {
+            break;
+        }
         if let (Ok(name), Ok(value)) = (
             http::header::HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_str(&val),
+            HeaderValue::from_str(val),
         ) {
             map.append(name, value);
         }
