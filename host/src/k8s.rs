@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
+
+const MAX_ADMIN_CONNECTIONS: usize = 64;
 
 /// Whether Prometheus counters (`requests_total`, `responses_5xx_total`) are
 /// tracked per request.
@@ -131,14 +133,19 @@ impl RuntimeState {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    /// Tracks one active request; decrements `in_flight` on drop.
-    pub(crate) fn track_request(self: &Arc<Self>) -> InFlightGuard {
+    /// Tracks one active request (from first received bytes through response
+    /// completion); decrements `in_flight` on drop.
+    pub(crate) fn track_in_flight(self: &Arc<Self>) -> InFlightGuard {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-        if self.track_metrics {
-            self.requests_total.fetch_add(1, Ordering::Relaxed);
-        }
         InFlightGuard {
             state: Arc::clone(self),
+        }
+    }
+
+    /// Records one dispatched HTTP request when Prometheus metrics are enabled.
+    pub(crate) fn record_request(&self) {
+        if self.track_metrics {
+            self.requests_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -332,12 +339,39 @@ pub async fn run_admin(
     state: Arc<RuntimeState>,
 ) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    serve_admin_listener(listener, state).await
+}
+
+/// Serves the Kubernetes admin endpoints on an already-bound non-blocking
+/// [`std::net::TcpListener`] with bounded concurrency.
+///
+/// # Errors
+///
+/// Returns an error if converting the listener or accepting a connection fails.
+pub async fn run_admin_listener(
+    std_listener: std::net::TcpListener,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
+    let listener = TcpListener::from_std(std_listener)?;
+    serve_admin_listener(listener, state).await
+}
+
+async fn serve_admin_listener(
+    listener: TcpListener,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_admin_connection(stream, &state).await;
                 });
             }
@@ -510,7 +544,8 @@ mod tests {
         state.set_ready();
         assert!(state.is_ready(), "ready after set_ready");
 
-        let guard = state.track_request();
+        let guard = state.track_in_flight();
+        state.record_request();
         state.record_5xx();
         let text = state.render_prometheus();
         assert!(

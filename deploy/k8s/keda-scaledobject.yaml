@@ -13,6 +13,9 @@ metadata:
   name: leptos-lean-host
   labels:
     app.kubernetes.io/name: leptos-lean-host
+    # Match your Prometheus Operator `serviceMonitorSelector` (default for
+    # kube-prometheus-stack Helm release "monitoring"):
+    release: monitoring
 spec:
   selector:
     matchLabels:
@@ -37,7 +40,9 @@ spec:
     - type: prometheus
       metadata:
         serverAddress: http://prometheus-operated.monitoring.svc:9090
-        query: sum(rate(lean_host_requests_total{service="leptos-lean-host"}[2m]))
+        # Update `namespace="default"` to match the namespace where this
+        # ScaledObject and Service are deployed.
+        query: sum(rate(lean_host_requests_total{namespace="default",service="leptos-lean-host"}[2m]))
         threshold: "5000"
 ---
 # Example KEDA HTTP Add-on scale-to-zero manifest (uncomment when KEDA HTTP

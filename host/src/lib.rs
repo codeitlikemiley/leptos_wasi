@@ -413,7 +413,7 @@ impl Pool {
         mut writer: OwnedWriteHalf,
         out: &mut Vec<u8>,
     ) -> Option<OwnedWriteHalf> {
-        let _in_flight = self.state.track_request();
+        self.state.record_request();
         out.clear();
         if !self.assets.is_empty()
             && self.assets.respond(
@@ -747,6 +747,50 @@ impl Deadline {
     }
 }
 
+async fn read_next_bytes(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    buf: &mut Vec<u8>,
+    deadline: &mut Deadline,
+    started: &mut bool,
+    pool: &Pool,
+) -> Option<std::io::Result<usize>> {
+    let armed = if buf.is_empty() {
+        *started = false;
+        pool.options
+            .idle_timeout
+            .map(|limit| deadline.arm(limit))
+            .is_some()
+    } else {
+        if !*started {
+            *started = true;
+            deadline.set(pool.options.read_timeout);
+        }
+        true
+    };
+    if buf.is_empty() {
+        if armed {
+            tokio::select! {
+                biased;
+                read = reader.read_buf(buf) => Some(read),
+                () = &mut deadline.sleep => None,
+                () = pool.state.notified_shutdown() => None,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                read = reader.read_buf(buf) => Some(read),
+                () = pool.state.notified_shutdown() => None,
+            }
+        }
+    } else {
+        tokio::select! {
+            biased;
+            read = reader.read_buf(buf) => Some(read),
+            () = &mut deadline.sleep => None,
+        }
+    }
+}
+
 async fn connection(pool: Rc<Pool>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let (mut reader, writer) = stream.into_split();
@@ -755,6 +799,7 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
     let mut out = Vec::with_capacity(8192);
     let mut deadline = Deadline::new();
     let mut started = false;
+    let mut active_guard = None;
     loop {
         let mut start = 0;
         loop {
@@ -773,6 +818,8 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
                     return;
                 }
                 Parsed::Ready(request, used) => {
+                    active_guard
+                        .get_or_insert_with(|| pool.state.track_in_flight());
                     let Some(current) = writer.take() else {
                         return;
                     };
@@ -785,8 +832,13 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
             }
         }
         buf.drain(..start);
-        if buf.is_empty() && pool.state.is_draining() {
-            return;
+        if buf.is_empty() {
+            drop(active_guard.take());
+            if pool.state.is_draining() {
+                return;
+            }
+        } else {
+            active_guard.get_or_insert_with(|| pool.state.track_in_flight());
         }
         if buf.capacity() - buf.len() < 4096 {
             buf.reserve(8192);
@@ -794,50 +846,30 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
         // A started request must arrive in full within `read_timeout` of
         // its first bytes; between requests a connection may idle for
         // `idle_timeout`.
-        let armed = if buf.is_empty() {
-            started = false;
-            pool.options
-                .idle_timeout
-                .map(|limit| deadline.arm(limit))
-                .is_some()
-        } else {
-            if !started {
-                started = true;
-                deadline.set(pool.options.read_timeout);
+        let Some(read) = read_next_bytes(
+            &mut reader,
+            &mut buf,
+            &mut deadline,
+            &mut started,
+            &pool,
+        )
+        .await
+        else {
+            if !buf.is_empty()
+                && let Some(writer) = writer.take()
+            {
+                simple(writer, &mut out, 408, imports::reason(408)).await;
             }
-            true
-        };
-        let read = if buf.is_empty() {
-            if armed {
-                tokio::select! {
-                    biased;
-                    read = reader.read_buf(&mut buf) => read,
-                    () = &mut deadline.sleep => return,
-                    () = pool.state.notified_shutdown() => return,
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    read = reader.read_buf(&mut buf) => read,
-                    () = pool.state.notified_shutdown() => return,
-                }
-            }
-        } else {
-            tokio::select! {
-                biased;
-                read = reader.read_buf(&mut buf) => read,
-                () = &mut deadline.sleep => {
-                    if let Some(writer) = writer.take() {
-                        simple(writer, &mut out, 408, imports::reason(408))
-                            .await;
-                    }
-                    return;
-                }
-            }
+            return;
         };
         match read {
             Ok(0) | Err(_) => return,
-            Ok(_) => {}
+            Ok(_) => {
+                if !buf.is_empty() {
+                    active_guard
+                        .get_or_insert_with(|| pool.state.track_in_flight());
+                }
+            }
         }
     }
 }
@@ -1048,6 +1080,42 @@ pub fn run(options: Options) -> Result<()> {
     run_with_state(options, &state)
 }
 
+fn spawn_supervisor(
+    admin_listener: Option<(SocketAddr, std::net::TcpListener)>,
+    signal_state: Arc<RuntimeState>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        rt.block_on(async move {
+            let admin_task = admin_listener.map(|(addr, listener)| {
+                let admin_state = Arc::clone(&signal_state);
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        k8s::run_admin_listener(listener, admin_state).await
+                    {
+                        eprintln!("admin server failed on {addr}: {error:?}");
+                    }
+                })
+            });
+            tokio::select! {
+                () = k8s::wait_for_shutdown_signal() => {
+                    signal_state.begin_drain();
+                    signal_state.notified_finished().await;
+                }
+                () = signal_state.notified_finished() => {}
+            }
+            if let Some(task) = admin_task {
+                let _ = task.await;
+            }
+        });
+    })
+}
+
 /// Runs the server using a caller-supplied [`RuntimeState`], enabling
 /// embedding inside containerd shims (`containerd-shim-wasm`) or tests.
 ///
@@ -1101,38 +1169,17 @@ pub fn run_with_state(
     }
     let assets =
         Assets::load(&options.assets, options.assets_cache_control.clone())?;
+    let admin_listener = match options.admin_addr {
+        Some(addr) => {
+            let listener = std::net::TcpListener::bind(addr)
+                .with_context(|| format!("failed to bind admin {addr}"))?;
+            listener.set_nonblocking(true)?;
+            Some((addr, listener))
+        }
+        None => None,
+    };
     let bound_workers = Arc::new(AtomicUsize::new(0));
-    let signal_state = Arc::clone(state);
-    let admin_addr = options.admin_addr;
-    let supervisor = std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return;
-        };
-        rt.block_on(async move {
-            let admin_task = admin_addr.map(|addr| {
-                let admin_state = Arc::clone(&signal_state);
-                tokio::spawn(async move {
-                    if let Err(error) = k8s::run_admin(addr, admin_state).await
-                    {
-                        eprintln!("admin server failed on {addr}: {error:?}");
-                    }
-                })
-            });
-            tokio::select! {
-                () = k8s::wait_for_shutdown_signal() => {
-                    signal_state.begin_drain();
-                    signal_state.notified_finished().await;
-                }
-                () = signal_state.notified_finished() => {}
-            }
-            if let Some(task) = admin_task {
-                let _ = task.await;
-            }
-        });
-    });
+    let supervisor = spawn_supervisor(admin_listener, Arc::clone(state));
 
     let options = Arc::new(options);
     let workers: Vec<_> = (0..options.threads)
@@ -1145,7 +1192,17 @@ pub fn run_with_state(
                 Arc::clone(&bound_workers),
             );
             std::thread::spawn(move || {
-                worker(lanes, options, assets, state, bound_workers)
+                let result = worker(
+                    lanes,
+                    options,
+                    assets,
+                    Arc::clone(&state),
+                    bound_workers,
+                );
+                if result.is_err() {
+                    state.begin_drain();
+                }
+                result
             })
         })
         .collect();
@@ -1239,6 +1296,88 @@ mod tests {
             err.to_string().contains("second.wasm"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn occupied_admin_port_fails_startup_immediately() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port");
+        let addr = occupied.local_addr().expect("local_addr");
+        let options = Options {
+            addr: "127.0.0.1:0".parse().expect("valid addr"),
+            admin_addr: Some(addr),
+            threads: 1,
+            static_mode: true,
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let err = run_with_state(options, &state)
+            .expect_err("occupied admin port must fail startup");
+        assert!(
+            err.to_string().contains("failed to bind admin"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn split_post_body_completes_during_drain() {
+        use std::io::{Read, Write};
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("reserve free port");
+        let addr = probe.local_addr().expect("local_addr");
+        drop(probe);
+
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            shutdown_timeout: Duration::from_secs(5),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+
+        let mut stream = loop {
+            if state.is_ready()
+                && let Ok(conn) = std::net::TcpStream::connect(addr)
+            {
+                break conn;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+
+        // Send headers + first half of a POST body, then trigger drain before
+        // the remaining body bytes arrive.
+        stream
+            .write_all(b"POST /upload HTTP/1.1\r\ncontent-length: 6\r\n\r\nabc")
+            .expect("write first half");
+        stream.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(30));
+
+        state.begin_drain();
+        std::thread::sleep(Duration::from_millis(30));
+
+        stream.write_all(b"def").expect("write second half");
+        stream.flush().expect("flush");
+
+        let mut reply = [0u8; 256];
+        let n = stream.read(&mut reply).expect("read response");
+        let text = std::str::from_utf8(&reply[..n]).expect("utf8 reply");
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "split POST should finish cleanly during drain, got: {text:?}"
+        );
+        drop(stream);
+
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean drain exit");
     }
 
     #[test]

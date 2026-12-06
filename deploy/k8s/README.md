@@ -48,9 +48,14 @@ kubectl apply -f deploy/k8s/deployment.yaml
 kubectl apply -f deploy/k8s/service.yaml
 kubectl apply -f deploy/k8s/pdb.yaml
 
-# Choose ONE autoscaler (KEDA creates its own HPA and conflicts with hpa.yaml):
+# Choose ONE autoscaler (KEDA creates its own HPA and conflicts with hpa.yaml;
+# if migrating from HPA to KEDA, run `kubectl delete hpa leptos-lean-host` first):
 # Option 1: Built-in Kubernetes CPU HPA
 kubectl apply -f deploy/k8s/hpa.yaml
 # Option 2: Prometheus ServiceMonitor + KEDA request-rate autoscaling
+# (Ensure `ServiceMonitor.metadata.labels.release` matches your Prometheus
+# `serviceMonitorSelector`, set `namespace="..."` in the PromQL query to your
+# target namespace, and verify `lean_host_requests_total` is scraped in
+# Prometheus before enabling KEDA.)
 # kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 ```
