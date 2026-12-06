@@ -1,0 +1,72 @@
+# Optional Prometheus Operator `ServiceMonitor` + KEDA `ScaledObject` driven by
+# `lean-wasmtime-host`'s `/metrics` endpoint.
+#
+# NOTE: Do NOT apply `hpa.yaml` alongside `keda-scaledobject.yaml` — KEDA
+# manages its own HPA for `leptos-lean-host` and rejects duplicate HPAs.
+#
+# For SpinKube-style scale-to-zero on HTTP traffic, install the KEDA HTTP
+# Add-on and apply the `HTTPScaledObject` example below. With AOT `.cwasm`
+# precompilation, pods wake from zero in <10 ms.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: leptos-lean-host
+  labels:
+    app.kubernetes.io/name: leptos-lean-host
+    # Match your Prometheus Operator `serviceMonitorSelector` (default for
+    # kube-prometheus-stack Helm release "monitoring"):
+    release: monitoring
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: leptos-lean-host
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: leptos-lean-host
+spec:
+  scaleTargetRef:
+    name: leptos-lean-host
+  pollingInterval: 15
+  cooldownPeriod: 60
+  minReplicaCount: 1
+  maxReplicaCount: 50
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        # Update `namespace="default"` to match the namespace where this
+        # ScaledObject and Service are deployed.
+        query: sum(rate(lean_host_requests_total{namespace="default",service="leptos-lean-host"}[2m]))
+        threshold: "5000"
+---
+# Example KEDA HTTP Add-on scale-to-zero manifest (uncomment when KEDA HTTP
+# Add-on is installed; do not combine with the ScaledObject above or hpa.yaml):
+#
+# apiVersion: http.keda.sh/v1alpha1
+# kind: HTTPScaledObject
+# metadata:
+#   name: leptos-lean-host-http
+# spec:
+#   hosts:
+#     - leptos.example.com
+#   scaleTargetRef:
+#     name: leptos-lean-host
+#     kind: Deployment
+#     apiVersion: apps/v1
+#     service: leptos-lean-host
+#     port: 80
+#   replicas:
+#     min: 0
+#     max: 50
+#   scaledownPeriod: 300
+#   scalingMetric:
+#     requestRate:
+#       granularity: 1s
+#       targetValue: 5000
+#       window: 1m

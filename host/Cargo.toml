@@ -70,7 +70,7 @@ bytes = "1"
 getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 socket2 = { version = "0.5", features = ["all"] }
-tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros", "signal"] }
 wasmtime = { version = "=50.0.0", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "pooling-allocator", "runtime", "std"] }
 
 [features]

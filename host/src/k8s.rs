@@ -1,0 +1,684 @@
+//! Kubernetes lifecycle, health/readiness probes, Prometheus metrics, and
+//! cgroup-aware thread sizing for `lean-wasmtime-host`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore};
+
+const MAX_ADMIN_CONNECTIONS: usize = 64;
+const MAX_ADMIN_CONNECTIONS_PER_IP: usize = 8;
+const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether Prometheus counters (`requests_total`, `responses_5xx_total`) are
+/// tracked per request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetricsMode {
+    /// Skip request/error counter updates (zero atomic overhead on benchmarks).
+    Disabled,
+    /// Record request and 5xx counters for `/metrics`.
+    Enabled,
+}
+
+/// Shared runtime health, graceful-shutdown state, and Prometheus metrics.
+#[derive(Debug)]
+pub struct RuntimeState {
+    ready: AtomicBool,
+    draining: AtomicBool,
+    finished: AtomicBool,
+    in_flight: AtomicUsize,
+    requests_total: AtomicU64,
+    responses_5xx: AtomicU64,
+    worker_threads: usize,
+    track_metrics: bool,
+    shutdown: Notify,
+    drained: Notify,
+    finished_notify: Notify,
+}
+
+impl RuntimeState {
+    /// Creates a new runtime state with `ready = false` until workers bind.
+    pub fn new(worker_threads: usize, metrics: MetricsMode) -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            requests_total: AtomicU64::new(0),
+            responses_5xx: AtomicU64::new(0),
+            worker_threads,
+            track_metrics: metrics == MetricsMode::Enabled,
+            shutdown: Notify::new(),
+            drained: Notify::new(),
+            finished_notify: Notify::new(),
+        })
+    }
+
+    /// Marks the server ready to receive Kubernetes traffic (`/readyz` = 200).
+    pub fn set_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the server is ready and not draining.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+            && !self.draining.load(Ordering::Acquire)
+    }
+
+    /// Returns whether graceful shutdown has started.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Returns whether all worker threads have finished shutting down.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Marks all workers finished, allowing epoch tickers and the admin server
+    /// to exit cleanly after graceful drain completes.
+    pub fn mark_finished(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.finished_notify.notify_waiters();
+        }
+    }
+
+    /// Waits until all workers have finished shutting down.
+    pub async fn notified_finished(&self) {
+        let notified = self.finished_notify.notified();
+        if self.is_finished() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Initiates graceful shutdown: flips `/readyz` to 503 and wakes workers.
+    pub fn begin_drain(&self) {
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            self.shutdown.notify_waiters();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                self.drained.notify_waiters();
+            }
+        }
+    }
+
+    /// Waits until graceful shutdown is requested.
+    pub async fn notified_shutdown(&self) {
+        let notified = self.shutdown.notified();
+        if self.is_draining() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Waits until all in-flight requests finish or `timeout` elapses.
+    ///
+    /// Returns the number of requests still in flight (`0` on clean drain).
+    pub async fn wait_drained(&self, timeout: Duration) -> usize {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drained.notified();
+                if self.in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Tracks one active request (from first received bytes through response
+    /// completion); decrements `in_flight` on drop.
+    pub(crate) fn track_in_flight(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlightGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// Records one dispatched HTTP request when Prometheus metrics are enabled.
+    pub(crate) fn record_request(&self) {
+        if self.track_metrics {
+            self.requests_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a 5xx response when Prometheus metrics are enabled.
+    pub(crate) fn record_5xx(&self) {
+        if self.track_metrics {
+            self.responses_5xx.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Formats metrics in Prometheus text exposition format (version 0.0.4).
+    pub fn render_prometheus(&self) -> String {
+        let ready = u8::from(self.is_ready());
+        let draining = u8::from(self.is_draining());
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let requests = self.requests_total.load(Ordering::Relaxed);
+        let errors_5xx = self.responses_5xx.load(Ordering::Relaxed);
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(
+            out,
+            "# HELP lean_host_ready Whether the host is ready to serve traffic (1 = ready, 0 = not ready).\n\
+             # TYPE lean_host_ready gauge\n\
+             lean_host_ready {ready}\n\
+             # HELP lean_host_draining Whether graceful shutdown drain is active (1 = draining, 0 = normal).\n\
+             # TYPE lean_host_draining gauge\n\
+             lean_host_draining {draining}\n\
+             # HELP lean_host_in_flight_requests Number of HTTP requests currently in flight.\n\
+             # TYPE lean_host_in_flight_requests gauge\n\
+             lean_host_in_flight_requests {in_flight}\n\
+             # HELP lean_host_requests_total Total HTTP requests handled since startup.\n\
+             # TYPE lean_host_requests_total counter\n\
+             lean_host_requests_total {requests}\n\
+             # HELP lean_host_responses_5xx_total Total 5xx responses returned by the host.\n\
+             # TYPE lean_host_responses_5xx_total counter\n\
+             lean_host_responses_5xx_total {errors_5xx}\n\
+             # HELP lean_host_worker_threads Number of SO_REUSEPORT worker threads.\n\
+             # TYPE lean_host_worker_threads gauge\n\
+             lean_host_worker_threads {}",
+            self.worker_threads
+        );
+        out
+    }
+}
+
+pub(crate) struct InFlightGuard {
+    state: Arc<RuntimeState>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.state.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.state.is_draining() {
+            self.state.drained.notify_waiters();
+        }
+    }
+}
+
+/// Detects the effective CPU thread count, honoring Linux cgroup v2/v1 CPU
+/// quotas when running inside a container, falling back to
+/// [`std::thread::available_parallelism`].
+pub fn detect_threads() -> usize {
+    if let Some(quota) = read_cgroup_v2_cpus().or_else(read_cgroup_v1_cpus) {
+        let capped = match read_cpuset_cpus() {
+            Some(cpuset) => quota.min(cpuset),
+            None => quota,
+        };
+        return capped.max(1);
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .max(1)
+}
+
+fn read_cpuset_cpus() -> Option<usize> {
+    let content =
+        std::fs::read_to_string("/sys/fs/cgroup/cpuset.cpus.effective")
+            .or_else(|_| {
+                std::fs::read_to_string("/sys/fs/cgroup/cpuset/cpuset.cpus")
+            })
+            .ok()?;
+    parse_cpuset_list(&content)
+}
+
+/// Parses a Linux cpuset list (e.g. `"0-3"`, `"0,2,4-5"`) into a CPU count.
+pub(crate) fn parse_cpuset_list(content: &str) -> Option<usize> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0usize;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if let Some((start, end)) = part.split_once('-') {
+            let start: usize = start.parse().ok()?;
+            let end: usize = end.parse().ok()?;
+            if end < start {
+                return None;
+            }
+            total = total.checked_add(end - start + 1)?;
+        } else {
+            let _: usize = part.parse().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+fn read_cgroup_v2_cpus() -> Option<usize> {
+    let content = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
+    parse_cgroup_v2_cpu_max(&content)
+}
+
+fn read_cgroup_v1_cpus() -> Option<usize> {
+    let quota =
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").ok()?;
+    let period =
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us").ok()?;
+    parse_cgroup_v1_quota(&quota, &period)
+}
+
+/// Parses Linux cgroup v2 `cpu.max` (`"<quota> <period>"` or `"max <period>"`).
+pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
+    let mut parts = content.split_whitespace();
+    let quota = parts.next()?;
+    if quota == "max" {
+        return None;
+    }
+    let quota: u64 = quota.parse().ok()?;
+    let period: u64 = parts.next()?.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    let cpus = quota.div_ceil(period);
+    usize::try_from(cpus).ok().map(|n| n.max(1))
+}
+
+/// Parses Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`.
+pub(crate) fn parse_cgroup_v1_quota(
+    quota_str: &str,
+    period_str: &str,
+) -> Option<usize> {
+    let quota: i64 = quota_str.trim().parse().ok()?;
+    let period: i64 = period_str.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    let quota = u64::try_from(quota).ok()?;
+    let period = u64::try_from(period).ok()?;
+    let cpus = quota.div_ceil(period);
+    usize::try_from(cpus).ok().map(|n| n.max(1))
+}
+
+/// Waits for `SIGTERM` (on Unix) or `SIGINT` (`Ctrl+C`).
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = match tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        ) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                eprintln!("failed to install SIGTERM handler: {error}");
+                None
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(signal) = sigterm.as_mut() {
+                    signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs the lightweight Kubernetes admin server (`/healthz`, `/readyz`,
+/// `/metrics`) on `addr` until all workers finish shutting down.
+///
+/// # Errors
+///
+/// Returns an error if binding `addr` or accepting a TCP connection fails.
+pub async fn run_admin(
+    addr: SocketAddr,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_admin_listener(listener, state).await
+}
+
+/// Serves the Kubernetes admin endpoints on an already-bound non-blocking
+/// [`std::net::TcpListener`] with bounded concurrency.
+///
+/// # Errors
+///
+/// Returns an error if converting the listener or accepting a connection fails.
+pub async fn run_admin_listener(
+    std_listener: std::net::TcpListener,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
+    let listener = TcpListener::from_std(std_listener)?;
+    serve_admin_listener(listener, state).await
+}
+
+struct PeerSlots {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PeerSlotGuard {
+    slots: Arc<PeerSlots>,
+    ip: IpAddr,
+}
+
+impl PeerSlots {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlotGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= MAX_ADMIN_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(PeerSlotGuard {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .slots
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+async fn serve_admin_listener(
+    listener: TcpListener,
+    state: Arc<RuntimeState>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
+    let per_ip = Arc::new(PeerSlots::new());
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                // Cap concurrency both globally and per peer IP so a metrics
+                // scraper or slow caller on one IP cannot exhaust all admin
+                // slots and starve kubelet probes from the node IP.
+                let Some(peer_guard) = per_ip.try_acquire(peer.ip()) else {
+                    drop(stream);
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(peer_guard);
+                    drop(stream);
+                    continue;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _peer_guard = peer_guard;
+                    let _ = handle_admin_connection(stream, &state).await;
+                });
+            }
+            () = state.notified_finished() => break,
+        }
+    }
+    Ok(())
+}
+
+async fn handle_admin_connection(
+    mut stream: TcpStream,
+    state: &RuntimeState,
+) -> Result<()> {
+    let mut buf = [0u8; 2048];
+    let n =
+        tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut buf)).await??;
+    if n == 0 {
+        return Ok(());
+    }
+    let line = buf[..n]
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+    let mut parts = line.split(|&b| b == b' ');
+    let method = parts.next().unwrap_or(&[]);
+    let target = parts.next().unwrap_or(&[]);
+    let path = target.split(|&b| b == b'?').next().unwrap_or(target);
+
+    let body_mode = if method == b"HEAD" {
+        AdminBody::HeadOnly
+    } else {
+        AdminBody::Include
+    };
+    if method != b"GET" && method != b"HEAD" {
+        write_admin_response(
+            &mut stream,
+            body_mode,
+            405,
+            "Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "method not allowed\n",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match path {
+        b"/healthz" | b"/livez" => {
+            write_admin_response(
+                &mut stream,
+                body_mode,
+                200,
+                "OK",
+                "text/plain; charset=utf-8",
+                "ok\n",
+            )
+            .await?;
+        }
+        b"/readyz" => {
+            if state.is_ready() {
+                write_admin_response(
+                    &mut stream,
+                    body_mode,
+                    200,
+                    "OK",
+                    "text/plain; charset=utf-8",
+                    "ready\n",
+                )
+                .await?;
+            } else {
+                write_admin_response(
+                    &mut stream,
+                    body_mode,
+                    503,
+                    "Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "not ready\n",
+                )
+                .await?;
+            }
+        }
+        b"/metrics" => {
+            let body = state.render_prometheus();
+            write_admin_response(
+                &mut stream,
+                body_mode,
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &body,
+            )
+            .await?;
+        }
+        _ => {
+            write_admin_response(
+                &mut stream,
+                body_mode,
+                404,
+                "Not Found",
+                "text/plain; charset=utf-8",
+                "not found\n",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdminBody {
+    Include,
+    HeadOnly,
+}
+
+async fn write_admin_response(
+    stream: &mut TcpStream,
+    body_mode: AdminBody,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         content-type: {content_type}\r\n\
+         content-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    );
+    tokio::time::timeout(ADMIN_IO_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        if body_mode == AdminBody::Include {
+            stream.write_all(body.as_bytes()).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cgroup_v2_cpu_max() {
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000\n"), Some(2));
+        assert_eq!(parse_cgroup_v2_cpu_max("50000 100000\n"), Some(1));
+        assert_eq!(parse_cgroup_v2_cpu_max("250000 100000\n"), Some(3));
+        assert_eq!(parse_cgroup_v2_cpu_max("0 100000\n"), None);
+    }
+
+    #[test]
+    fn parses_cgroup_v1_quota() {
+        assert_eq!(parse_cgroup_v1_quota("-1\n", "100000\n"), None);
+        assert_eq!(parse_cgroup_v1_quota("200000\n", "100000\n"), Some(2));
+        assert_eq!(parse_cgroup_v1_quota("50000\n", "100000\n"), Some(1));
+        assert_eq!(parse_cgroup_v1_quota("150000\n", "100000\n"), Some(2));
+    }
+
+    #[test]
+    fn parses_cpuset_lists() {
+        assert_eq!(parse_cpuset_list("0-3\n"), Some(4));
+        assert_eq!(parse_cpuset_list("0,2,4-5\n"), Some(4));
+        assert_eq!(parse_cpuset_list("0\n"), Some(1));
+        assert_eq!(parse_cpuset_list(""), None);
+    }
+
+    #[test]
+    fn runtime_state_transitions_and_metrics() {
+        let state = RuntimeState::new(4, MetricsMode::Enabled);
+        assert!(!state.is_ready(), "starts not ready");
+        state.set_ready();
+        assert!(state.is_ready(), "ready after set_ready");
+
+        let guard = state.track_in_flight();
+        state.record_request();
+        state.record_5xx();
+        let text = state.render_prometheus();
+        assert!(
+            text.contains("lean_host_ready 1"),
+            "missing ready gauge: {text}"
+        );
+        assert!(
+            text.contains("lean_host_in_flight_requests 1"),
+            "missing in_flight gauge: {text}"
+        );
+        assert!(
+            text.contains("lean_host_requests_total 1"),
+            "missing requests_total counter: {text}"
+        );
+        assert!(
+            text.contains("lean_host_responses_5xx_total 1"),
+            "missing 5xx counter: {text}"
+        );
+
+        state.begin_drain();
+        assert!(!state.is_ready(), "not ready once draining");
+        assert!(state.is_draining(), "draining flag set");
+        drop(guard);
+        assert!(
+            state
+                .render_prometheus()
+                .contains("lean_host_in_flight_requests 0"),
+            "in_flight should return to 0 after guard drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_drained_returns_immediately_when_idle() {
+        let state = RuntimeState::new(1, MetricsMode::Disabled);
+        state.begin_drain();
+        assert_eq!(state.wait_drained(Duration::from_secs(1)).await, 0);
+    }
+
+    #[test]
+    fn peer_slots_isolate_peers_and_release_on_drop() {
+        let slots = Arc::new(PeerSlots::new());
+        let scraper: IpAddr = "10.0.0.10".parse().expect("valid ip");
+        let kubelet: IpAddr = "10.0.0.1".parse().expect("valid ip");
+
+        let mut scraper_guards = Vec::new();
+        for _ in 0..MAX_ADMIN_CONNECTIONS_PER_IP {
+            scraper_guards.push(
+                slots
+                    .try_acquire(scraper)
+                    .expect("scraper slot within per-IP limit"),
+            );
+        }
+        assert!(
+            slots.try_acquire(scraper).is_none(),
+            "scraper should be capped at MAX_ADMIN_CONNECTIONS_PER_IP"
+        );
+        // Kubelet from another IP still gets probe slots.
+        let kubelet_guard = slots
+            .try_acquire(kubelet)
+            .expect("kubelet probe IP must not be starved by scraper IP");
+        drop(kubelet_guard);
+
+        // Dropping a scraper guard frees its slot.
+        scraper_guards.pop();
+        assert!(
+            slots.try_acquire(scraper).is_some(),
+            "slot should be reusable after drop"
+        );
+    }
+}
