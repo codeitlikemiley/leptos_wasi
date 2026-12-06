@@ -621,9 +621,14 @@ impl App {
                 }
             }
         };
+        let load_headers = lookup != Method::GET
+            || self.headers == crate::RequestHeaders::Always
+            || self.parts;
         let shared_headers = Arc::new(headers);
         let mut req = Request::new(body);
-        *req.headers_mut() = (*shared_headers).clone();
+        if load_headers {
+            *req.headers_mut() = (*shared_headers).clone();
+        }
         let Ok(uri) = target.parse() else {
             return reply_to_http(internal_error(), body_mode, None);
         };
@@ -670,7 +675,13 @@ impl App {
                 reply.headers.remove(header::LOCATION);
             }
         }
-        forms::apply(&mut reply.status, &mut reply.headers, &shared_headers);
+        if load_headers {
+            forms::apply(
+                &mut reply.status,
+                &mut reply.headers,
+                &shared_headers,
+            );
+        }
 
         let (body, scope_for_body) = drain_axum_body(body, scope);
         reply.body = body;
@@ -1056,5 +1067,54 @@ mod tests {
             },
         ));
         assert_eq!(err, Err(Refused::TooLarge));
+    }
+
+    #[test]
+    fn get_server_fn_honors_request_headers_policy() {
+        #[server(
+            input = leptos::server_fn::codec::GetUrl,
+            output = leptos::server_fn::codec::Json,
+            endpoint = "worker_get_json"
+        )]
+        async fn worker_get_json() -> Result<String, ServerFnError> {
+            ready(()).await;
+            Ok("ok".to_owned())
+        }
+
+        let default_app = App::new().server_fn::<WorkerGetJson>();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/worker_get_json")
+            .header(header::ACCEPT, "text/html")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp = futures::executor::block_on(
+            default_app.handle_http_request(req, || {}),
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = futures::executor::block_on(resp.into_body().collect())
+            .expect("body")
+            .to_bytes();
+        assert_eq!(body.as_ref(), b"\"ok\"");
+
+        let always_app = App::new()
+            .request_headers(crate::RequestHeaders::Always)
+            .server_fn::<WorkerGetJson>();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/worker_get_json")
+            .header(header::ACCEPT, "text/html")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp = futures::executor::block_on(
+            always_app.handle_http_request(req, || {}),
+        );
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
     }
 }
