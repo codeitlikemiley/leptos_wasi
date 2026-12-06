@@ -40,12 +40,12 @@ Verified with `benchmarks/compare/browser_test.py` (`PASS wasix`) and `oha` (`--
 
 | Endpoint | 1 CPU (`--llvm`, `-c 16`) | 4 CPUs (`--cranelift`, `-c 64`) | 4 CPUs (`--llvm`, `-c 64`) |
 |---|---:|---:|---:|
-| Counter page (`GET /`) | **8,270 req/s** | 27,300 req/s | **31,062 req/s** |
-| About page (`GET /about`) | **12,572 req/s** | 52,117 req/s | **56,135 req/s** |
-| Islands-router nav (`GET /about`) | **12,754 req/s** | 52,728 req/s | **58,377 req/s** |
-| `POST /api/get_count` | **28,908 req/s** | 104,189 req/s | **108,284 req/s** |
-| `POST /api/increment_count` | **26,527 req/s** | 97,152 req/s | **102,817 req/s** |
-| `GET /api/hello` (JSON) | **31,546 req/s** | 108,606 req/s | **112,045 req/s** |
-| Static `counter.js` | **31,047 req/s** | 107,633 req/s | **111,578 req/s** |
+| Counter page (`GET /`) | **8,270 req/s** | 27,300 req/s | **28,563 req/s** (31.6 ms p99) |
+| About page (`GET /about`) | **12,572 req/s** | 52,117 req/s | **56,355 req/s** (13.6 ms p99) |
+| Islands-router nav (`GET /about`) | **12,754 req/s** | 52,728 req/s | **56,367 req/s** (13.7 ms p99) |
+| `POST /api/get_count` | **28,908 req/s** | 104,189 req/s | **108,678 req/s** (1.05 ms p99) |
+| `POST /api/increment_count` | **26,527 req/s** | 97,152 req/s | **104,180 req/s** (1.10 ms p99) |
+| `GET /api/hello` (JSON) | **31,546 req/s** | 108,606 req/s | **113,078 req/s** (1.09 ms p99) |
+| Static `counter.js` | **31,047 req/s** | 107,633 req/s | **110,322 req/s** (1.07 ms p99) |
 
-On 4 CPUs with `--llvm`, single-process WASIX on `wasmer 7.6.0` beats native Axum and native ntex on `/about`, `islands-router` navigation, and static assets, and matches them on the counter page (`31,062` vs `31,735` Axum / `31,617` ntex). On 1 CPU, it outperforms both Cloudflare Workers (`workerd`) and Spin 4.3 (`WASIp3`) on all 7/7 endpoints.
+On 4 CPUs with `--llvm`, single-process WASIX on `wasmer 7.6.0` beats native Axum and native ntex on `/about`, `islands-router` navigation, and static assets, and outperforms `wasmtime serve` on **6/7 endpoints**. On 1 CPU, it outperforms both Cloudflare Workers (`workerd`) and Spin 4.3 (`WASIp3`) on all 7/7 endpoints.
