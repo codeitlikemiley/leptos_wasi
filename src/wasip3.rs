@@ -7,10 +7,12 @@
 //! overrides live on the request's reactive [`Owner`] rather than in
 //! `thread_local!` state.
 
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use crate::request::{LimitedBodyStream, should_stream_body};
 use crate::{
     App, Body, BodyPolicy, HTML, Mode, Refused, Reply, Rewrite, Scope,
     WorkerOverrides, forms, internal_error, page_body, refusal,
-    request::{self, LazyWorkerHeaders, WorkerRequestHeaders},
+    request::{self, LazyWorkerHeaders, RefusedLatch, WorkerRequestHeaders},
 };
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
@@ -466,6 +468,147 @@ async fn finish_p3_page(
     (reply, live_scope)
 }
 
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+struct SendP3BodyStream<S>(S);
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; the stream is only
+// polled on the same WASIp3 instance thread that created it.
+unsafe impl<S> Send for SendP3BodyStream<S> {}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+impl<S: Stream + Unpin> Stream for SendP3BodyStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+async fn read_p3_chunk_with_deadline(
+    reader: &mut wasip3::wit_bindgen::StreamReader<u8>,
+    deadline: Option<u64>,
+) -> Option<(wasip3::wit_bindgen::StreamResult, Vec<u8>)> {
+    let Some(dl) = deadline else {
+        return Some(reader.read(Vec::with_capacity(16 * 1024)).await);
+    };
+    if wasip3::clocks::monotonic_clock::now() >= dl {
+        return None;
+    }
+    let mut read_fut =
+        std::pin::pin!(reader.read(Vec::with_capacity(16 * 1024)));
+    let mut timer =
+        std::pin::pin!(wasip3::clocks::monotonic_clock::wait_until(dl));
+    match futures::future::select(read_fut.as_mut(), timer.as_mut()).await {
+        futures::future::Either::Left((res, _)) => Some(res),
+        futures::future::Either::Right(((), _)) => None,
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+async fn p3_body_to_axum_with_policy(
+    request: P3Request,
+    headers: &HeaderMap,
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<AxumBody, Refused> {
+    let declared = request::content_length(headers)?;
+    if let Some(len) = declared
+        && u64::try_from(policy.max_bytes).is_ok_and(|max| len > max)
+    {
+        return Err(Refused::TooLarge);
+    }
+    if !should_stream_body(declared, headers) {
+        return read_p3_body_with_policy(request, headers, policy)
+            .await
+            .map(AxumBody::from);
+    }
+    let (res_tx, res_rx) = wasip3::wit_future::new(|| Ok(()));
+    let (stream_reader, trailers_rx) = P3Request::consume_body(request, res_rx);
+    let deadline = policy.timeout.map(|timeout| {
+        let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        wasip3::clocks::monotonic_clock::now().saturating_add(ns)
+    });
+    let raw = futures::stream::unfold(
+        Some((stream_reader, trailers_rx, res_tx, deadline)),
+        |state| async move {
+            let (mut reader, trailers_rx, res_tx, deadline) = state?;
+            loop {
+                let Some((status, data)) =
+                    read_p3_chunk_with_deadline(&mut reader, deadline).await
+                else {
+                    drop(reader);
+                    drop(trailers_rx);
+                    let _ = res_tx.write(Ok(())).await;
+                    return Some((Err(Refused::TimedOut), None));
+                };
+                if !data.is_empty() {
+                    let next_state = match status {
+                        wasip3::wit_bindgen::StreamResult::Complete(_) => {
+                            Some((reader, trailers_rx, res_tx, deadline))
+                        }
+                        wasip3::wit_bindgen::StreamResult::Dropped => {
+                            drop(reader);
+                            let _ = trailers_rx.await;
+                            let _ = res_tx.write(Ok(())).await;
+                            None
+                        }
+                        wasip3::wit_bindgen::StreamResult::Cancelled => {
+                            drop(reader);
+                            drop(trailers_rx);
+                            let _ = res_tx.write(Ok(())).await;
+                            return Some((Err(Refused::Failed), None));
+                        }
+                    };
+                    return Some((Ok(Bytes::from(data)), next_state));
+                }
+                match status {
+                    wasip3::wit_bindgen::StreamResult::Complete(_) => {}
+                    wasip3::wit_bindgen::StreamResult::Dropped => {
+                        drop(reader);
+                        let ok = trailers_rx.await.is_ok();
+                        let _ = res_tx.write(Ok(())).await;
+                        return if ok {
+                            None
+                        } else {
+                            Some((Err(Refused::Failed), None))
+                        };
+                    }
+                    wasip3::wit_bindgen::StreamResult::Cancelled => {
+                        drop(reader);
+                        drop(trailers_rx);
+                        let _ = res_tx.write(Ok(())).await;
+                        return Some((Err(Refused::Failed), None));
+                    }
+                }
+            }
+        },
+    );
+    let limited = LimitedBodyStream::new(
+        Box::pin(raw),
+        policy.max_bytes,
+        latch.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    Ok(AxumBody::from_stream(SendP3BodyStream(limited)))
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+async fn p3_body_to_axum_with_policy(
+    request: P3Request,
+    headers: &HeaderMap,
+    policy: BodyPolicy,
+    _latch: &RefusedLatch,
+) -> Result<AxumBody, Refused> {
+    read_p3_body_with_policy(request, headers, policy)
+        .await
+        .map(AxumBody::from)
+}
+
 async fn read_p3_body_with_policy(
     request: P3Request,
     headers: &HeaderMap,
@@ -872,7 +1015,7 @@ impl App {
             || self.headers == crate::RequestHeaders::Always
             || self.parts;
         let p3_headers = request.get_headers();
-        let (shared_headers, body) = if lookup == Method::GET {
+        let (shared_headers, body, latch) = if lookup == Method::GET {
             let shared = if load_headers {
                 Arc::new(LazyWorkerHeaders::eager(header_map_from_p3_headers(
                     &p3_headers,
@@ -895,25 +1038,28 @@ impl App {
                     ))
                 }
             };
-            (shared, AxumBody::empty())
+            (shared, AxumBody::empty(), None)
         } else {
             let headers = header_map_from_p3_headers(&p3_headers);
-            let bytes =
-                match read_p3_body_with_policy(request, &headers, self.body)
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(refused) => {
-                        return reply_to_p3_response(
-                            refusal(refused),
-                            body_mode,
-                            None,
-                        );
-                    }
-                };
+            let latch = RefusedLatch::new();
+            let body = match p3_body_to_axum_with_policy(
+                request, &headers, self.body, &latch,
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(refused) => {
+                    return reply_to_p3_response(
+                        refusal(refused),
+                        body_mode,
+                        None,
+                    );
+                }
+            };
             (
                 Arc::new(LazyWorkerHeaders::eager(headers)),
-                AxumBody::from(bytes),
+                body,
+                Some(latch),
             )
         };
 
@@ -925,6 +1071,7 @@ impl App {
                 path,
                 shared_headers,
                 body,
+                latch,
                 provide_ctx,
             )
             .await;
@@ -943,6 +1090,7 @@ impl App {
         path: &str,
         shared_headers: Arc<LazyWorkerHeaders>,
         body: AxumBody,
+        latch: Option<RefusedLatch>,
         provide_ctx: impl FnOnce(),
     ) -> (Reply, Option<Scope>) {
         let load_headers = lookup != Method::GET
@@ -979,6 +1127,11 @@ impl App {
         let _ = path;
         let response = OwnerFuture::new(&scope.owner, handler(req)).await;
         let (resp_parts, body) = response.into_parts();
+        if let Some(refused) = latch.as_ref().and_then(RefusedLatch::get)
+            && !resp_parts.status.is_success()
+        {
+            return (refusal(refused), None);
+        }
         let mut reply = Reply {
             status: resp_parts.status,
             headers: resp_parts.headers,

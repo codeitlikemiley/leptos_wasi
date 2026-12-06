@@ -7,7 +7,31 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 #[cfg(feature = "wasi")]
 use std::cell::RefCell;
-use std::time::Duration;
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+use std::{
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// A chunk stream returned by a streaming [`Source`].
+#[cfg(feature = "wasi")]
+pub(crate) type BodyChunkStream =
+    Pin<Box<dyn futures::Stream<Item = Result<Bytes, Refused>> + Send>>;
 
 /// The parts of a request that cost a host call to read.
 #[cfg(feature = "wasi")]
@@ -18,6 +42,13 @@ pub(crate) trait Source {
         self.headers().contains_key(name)
     }
     fn body(&self, policy: BodyPolicy) -> Result<Bytes, Refused>;
+    /// Optional streaming body source for chunked or large bodies.
+    fn body_stream(
+        &self,
+        _policy: BodyPolicy,
+    ) -> Option<Result<BodyChunkStream, Refused>> {
+        None
+    }
 }
 
 /// Limits applied while reading a request body.
@@ -411,11 +442,13 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Single-pass header parse, `Content-Length` check, `Accept: text/html`
-/// probe, and body read for non-GET server functions.
+/// probe, and body preparation (buffered fast path or streaming) for non-GET
+/// server functions.
 #[cfg(feature = "wasi")]
-pub(crate) fn read_post_headers_and_body(
+pub(crate) fn read_post_headers_and_axum_body(
     policy: BodyPolicy,
-) -> Result<(HeaderMap, Bytes, bool), Refused> {
+    latch: &RefusedLatch,
+) -> Result<(HeaderMap, axum::body::Body, bool), Refused> {
     let inline_raw = CURRENT.with_borrow(|current| match current {
         Some(Current {
             headers: None,
@@ -425,8 +458,18 @@ pub(crate) fn read_post_headers_and_body(
         _ => None,
     });
     let Some(raw) = inline_raw else {
-        let body = read_body(policy)?;
         let headers = headers_for_request();
+        let declared = content_length(&headers)?;
+        if declared.is_some_and(|len| {
+            usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+        }) {
+            return Err(Refused::TooLarge);
+        }
+        let body = if should_stream_body(declared, &headers) {
+            read_axum_body_stream_unchecked(policy, latch)?
+        } else {
+            axum::body::Body::from(read_body_unchecked(policy)?)
+        };
         let may_accept_html = inline_may_accept_html();
         return Ok((headers, body, may_accept_html));
     };
@@ -476,12 +519,90 @@ pub(crate) fn read_post_headers_and_body(
     }) {
         return Err(Refused::TooLarge);
     }
-    let body = read_body_unchecked(policy)?;
+    let body = if should_stream_body(declared, &map) {
+        read_axum_body_stream_unchecked(policy, latch)?
+    } else {
+        axum::body::Body::from(read_body_unchecked(policy)?)
+    };
     Ok((map, body, may_accept_html))
 }
 
-/// Checks `Content-Length` against the policy, then reads the body.
 #[cfg(feature = "wasi")]
+pub(crate) fn read_axum_body(
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<axum::body::Body, Refused> {
+    let inline_raw = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    let (declared, stream_body) = match inline_raw {
+        Some(raw) => {
+            let declared = raw_content_length(raw)?;
+            let stream = declared.is_none_or(|len| {
+                len > u64::try_from(STREAM_BODY_THRESHOLD).unwrap_or(u64::MAX)
+            });
+            (declared, stream)
+        }
+        None => with_headers(|h| {
+            let declared = content_length(h)?;
+            Ok((declared, should_stream_body(declared, h)))
+        })?,
+    };
+    if declared.is_some_and(|len| {
+        usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+    }) {
+        return Err(Refused::TooLarge);
+    }
+    if stream_body {
+        read_axum_body_stream_unchecked(policy, latch)
+    } else {
+        read_body_unchecked(policy).map(axum::body::Body::from)
+    }
+}
+
+#[cfg(feature = "wasi")]
+fn read_axum_body_stream_unchecked(
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<axum::body::Body, Refused> {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_body: Some(body),
+            ..
+        }) => {
+            if body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
+            }
+            Ok(axum::body::Body::from(if body.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(body)
+            }))
+        }
+        Some(Current { held, .. }) => match held.source().body_stream(policy) {
+            Some(Ok(stream)) => {
+                let limited = LimitedBodyStream::new(
+                    stream,
+                    policy.max_bytes,
+                    latch.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                Ok(axum::body::Body::from_stream(limited))
+            }
+            Some(Err(err)) => Err(err),
+            None => held.source().body(policy).map(axum::body::Body::from),
+        },
+        None => Err(Refused::Failed),
+    })
+}
+
+/// Checks `Content-Length` against the policy, then reads the body.
+#[cfg(all(test, feature = "wasi"))]
 pub(crate) fn read_body(policy: BodyPolicy) -> Result<Bytes, Refused> {
     let inline_raw = CURRENT.with_borrow(|current| match current {
         Some(Current {
@@ -605,6 +726,228 @@ fn parse_raw_headers(raw: &[u8]) -> HeaderMap {
         }
     }
     map
+}
+
+/// Bodies up to this size stay on the single-buffer / `lean:mailbox` fast path;
+/// larger or chunked bodies stream lazily via `AxumBody::from_stream`.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) const STREAM_BODY_THRESHOLD: usize = 64 * 1024;
+
+/// Returns `true` when a request body should be streamed on demand instead of
+/// buffered in full before calling the handler.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) fn should_stream_body(
+    declared: Option<u64>,
+    headers: &HeaderMap,
+) -> bool {
+    let threshold = u64::try_from(STREAM_BODY_THRESHOLD).unwrap_or(u64::MAX);
+    has_chunked_encoding(headers) || declared.is_none_or(|len| len > threshold)
+}
+
+/// Returns `true` if any `Transfer-Encoding` header includes `chunked`.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) fn has_chunked_encoding(headers: &HeaderMap) -> bool {
+    headers.get_all(header::TRANSFER_ENCODING).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+/// Shared latch recording the first [`Refused`] reason tripped while streaming
+/// a request body so the adapter can map mid-stream failures to `413` / `408`.
+#[derive(Clone, Default)]
+pub(crate) struct RefusedLatch(Arc<Mutex<Option<Refused>>>);
+
+impl RefusedLatch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(any(
+        feature = "wasi",
+        feature = "workers",
+        feature = "wasix",
+        all(
+            feature = "wasip3",
+            target_arch = "wasm32",
+            not(target_feature = "atomics")
+        )
+    ))]
+    pub(crate) fn trip(&self, refused: Refused) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(refused);
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<Refused> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Wraps a chunk stream to enforce [`BodyPolicy::max_bytes`], record any
+/// mid-stream [`Refused`] error in a [`RefusedLatch`], and track clean EOF.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) struct LimitedBodyStream<S> {
+    inner: S,
+    max_bytes: usize,
+    seen: usize,
+    latch: RefusedLatch,
+    eof: Arc<AtomicBool>,
+    done: bool,
+}
+
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+impl<S> LimitedBodyStream<S> {
+    pub(crate) fn new(
+        inner: S,
+        max_bytes: usize,
+        latch: RefusedLatch,
+        eof: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            seen: 0,
+            latch,
+            eof,
+            done: false,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+impl<S> futures::Stream for LimitedBodyStream<S>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, Refused>> + Unpin,
+{
+    type Item = Result<bytes::Bytes, io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.done = true;
+                    self.eof.store(true, Ordering::Release);
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(refused))) => {
+                    self.done = true;
+                    self.latch.trip(refused);
+                    return Poll::Ready(Some(Err(io::Error::other(
+                        refused_message(refused),
+                    ))));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let Some(next) = self.seen.checked_add(chunk.len()) else {
+                        self.done = true;
+                        self.latch.trip(Refused::TooLarge);
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            refused_message(Refused::TooLarge),
+                        ))));
+                    };
+                    if next > self.max_bytes {
+                        self.done = true;
+                        self.latch.trip(Refused::TooLarge);
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            refused_message(Refused::TooLarge),
+                        ))));
+                    }
+                    self.seen = next;
+                    return Poll::Ready(Some(Ok(chunk)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+fn refused_message(refused: Refused) -> &'static str {
+    match refused {
+        Refused::BadLength => "bad content-length",
+        Refused::TooLarge => "request body too large",
+        Refused::TimedOut => "request body timed out",
+        Refused::Failed => "request body read failed",
+    }
 }
 
 /// The declared body length. Repeated headers must agree, and each value

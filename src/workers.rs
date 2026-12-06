@@ -11,7 +11,8 @@ use crate::{
     App, Body, HTML, Mode, Reply, Rewrite, Scope, WorkerOverrides, forms,
     internal_error, page_body, refusal,
     request::{
-        self, BodyPolicy, LazyWorkerHeaders, Refused, WorkerRequestHeaders,
+        self, BodyPolicy, LazyWorkerHeaders, LimitedBodyStream, Refused,
+        RefusedLatch, WorkerRequestHeaders, should_stream_body,
     },
 };
 use any_spawner::{CustomExecutor, Executor, ExecutorError};
@@ -318,6 +319,88 @@ where
     }
 
     collect.await
+}
+
+struct HttpBodyChunkStream<B> {
+    body: B,
+    #[cfg(target_arch = "wasm32")]
+    delay: Option<Pin<Box<LiveDelay>>>,
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; `LiveDelay` is only
+// polled on the same isolate thread that created it.
+unsafe impl<B: Send> Send for HttpBodyChunkStream<B> {}
+
+impl<B> Stream for HttpBodyChunkStream<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    type Item = Result<Bytes, Refused>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(delay) = this.delay.as_mut()
+            && delay.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Some(Err(Refused::TimedOut)));
+        }
+        loop {
+            match Pin::new(&mut this.body).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(_))) => {
+                    return Poll::Ready(Some(Err(Refused::Failed)));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Poll::Ready(Some(Ok(data)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn body_to_axum_with_policy<B>(
+    body: B,
+    headers: &HeaderMap,
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<AxumBody, Refused>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+{
+    let declared = request::content_length(headers)?;
+    let max_bytes_u64 = u64::try_from(policy.max_bytes).unwrap_or(u64::MAX);
+    if let Some(len) = declared
+        && len > max_bytes_u64
+    {
+        return Err(Refused::TooLarge);
+    }
+    if !should_stream_body(declared, headers) {
+        return read_body_with_policy(body, headers, policy)
+            .await
+            .map(AxumBody::from);
+    }
+    let chunk_stream = HttpBodyChunkStream {
+        body,
+        #[cfg(target_arch = "wasm32")]
+        delay: policy.timeout.map(|t| Box::pin(LiveDelay::new(t))),
+    };
+    let limited = LimitedBodyStream::new(
+        chunk_stream,
+        policy.max_bytes,
+        latch.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    Ok(AxumBody::from_stream(limited))
 }
 
 #[derive(Clone, Copy)]
@@ -717,6 +800,7 @@ impl App {
                 path,
                 shared_headers,
                 body,
+                None,
                 provide_ctx,
             )
             .await;
@@ -759,7 +843,7 @@ impl App {
         provide_ctx: impl FnOnce(),
     ) -> Response<WorkerBody>
     where
-        B: HttpBody<Data = Bytes> + Unpin,
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     {
         let (req_parts, req_body) = request.into_parts();
         let method = req_parts.method;
@@ -891,13 +975,18 @@ impl App {
         provide_ctx: impl FnOnce(),
     ) -> Response<WorkerBody>
     where
-        B: HttpBody<Data = Bytes> + Unpin,
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     {
+        let latch = RefusedLatch::new();
         let body = if lookup == Method::GET {
             AxumBody::empty()
         } else {
-            match read_body_with_policy(req_body, &headers, self.body).await {
-                Ok(bytes) => AxumBody::from(bytes),
+            match body_to_axum_with_policy(
+                req_body, &headers, self.body, &latch,
+            )
+            .await
+            {
+                Ok(body) => body,
                 Err(refused) => {
                     return reply_to_http(refusal(refused), body_mode, None);
                 }
@@ -912,6 +1001,7 @@ impl App {
                 path,
                 shared_headers,
                 body,
+                Some(latch),
                 provide_ctx,
             )
             .await;
@@ -930,6 +1020,7 @@ impl App {
         path: &str,
         shared_headers: Arc<LazyWorkerHeaders>,
         body: AxumBody,
+        latch: Option<RefusedLatch>,
         provide_ctx: impl FnOnce(),
     ) -> (Reply, Option<Scope>) {
         let load_headers = lookup != Method::GET
@@ -966,6 +1057,11 @@ impl App {
         let _ = path;
         let response = OwnerFuture::new(&scope.owner, handler(req)).await;
         let (resp_parts, body) = response.into_parts();
+        if let Some(refused) = latch.as_ref().and_then(RefusedLatch::get)
+            && !resp_parts.status.is_success()
+        {
+            return (refusal(refused), None);
+        }
         let mut reply = Reply {
             status: resp_parts.status,
             headers: resp_parts.headers,
@@ -1841,5 +1937,85 @@ mod tests {
         // Timer fires later using the waker captured on poll 1.
         captured.wake();
         assert_eq!(woke.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn chunked_body_streams_lazily_and_enforces_mid_stream_limit() {
+        struct ChunkedBody(std::collections::VecDeque<Bytes>);
+        impl HttpBody for ChunkedBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
+            {
+                Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        // 1) Under limit: all chunks flow lazily through AxumBody::from_stream
+        let latch = RefusedLatch::new();
+        let body = futures::executor::block_on(body_to_axum_with_policy(
+            ChunkedBody(
+                [Bytes::from_static(b"hello "), Bytes::from_static(b"world")]
+                    .into(),
+            ),
+            &headers,
+            BodyPolicy {
+                max_bytes: 16,
+                timeout: None,
+            },
+            &latch,
+        ))
+        .expect("stream body");
+        let collected = futures::executor::block_on(async {
+            let mut stream = http_body_util::BodyStream::new(body);
+            let mut out = Vec::new();
+            while let Some(frame) = stream.next().await {
+                if let Ok(data) = frame.expect("chunk").into_data() {
+                    out.extend_from_slice(&data);
+                }
+            }
+            out
+        });
+        assert_eq!(collected, b"hello world");
+        assert_eq!(latch.get(), None);
+
+        // 2) Exceeding limit mid-stream trips Refused::TooLarge on latch
+        let latch2 = RefusedLatch::new();
+        let body2 = futures::executor::block_on(body_to_axum_with_policy(
+            ChunkedBody(
+                [Bytes::from_static(b"1234"), Bytes::from_static(b"56789")]
+                    .into(),
+            ),
+            &headers,
+            BodyPolicy {
+                max_bytes: 6,
+                timeout: None,
+            },
+            &latch2,
+        ))
+        .expect("stream body 2");
+        let saw_err = futures::executor::block_on(async {
+            let mut stream = http_body_util::BodyStream::new(body2);
+            let mut err = false;
+            while let Some(frame) = stream.next().await {
+                if frame.is_err() {
+                    err = true;
+                    break;
+                }
+            }
+            err
+        });
+        assert!(saw_err, "expected mid-stream error");
+        assert_eq!(latch2.get(), Some(Refused::TooLarge));
     }
 }
