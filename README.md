@@ -27,18 +27,19 @@ functions, JSON `hello` endpoint, and split browser assets), measured on an
 
 Median of 3 rotated rounds (`benchmarks/compare/bench.py`), req/s (p99):
 
-| Endpoint | **Lean (custom host / K8s)** | Axum (native) | ntex (native) | Lean (`wasmtime serve`) | Orig `leptos_wasi` (`wasmtime serve`) |
-|---|---:|---:|---:|---:|---:|
-| Counter page (`GET /`) | **61,584** (1.69 ms) | 31,735 (3.73 ms) | 31,617 (3.61 ms) | 35,620 (3.48 ms) | 22,104 (5.58 ms) |
-| About page (`GET /about`) | **108,760** (0.98 ms) | 49,402 (2.37 ms) | 45,588 (2.65 ms) | 51,120 (2.46 ms) | 25,951 (4.97 ms) |
-| Islands-router nav | **107,127** (1.01 ms) | 48,086 (2.43 ms) | 45,709 (2.36 ms) | 46,575 (2.83 ms) | 24,801 (5.24 ms) |
-| `POST /api/get_count` | **275,087** (0.47 ms) | 220,238 (0.56 ms) | 268,515 (0.44 ms) | 66,541 (1.96 ms) | 51,842 (2.51 ms) |
-| `POST /api/increment_count` | **232,445** (0.51 ms) | 216,761 (0.60 ms) | 250,951 (0.49 ms) | 57,494 (2.26 ms) | 44,059 (3.00 ms) |
-| `GET /api/hello` (JSON) | **356,857** (1.25 ms) | 235,802 (0.57 ms) | 274,552 (0.43 ms) | 95,943 (1.36 ms) | 59,889 (2.25 ms) |
-| Static `counter.js` | **296,339** (3.18 ms) | 27,624 (4.03 ms) | 35,428 (5.28 ms) | 49,065 (2.35 ms) | 22,112 (5.61 ms) |
+| Endpoint | **Lean (custom host / K8s)** | Axum (native) | ntex (native) | **WASIX (`wasmer 7.6.0 --llvm`)** | Lean (`wasmtime serve`) | Orig `leptos_wasi` (`wasmtime serve`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Counter page (`GET /`) | **61,584** (1.69 ms) | 31,735 (3.73 ms) | 31,617 (3.61 ms) | **28,563** (31.6 ms) | 35,620 (3.48 ms) | 22,104 (5.58 ms) |
+| About page (`GET /about`) | **108,760** (0.98 ms) | 49,402 (2.37 ms) | 45,588 (2.65 ms) | **56,355** (13.6 ms) | 51,120 (2.46 ms) | 25,951 (4.97 ms) |
+| Islands-router nav | **107,127** (1.01 ms) | 48,086 (2.43 ms) | 45,709 (2.36 ms) | **56,367** (13.7 ms) | 46,575 (2.83 ms) | 24,801 (5.24 ms) |
+| `POST /api/get_count` | **275,087** (0.47 ms) | 220,238 (0.56 ms) | 268,515 (0.44 ms) | **108,678** (1.05 ms) | 66,541 (1.96 ms) | 51,842 (2.51 ms) |
+| `POST /api/increment_count` | **232,445** (0.51 ms) | 216,761 (0.60 ms) | 250,951 (0.49 ms) | **104,180** (1.10 ms) | 57,494 (2.26 ms) | 44,059 (3.00 ms) |
+| `GET /api/hello` (JSON) | **356,857** (1.25 ms) | 235,802 (0.57 ms) | 274,552 (0.43 ms) | **113,078** (1.09 ms) | 95,943 (1.36 ms) | 59,889 (2.25 ms) |
+| Static `counter.js` | **296,339** (3.18 ms) | 27,624 (4.03 ms) | 35,428 (5.28 ms) | **110,322** (1.07 ms) | 49,065 (2.35 ms) | 22,112 (5.61 ms) |
 
 - **SSR pages:** **1.94×–2.23× faster than Axum** and **1.95×–2.39× faster than ntex**.
 - **Server functions & JSON:** faster than Axum on **all 7/7 endpoints**; after the lazy SSR `Url` and `POST` fast-path work ([PR #66](https://github.com/codeitlikemiley/leptos_wasi/pull/66)), head-to-head 4-CPU `bench.py` against ntex wins **7/7 endpoints** (`increment_count` **233,781** vs 217,349; `get_count` **281,354** vs 249,175).
+- **WASIX (`wasmer 7.6.0 --llvm`):** single-process WASIX with a per-thread sharded `talc` allocator and reusable worker pool ([PR #72](https://github.com/codeitlikemiley/leptos_wasi/pull/72)) beats native Axum and ntex on `/about`, `islands-router` navigation, and static assets, and outperforms `wasmtime serve` on **6/7 endpoints**.
 - **Stock `wasmtime serve`:** beats original `leptos_wasi` on **7/7 endpoints** (1.61×–1.97× on pages) and beats Axum and ntex on the counter and about pages.
 
 ### 1 CPU (16 connections) — all deployment targets
@@ -94,7 +95,7 @@ comparison app is on
 | **Standard `wasi:http` Preview 2** (`wasmtime serve`, Spin) | `wasi` (default) | [docs/getting-started.md](docs/getting-started.md) |
 | **Spin 4.x / SpinKube (WASIp3)** (`wasi:http/handler@0.3.2`, 4.9×–20.2× over WASIp2) | `wasip3` | [benchmarks/compare/spin-p3](benchmarks/compare/spin-p3) |
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
-| **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1 + sharded `talc` allocator, **31k–112k req/s** on 4 CPUs) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
+| **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1 + sharded `talc` allocator, **28.6k–113.1k req/s** on 4 CPUs) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
 
 ## Get started
 
