@@ -38,22 +38,36 @@ spec:
             - -ec
             - |
               install -m 0755 /usr/local/bin/containerd-shim-lean-v1 /host/usr/local/bin/containerd-shim-lean-v1
-              # Only edit config.toml if containerd's parsed config does not
-              # already expose io.containerd.lean.v1 (handles single/double TOML
-              # quotes and avoids duplicate table definitions).
-              if ! nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump' | grep -Fq 'io.containerd.lean.v1'; then
+              has_lean_handler() {
+                awk '
+                  /^\[plugins\."?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))"?\.containerd\.runtimes\.lean\]$/ { in_lean=1; next }
+                  /^\[/ { in_lean=0 }
+                  in_lean && /^[[:space:]]*runtime_type[[:space:]]*=[[:space:]]*["'\'']io\.containerd\.lean\.v1["'\''][[:space:]]*$/ { found=1 }
+                  END { exit(found ? 0 : 1) }
+                '
+              }
+              LIVE_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump')
+              if ! printf '%s\n' "$LIVE_DUMP" | has_lean_handler; then
                 CFG=/host/etc/containerd/config.toml
+                if [ -L "$CFG" ]; then
+                  echo "$CFG is a managed symlink; configure runtimes.lean in its source template" >&2
+                  exit 1
+                fi
                 TMP=/host/etc/containerd/config.toml.lean.tmp
                 trap 'rm -f "$TMP"' EXIT
-                cp -p "$CFG" "$TMP" 2>/dev/null || : > "$TMP"
-                if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b' "$TMP" 2>/dev/null; then
+                if [ -e "$CFG" ]; then
+                  cp -p "$CFG" "$TMP"
+                else
+                  : > "$TMP"
+                fi
+                if printf '%s\n' "$LIVE_DUMP" | grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b'; then
                   PLUGIN='io.containerd.cri.v1.runtime'
                 else
                   PLUGIN='io.containerd.grpc.v1.cri'
                 fi
                 printf '\n[plugins."%s".containerd.runtimes.lean]\n  runtime_type = "io.containerd.lean.v1"\n' "$PLUGIN" >> "$TMP"
-                # Validate the staged config with containerd before replacing live config.toml.
-                if ! nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd --config /etc/containerd/config.toml.lean.tmp config dump' | grep -Fq 'io.containerd.lean.v1'; then
+                STAGED_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd --config /etc/containerd/config.toml.lean.tmp config dump')
+                if ! printf '%s\n' "$STAGED_DUMP" | has_lean_handler; then
                   echo "staged containerd config failed validation; leaving $CFG untouched" >&2
                   exit 1
                 fi
