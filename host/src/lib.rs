@@ -1155,16 +1155,6 @@ pub fn run_with_state(
                 )
             }
         };
-        if epoch {
-            let ticker = eng.clone();
-            let ticker_state = Arc::clone(state);
-            std::thread::spawn(move || {
-                while !ticker_state.is_finished() {
-                    std::thread::sleep(EPOCH_TICK);
-                    ticker.increment_epoch();
-                }
-            });
-        }
         lanes.push((eng, pre, epoch));
     }
     let assets =
@@ -1178,6 +1168,18 @@ pub fn run_with_state(
         }
         None => None,
     };
+    for (eng, _, epoch) in &lanes {
+        if *epoch {
+            let ticker = eng.clone();
+            let ticker_state = Arc::clone(state);
+            std::thread::spawn(move || {
+                while !ticker_state.is_finished() {
+                    std::thread::sleep(EPOCH_TICK);
+                    ticker.increment_epoch();
+                }
+            });
+        }
+    }
     let bound_workers = Arc::new(AtomicUsize::new(0));
     let supervisor = spawn_supervisor(admin_listener, Arc::clone(state));
 

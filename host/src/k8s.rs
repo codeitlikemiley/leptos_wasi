@@ -1,10 +1,11 @@
 //! Kubernetes lifecycle, health/readiness probes, Prometheus metrics, and
 //! cgroup-aware thread sizing for `lean-wasmtime-host`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
 const MAX_ADMIN_CONNECTIONS: usize = 64;
+const MAX_ADMIN_CONNECTIONS_PER_IP: usize = 8;
+const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether Prometheus counters (`requests_total`, `responses_5xx_total`) are
 /// tracked per request.
@@ -356,22 +359,81 @@ pub async fn run_admin_listener(
     serve_admin_listener(listener, state).await
 }
 
+struct PeerSlots {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PeerSlotGuard {
+    slots: Arc<PeerSlots>,
+    ip: IpAddr,
+}
+
+impl PeerSlots {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlotGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= MAX_ADMIN_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(PeerSlotGuard {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .slots
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 async fn serve_admin_listener(
     listener: TcpListener,
     state: Arc<RuntimeState>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
+    let per_ip = Arc::new(PeerSlots::new());
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let (stream, peer) = accepted?;
+                // Cap concurrency both globally and per peer IP so a metrics
+                // scraper or slow caller on one IP cannot exhaust all admin
+                // slots and starve kubelet probes from the node IP.
+                let Some(peer_guard) = per_ip.try_acquire(peer.ip()) else {
+                    drop(stream);
+                    continue;
+                };
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(peer_guard);
                     drop(stream);
                     continue;
                 };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _peer_guard = peer_guard;
                     let _ = handle_admin_connection(stream, &state).await;
                 });
             }
@@ -386,8 +448,8 @@ async fn handle_admin_connection(
     state: &RuntimeState,
 ) -> Result<()> {
     let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await??;
+    let n =
+        tokio::time::timeout(ADMIN_IO_TIMEOUT, stream.read(&mut buf)).await??;
     if n == 0 {
         return Ok(());
     }
@@ -501,10 +563,14 @@ async fn write_admin_response(
          connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    if body_mode == AdminBody::Include {
-        stream.write_all(body.as_bytes()).await?;
-    }
+    tokio::time::timeout(ADMIN_IO_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        if body_mode == AdminBody::Include {
+            stream.write_all(body.as_bytes()).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -582,5 +648,37 @@ mod tests {
         let state = RuntimeState::new(1, MetricsMode::Disabled);
         state.begin_drain();
         assert_eq!(state.wait_drained(Duration::from_secs(1)).await, 0);
+    }
+
+    #[test]
+    fn peer_slots_isolate_peers_and_release_on_drop() {
+        let slots = Arc::new(PeerSlots::new());
+        let scraper: IpAddr = "10.0.0.10".parse().expect("valid ip");
+        let kubelet: IpAddr = "10.0.0.1".parse().expect("valid ip");
+
+        let mut scraper_guards = Vec::new();
+        for _ in 0..MAX_ADMIN_CONNECTIONS_PER_IP {
+            scraper_guards.push(
+                slots
+                    .try_acquire(scraper)
+                    .expect("scraper slot within per-IP limit"),
+            );
+        }
+        assert!(
+            slots.try_acquire(scraper).is_none(),
+            "scraper should be capped at MAX_ADMIN_CONNECTIONS_PER_IP"
+        );
+        // Kubelet from another IP still gets probe slots.
+        let kubelet_guard = slots
+            .try_acquire(kubelet)
+            .expect("kubelet probe IP must not be starved by scraper IP");
+        drop(kubelet_guard);
+
+        // Dropping a scraper guard frees its slot.
+        scraper_guards.pop();
+        assert!(
+            slots.try_acquire(scraper).is_some(),
+            "slot should be reusable after drop"
+        );
     }
 }
