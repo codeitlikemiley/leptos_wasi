@@ -60,7 +60,11 @@ spec:
                 else
                   : > "$TMP"
                 fi
-                if printf '%s\n' "$LIVE_DUMP" | grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b'; then
+                if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b' "$TMP" 2>/dev/null; then
+                  PLUGIN='io.containerd.cri.v1.runtime'
+                elif grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[12]\b' "$TMP" 2>/dev/null; then
+                  PLUGIN='io.containerd.grpc.v1.cri'
+                elif printf '%s\n' "$LIVE_DUMP" | grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b'; then
                   PLUGIN='io.containerd.cri.v1.runtime'
                 else
                   PLUGIN='io.containerd.grpc.v1.cri'
