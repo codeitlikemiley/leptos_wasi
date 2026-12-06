@@ -33,6 +33,7 @@ use leptos::prelude::*;
 use leptos_router::location::RequestUrl;
 use std::{
     cell::Cell,
+    collections::VecDeque,
     fmt::Write as _,
     future::Future,
     io::{self, Read as _, Write as _},
@@ -193,52 +194,100 @@ impl WasixConfig {
     }
 }
 
-struct ConnLimiter {
-    active: Mutex<usize>,
-    released: Condvar,
-    limit: usize,
+struct PoolState {
+    queue: VecDeque<TcpStream>,
+    idle: usize,
+    total: usize,
 }
 
-impl ConnLimiter {
-    fn new(limit: usize) -> Self {
+struct WorkerPool {
+    state: Mutex<PoolState>,
+    has_work: Condvar,
+    has_slot: Condvar,
+    max_workers: usize,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
         Self {
-            active: Mutex::new(0),
-            released: Condvar::new(),
-            limit: limit.max(1),
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                idle: 0,
+                total: 0,
+            }),
+            has_work: Condvar::new(),
+            has_slot: Condvar::new(),
+            max_workers: max_workers.max(1),
         }
     }
 
-    fn acquire(self: &Arc<Self>) -> ConnGuard {
-        let mut guard = self
-            .active
+    fn wait_for_capacity(&self) {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *guard >= self.limit {
-            guard = self
-                .released
-                .wait(guard)
+        while state.idle == 0 && state.total >= self.max_workers {
+            state = self
+                .has_slot
+                .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *guard += 1;
-        ConnGuard {
-            limiter: Arc::clone(self),
+    }
+
+    /// Enqueues `stream` and returns `true` if a new worker thread should be
+    /// spawned to service it.
+    fn submit(&self, stream: TcpStream) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.queue.push_back(stream);
+        if state.idle > 0 {
+            self.has_work.notify_one();
+            false
+        } else if state.total < self.max_workers {
+            state.total += 1;
+            true
+        } else {
+            self.has_work.notify_one();
+            false
         }
+    }
+
+    fn next_stream(&self) -> TcpStream {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(stream) = state.queue.pop_front() {
+                return stream;
+            }
+            state.idle += 1;
+            self.has_slot.notify_one();
+            state = self
+                .has_work
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.idle -= 1;
+        }
+    }
+
+    fn release_worker(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.total = state.total.saturating_sub(1);
+        self.has_slot.notify_one();
     }
 }
 
-struct ConnGuard {
-    limiter: Arc<ConnLimiter>,
-}
+struct WorkerGuard(Arc<WorkerPool>);
 
-impl Drop for ConnGuard {
+impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .limiter
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = guard.saturating_sub(1);
-        self.limiter.released.notify_one();
+        self.0.release_worker();
     }
 }
 
@@ -273,42 +322,48 @@ pub fn serve_listener<F>(
 where
     F: Fn() -> App + Send + Sync + 'static,
 {
-    let limiter = Arc::new(ConnLimiter::new(config.max_connections));
+    let pool = Arc::new(WorkerPool::new(config.max_connections));
     let factory = Arc::new(app_factory);
     loop {
-        let slot = limiter.acquire();
+        pool.wait_for_capacity();
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(config.read_timeout);
                 let _ = stream.set_write_timeout(config.write_timeout);
-                let factory = Arc::clone(&factory);
-                let worker_cfg = config.clone();
-                if thread::Builder::new()
-                    .spawn(move || {
-                        let _slot = slot;
-                        ensure_spawner();
-                        let app = factory();
-                        let mut read_buf = Vec::with_capacity(READ_CHUNK_SIZE);
-                        let mut write_buf = Vec::with_capacity(READ_CHUNK_SIZE);
-                        handle_connection(
-                            stream,
-                            &app,
-                            &worker_cfg,
-                            &mut read_buf,
-                            &mut write_buf,
-                        );
-                    })
-                    .is_err()
-                {
-                    thread::sleep(Duration::from_millis(5));
+                if pool.submit(stream) {
+                    let pool_ref = Arc::clone(&pool);
+                    let factory = Arc::clone(&factory);
+                    let worker_cfg = config.clone();
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = WorkerGuard(Arc::clone(&pool_ref));
+                            ensure_spawner();
+                            let app = factory();
+                            let mut read_buf =
+                                Vec::with_capacity(READ_CHUNK_SIZE);
+                            let mut write_buf =
+                                Vec::with_capacity(READ_CHUNK_SIZE);
+                            loop {
+                                let conn = pool_ref.next_stream();
+                                handle_connection(
+                                    conn,
+                                    &app,
+                                    &worker_cfg,
+                                    &mut read_buf,
+                                    &mut write_buf,
+                                );
+                            }
+                        })
+                        .is_err()
+                    {
+                        pool.release_worker();
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                drop(slot);
-            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
-                drop(slot);
                 thread::sleep(Duration::from_millis(5));
             }
         }

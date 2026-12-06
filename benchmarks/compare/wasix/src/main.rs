@@ -5,6 +5,11 @@
 
 #![recursion_limit = "256"]
 
+mod alloc;
+
+#[global_allocator]
+static ALLOCATOR: alloc::ShardedWasixAlloc = alloc::ShardedWasixAlloc;
+
 use compare_app::{GetCount, Hello, IncrementCount, options, shell};
 use leptos_wasi_lean::{
     App, Assets, Hydration,

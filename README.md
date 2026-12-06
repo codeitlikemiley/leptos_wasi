@@ -46,15 +46,15 @@ Median of 3 rotated rounds (`benchmarks/compare/bench.py`), req/s (p99):
 Same app across native servers, Wasmtime, Kubernetes AOT `.cwasm`, WASIX (`wasmer 7.6.0`), Cloudflare
 Workers (`workerd`), and Spin 4.3 (`WASIp3` vs `WASIp2`), req/s:
 
-| Endpoint | **Lean (custom host / K8s AOT)** | Axum (native) | ntex (native) | **WASIX (`wasmer 7.6.0`)** | Lean (`wasmtime serve`) | Cloudflare (`workerd`) | Spin 4.3 (`WASIp3`) | Spin 4.3 (`WASIp2`) | Orig `leptos_wasi` (`wasmtime serve`) |
+| Endpoint | **Lean (custom host / K8s AOT)** | Axum (native) | ntex (native) | **WASIX (`wasmer 7.6.0 --llvm`)** | Lean (`wasmtime serve`) | Cloudflare (`workerd`) | Spin 4.3 (`WASIp3`) | Spin 4.3 (`WASIp2`) | Orig `leptos_wasi` (`wasmtime serve`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Counter page (`GET /`) | **14,449** (AOT: **15,768**) | 8,520 | 8,067 | **6,318** | 8,982 | 6,172 | 4,933 | 1,004 | 5,549 |
-| About page (`GET /about`) | **26,489** (AOT: **26,869**) | 13,372 | 11,411 | **10,911** | 11,532 | 8,678 | 5,702 | 1,068 | 6,878 |
-| Islands-router nav | **26,888** | 12,960 | 10,713 | **11,129** | 11,410 | 8,396 | 5,514 | 919 | 6,435 |
-| `POST /api/get_count` | **67,062** (AOT: **77,189**) | 68,979 | 68,208 | **24,660** | 14,757 | 11,487 | 6,299 | 1,166 | 12,989 |
-| `POST /api/increment_count` | **59,515** (AOT: **63,499**) | 61,518 | 60,743 | **24,388** | 12,894 | 7,957 | 5,767 | 1,149 | 11,235 |
-| `GET /api/hello` (JSON) | **90,189** (AOT: **90,346**) | 71,344 | 70,153 | **26,543** | 23,249 | 13,609 | 8,002 | 1,255 | 15,301 |
-| Static `counter.js` | **79,680** (AOT: **78,392**) | 15,825 | 10,940 | **28,691** | 13,345 | 11,625 | 7,856 | 389 | 5,688 |
+| Counter page (`GET /`) | **14,449** (AOT: **15,768**) | 8,520 | 8,067 | **8,270** | 8,982 | 6,172 | 4,933 | 1,004 | 5,549 |
+| About page (`GET /about`) | **26,489** (AOT: **26,869**) | 13,372 | 11,411 | **12,572** | 11,532 | 8,678 | 5,702 | 1,068 | 6,878 |
+| Islands-router nav | **26,888** | 12,960 | 10,713 | **12,754** | 11,410 | 8,396 | 5,514 | 919 | 6,435 |
+| `POST /api/get_count` | **67,062** (AOT: **77,189**) | 68,979 | 68,208 | **28,908** | 14,757 | 11,487 | 6,299 | 1,166 | 12,989 |
+| `POST /api/increment_count` | **59,515** (AOT: **63,499**) | 61,518 | 60,743 | **26,527** | 12,894 | 7,957 | 5,767 | 1,149 | 11,235 |
+| `GET /api/hello` (JSON) | **90,189** (AOT: **90,346**) | 71,344 | 70,153 | **31,546** | 23,249 | 13,609 | 8,002 | 1,255 | 15,301 |
+| Static `counter.js` | **79,680** (AOT: **78,392**) | 15,825 | 10,940 | **31,047** | 13,345 | 11,625 | 7,856 | 389 | 5,688 |
 
 ### Kubernetes cold start, containerd shim, & container footprint
 
@@ -94,7 +94,7 @@ comparison app is on
 | **Standard `wasi:http` Preview 2** (`wasmtime serve`, Spin) | `wasi` (default) | [docs/getting-started.md](docs/getting-started.md) |
 | **Spin 4.x / SpinKube (WASIp3)** (`wasi:http/handler@0.3.2`, 4.9×–20.2× over WASIp2) | `wasip3` | [benchmarks/compare/spin-p3](benchmarks/compare/spin-p3) |
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
-| **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1, **6.3k–28.7k req/s** on 1 CPU) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
+| **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1 + sharded `talc` allocator, **31k–112k req/s** on 4 CPUs) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
 
 ## Get started
 

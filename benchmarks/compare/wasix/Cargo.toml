@@ -8,6 +8,7 @@ publish = false
 compare-app = { path = "../app", features = ["ssr"] }
 leptos = { version = "=0.8.22", features = ["ssr"] }
 leptos-wasi-lean = { path = "../../..", default-features = false, features = ["wasix", "meta", "nonce", "islands-router", "external-hydration"] }
+talc = "5"
 
 [workspace]
 
