@@ -15,6 +15,14 @@ Two parts:
   instance recycling, cgroup-aware worker sizing, Prometheus `/metrics`, and
   graceful `SIGTERM` drain.
 
+## Demo
+
+Live walkthrough of the benchmarked Leptos counter app running on `lean-wasmtime-host` (SSR + lazy `#[island]`, live `POST /api/increment_count`, `islands-router` navigation to `/about` and back, `/api/hello` JSON, and Prometheus `/metrics`):
+
+![Leptos WASI ultra counter app walkthrough](docs/assets/counter-demo.gif)
+
+[Download full HD recording (MP4)](docs/assets/counter-demo.mp4)
+
 ## Performance
 
 The same Leptos counter app (SSR page with a lazy `#[island]`, `/about` page,
