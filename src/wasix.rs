@@ -883,7 +883,10 @@ fn write_reply(
                 out.extend_from_slice(value.as_bytes());
                 out.extend_from_slice(b"\r\n");
             }
-            if !has_length {
+            let omit_length = reply.status == StatusCode::NOT_MODIFIED
+                || reply.status == StatusCode::NO_CONTENT
+                || reply.status.is_informational();
+            if !has_length && !omit_length {
                 let _ = write!(
                     header_writer(out),
                     "content-length: {}\r\n",
@@ -1894,6 +1897,10 @@ mod tests {
         assert!(
             second.starts_with("HTTP/1.1 304 "),
             "expected 304, got: {second}"
+        );
+        assert!(
+            !second.to_ascii_lowercase().contains("content-length:"),
+            "304 must omit synthesized content-length: {second}"
         );
         assert!(
             second.ends_with("\r\n\r\n"),
