@@ -27,7 +27,6 @@ use futures::{Stream, StreamExt};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header,
 };
-use http_body_util::BodyExt as _;
 use hydration_context::SsrSharedContext;
 use leptos::prelude::*;
 use leptos_router::location::RequestUrl;
@@ -42,12 +41,13 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     task::{Context, Poll},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_HEADER_BYTES: usize = 32 * 1024;
+const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_CHUNK_SIZE: usize = 8 * 1024;
 
 // `wasm32-wasmer-wasi` sets `target_os = "wasi"` with `target_env = ""`, so
@@ -129,6 +129,9 @@ pub struct WasixConfig {
     pub max_connections: usize,
     /// Maximum HTTP request header block size in bytes (default: 32 KiB).
     pub max_header_bytes: usize,
+    /// Overall deadline to receive a complete HTTP header block once the first
+    /// byte arrives (default: 10s). Prevents slow-header attacks.
+    pub header_timeout: Option<Duration>,
     /// Per-read socket timeout (default: 30s).
     pub read_timeout: Option<Duration>,
     /// Per-write socket timeout (default: 30s).
@@ -141,6 +144,7 @@ impl Default for WasixConfig {
             addr: String::from(DEFAULT_ADDR),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            header_timeout: Some(DEFAULT_HEADER_TIMEOUT),
             read_timeout: Some(Duration::from_secs(30)),
             write_timeout: Some(Duration::from_secs(30)),
         }
@@ -192,12 +196,28 @@ impl WasixConfig {
         self.max_header_bytes = max_header_bytes.max(1024);
         self
     }
+
+    /// Overrides the overall deadline for receiving a complete request header
+    /// block once bytes start arriving.
+    #[must_use]
+    pub fn with_header_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.header_timeout = timeout;
+        self
+    }
 }
 
 struct PoolState {
     queue: VecDeque<TcpStream>,
     idle: usize,
     total: usize,
+}
+
+enum Dispatch {
+    /// Delivered to an already-running idle worker via the queue.
+    Queued,
+    /// Caller must spawn a new worker and pass `stream` directly to it (never
+    /// queued, so a spawn failure closes the socket instead of stranding it).
+    Spawn(TcpStream),
 }
 
 struct WorkerPool {
@@ -226,7 +246,10 @@ impl WorkerPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.idle == 0 && state.total >= self.max_workers {
+        while state.idle <= state.queue.len()
+            && (state.total >= self.max_workers
+                || state.queue.len() >= self.max_workers)
+        {
             state = self
                 .has_slot
                 .wait(state)
@@ -234,23 +257,24 @@ impl WorkerPool {
         }
     }
 
-    /// Enqueues `stream` and returns `true` if a new worker thread should be
-    /// spawned to service it.
-    fn submit(&self, stream: TcpStream) -> bool {
+    /// Assigns `stream` to an existing idle worker (via the queue) or reserves
+    /// a new worker slot and returns `Dispatch::Spawn(stream)`.
+    fn dispatch(&self, stream: TcpStream) -> Dispatch {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.queue.push_back(stream);
-        if state.idle > 0 {
+        if state.idle > state.queue.len() {
+            state.queue.push_back(stream);
             self.has_work.notify_one();
-            false
+            Dispatch::Queued
         } else if state.total < self.max_workers {
             state.total += 1;
-            true
+            Dispatch::Spawn(stream)
         } else {
+            state.queue.push_back(stream);
             self.has_work.notify_one();
-            false
+            Dispatch::Queued
         }
     }
 
@@ -331,7 +355,7 @@ where
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(config.read_timeout);
                 let _ = stream.set_write_timeout(config.write_timeout);
-                if pool.submit(stream) {
+                if let Dispatch::Spawn(initial_stream) = pool.dispatch(stream) {
                     let pool_ref = Arc::clone(&pool);
                     let factory = Arc::clone(&factory);
                     let worker_cfg = config.clone();
@@ -344,8 +368,11 @@ where
                                 Vec::with_capacity(READ_CHUNK_SIZE);
                             let mut write_buf =
                                 Vec::with_capacity(READ_CHUNK_SIZE);
+                            let mut first = Some(initial_stream);
                             loop {
-                                let conn = pool_ref.next_stream();
+                                let conn = first
+                                    .take()
+                                    .unwrap_or_else(|| pool_ref.next_stream());
                                 handle_connection(
                                     conn,
                                     &app,
@@ -391,6 +418,7 @@ pub(crate) fn handle_connection(
                 let _ = write_reply(
                     &mut stream,
                     reply,
+                    HttpVersion::Http11,
                     BodyMode::Send,
                     ConnMode::Close,
                     out,
@@ -415,10 +443,18 @@ pub(crate) fn handle_connection(
             parsed.headers,
             parsed.body,
         );
-        if write_reply(&mut stream, reply, body_mode, conn_mode, out).is_err() {
+        let written = write_reply(
+            &mut stream,
+            reply,
+            parsed.version,
+            body_mode,
+            conn_mode,
+            out,
+        );
+        let Ok(final_conn) = written else {
             return;
-        }
-        if matches!(conn_mode, ConnMode::Close) {
+        };
+        if matches!(final_conn, ConnMode::Close) {
             return;
         }
     }
@@ -427,14 +463,22 @@ pub(crate) fn handle_connection(
 struct ParsedRequest {
     method: Method,
     target: String,
+    version: HttpVersion,
     headers: HeaderMap,
     body: Bytes,
     keep_alive: bool,
 }
 
+#[derive(Clone, Copy)]
+enum HttpVersion {
+    Http10,
+    Http11,
+}
+
 enum ParseError {
     BadRequest(&'static str),
     HeadersTooLarge,
+    ExpectationFailed,
     NotImplemented(&'static str),
     Refused(Refused),
 }
@@ -447,13 +491,16 @@ impl ParseError {
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "Request headers too large",
             ),
+            Self::ExpectationFailed => {
+                (StatusCode::EXPECTATION_FAILED, "Expectation failed")
+            }
             Self::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
             Self::Refused(refused) => (
                 refused.status(),
                 match refused {
                     Refused::BadLength => "Invalid Content-Length",
                     Refused::TooLarge => "Request body too large",
-                    Refused::TimedOut => "Request body timed out",
+                    Refused::TimedOut => "Request timed out",
                     Refused::Failed => "Request body could not be read",
                 },
             ),
@@ -476,8 +523,8 @@ enum ConnMode {
 struct ParsedHeaders {
     headers: HeaderMap,
     has_chunked: bool,
-    conn_close: bool,
-    conn_keep_alive: bool,
+    expect_continue: bool,
+    conn_hint: Option<ConnMode>,
 }
 
 fn parse_headers<'a>(
@@ -485,8 +532,8 @@ fn parse_headers<'a>(
 ) -> Result<ParsedHeaders, ParseError> {
     let mut headers = HeaderMap::new();
     let mut has_chunked = false;
-    let mut conn_close = false;
-    let mut conn_keep_alive = false;
+    let mut expect_continue = false;
+    let mut conn_hint = None;
 
     for line in lines {
         if line.is_empty() {
@@ -508,13 +555,21 @@ fn parse_headers<'a>(
             {
                 has_chunked = true;
             }
+        } else if name == header::EXPECT {
+            if trimmed.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                return Err(ParseError::ExpectationFailed);
+            }
         } else if name == header::CONNECTION {
             for token in trimmed.split(',') {
                 let token = token.trim();
                 if token.eq_ignore_ascii_case("close") {
-                    conn_close = true;
-                } else if token.eq_ignore_ascii_case("keep-alive") {
-                    conn_keep_alive = true;
+                    conn_hint = Some(ConnMode::Close);
+                } else if token.eq_ignore_ascii_case("keep-alive")
+                    && !matches!(conn_hint, Some(ConnMode::Close))
+                {
+                    conn_hint = Some(ConnMode::KeepAlive);
                 }
             }
         }
@@ -524,9 +579,110 @@ fn parse_headers<'a>(
     Ok(ParsedHeaders {
         headers,
         has_chunked,
-        conn_close,
-        conn_keep_alive,
+        expect_continue,
+        conn_hint,
     })
+}
+
+fn apply_deadline_timeout(
+    stream: &TcpStream,
+    deadline: Instant,
+    base_timeout: Option<Duration>,
+    timeout_overridden: &mut bool,
+) -> Result<(), ParseError> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now())
+    else {
+        return Err(ParseError::Refused(Refused::TimedOut));
+    };
+    if remaining.is_zero() {
+        return Err(ParseError::Refused(Refused::TimedOut));
+    }
+    let effective = match base_timeout {
+        Some(base) => remaining.min(base),
+        None => remaining,
+    };
+    let _ = stream.set_read_timeout(Some(effective));
+    *timeout_overridden = true;
+    Ok(())
+}
+
+fn read_header_block(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+    config: &WasixConfig,
+) -> Result<Option<usize>, ParseError> {
+    let header_budget = config.header_timeout.or(config.read_timeout);
+    let mut deadline =
+        (!buf.is_empty()).then(|| header_budget.map(|d| Instant::now() + d));
+    let mut timeout_overridden = false;
+
+    let res = loop {
+        if let Some(pos) = find_header_end(buf) {
+            break Ok(Some(pos));
+        }
+        if buf.len() > config.max_header_bytes {
+            break Err(ParseError::HeadersTooLarge);
+        }
+        if let Some(Some(dl)) = deadline
+            && let Err(err) = apply_deadline_timeout(
+                stream,
+                dl,
+                config.read_timeout,
+                &mut timeout_overridden,
+            )
+        {
+            break Err(err);
+        }
+        match stream.read(tmp) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    break Ok(None);
+                }
+                break Err(ParseError::BadRequest("Incomplete HTTP request"));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if deadline.is_none() {
+                    deadline = Some(header_budget.map(|d| Instant::now() + d));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if buf.is_empty() {
+                    break Ok(None);
+                }
+                break Err(ParseError::Refused(Refused::TimedOut));
+            }
+            Err(_) => break Ok(None),
+        }
+    };
+
+    if timeout_overridden {
+        let _ = stream.set_read_timeout(config.read_timeout);
+    }
+    res
+}
+
+fn normalize_target(raw: &str) -> Result<String, ParseError> {
+    if raw.starts_with('/') || raw == "*" {
+        return Ok(raw.to_owned());
+    }
+    let uri: http::Uri = raw
+        .parse()
+        .map_err(|_| ParseError::BadRequest("Invalid request target"))?;
+    if uri.scheme().is_some() {
+        let pq = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        return Ok(pq.to_owned());
+    }
+    Err(ParseError::BadRequest("Invalid request target"))
 }
 
 fn read_request(
@@ -536,24 +692,8 @@ fn read_request(
     config: &WasixConfig,
     app: &App,
 ) -> Result<Option<ParsedRequest>, ParseError> {
-    let header_end = loop {
-        if let Some(pos) = find_header_end(buf) {
-            break pos;
-        }
-        if buf.len() > config.max_header_bytes {
-            return Err(ParseError::HeadersTooLarge);
-        }
-        match stream.read(tmp) {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                return Err(ParseError::BadRequest("Incomplete HTTP request"));
-            }
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return Ok(None),
-        }
+    let Some(header_end) = read_header_block(stream, buf, tmp, config)? else {
+        return Ok(None);
     };
 
     if header_end > config.max_header_bytes {
@@ -580,14 +720,14 @@ fn read_request(
         return Err(ParseError::BadRequest("Malformed request line"));
     }
 
-    let is_http_1_1 = match version_str {
-        "HTTP/1.1" => true,
-        "HTTP/1.0" => false,
+    let version = match version_str {
+        "HTTP/1.1" => HttpVersion::Http11,
+        "HTTP/1.0" => HttpVersion::Http10,
         _ => return Err(ParseError::BadRequest("Unsupported HTTP version")),
     };
     let method = Method::from_bytes(method_str.as_bytes())
         .map_err(|_| ParseError::BadRequest("Invalid HTTP method"))?;
-    let target = target_str.to_owned();
+    let target = normalize_target(target_str)?;
 
     let parsed_headers = parse_headers(lines)?;
     if parsed_headers.has_chunked {
@@ -608,19 +748,37 @@ fn read_request(
     }
 
     let body_start = header_end + 4;
-    let body = read_exact_body(stream, buf, tmp, body_start, body_len)?;
+    if parsed_headers.expect_continue
+        && matches!(version, HttpVersion::Http11)
+        && body_len > 0
+        && buf.len() < body_start.saturating_add(body_len)
+    {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|()| stream.flush())
+            .map_err(|_| ParseError::Refused(Refused::Failed))?;
+    }
 
-    let keep_alive = if parsed_headers.conn_close {
-        false
-    } else if is_http_1_1 {
-        true
-    } else {
-        parsed_headers.conn_keep_alive
+    let body = read_exact_body(
+        stream,
+        buf,
+        tmp,
+        body_start,
+        body_len,
+        app.body.timeout,
+        config.read_timeout,
+    )?;
+
+    let keep_alive = match parsed_headers.conn_hint {
+        Some(ConnMode::Close) => false,
+        Some(ConnMode::KeepAlive) => true,
+        None => matches!(version, HttpVersion::Http11),
     };
 
     Ok(Some(ParsedRequest {
         method,
         target,
+        version,
         headers: parsed_headers.headers,
         body,
         keep_alive,
@@ -633,25 +791,48 @@ fn read_exact_body(
     tmp: &mut [u8],
     body_start: usize,
     body_len: usize,
+    body_timeout: Option<Duration>,
+    base_read_timeout: Option<Duration>,
 ) -> Result<Bytes, ParseError> {
     let total_needed = body_start
         .checked_add(body_len)
         .ok_or(ParseError::Refused(Refused::TooLarge))?;
-    while buf.len() < total_needed {
-        match stream.read(tmp) {
-            Ok(0) => return Err(ParseError::Refused(Refused::Failed)),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(ParseError::Refused(Refused::TimedOut));
+    if buf.len() < total_needed {
+        let deadline = body_timeout.map(|d| Instant::now() + d);
+        let mut timeout_overridden = false;
+        let res = loop {
+            if buf.len() >= total_needed {
+                break Ok(());
             }
-            Err(_) => return Err(ParseError::Refused(Refused::Failed)),
+            if let Some(dl) = deadline
+                && let Err(err) = apply_deadline_timeout(
+                    stream,
+                    dl,
+                    base_read_timeout,
+                    &mut timeout_overridden,
+                )
+            {
+                break Err(err);
+            }
+            match stream.read(tmp) {
+                Ok(0) => break Err(ParseError::Refused(Refused::Failed)),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break Err(ParseError::Refused(Refused::TimedOut));
+                }
+                Err(_) => break Err(ParseError::Refused(Refused::Failed)),
+            }
+        };
+        if timeout_overridden {
+            let _ = stream.set_read_timeout(base_read_timeout);
         }
+        res?;
     }
     let body = if body_len == 0 {
         Bytes::new()
@@ -669,10 +850,11 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 fn write_reply(
     stream: &mut TcpStream,
     reply: Reply,
+    version: HttpVersion,
     body_mode: BodyMode,
     conn_mode: ConnMode,
     out: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<ConnMode> {
     let reason = reply.status.canonical_reason().unwrap_or("");
     let conn_header = match conn_mode {
         ConnMode::Close => "close",
@@ -717,31 +899,96 @@ fn write_reply(
             if matches!(body_mode, BodyMode::Send) && !body.is_empty() {
                 out.extend_from_slice(&body);
             }
-            stream.write_all(out)
+            stream.write_all(out)?;
+            Ok(conn_mode)
         }
-        Body::Stream(mut body_stream) => {
-            let collected = block_on_local(async {
-                let mut chunks = Vec::new();
-                while let Some(chunk) = body_stream.next().await {
-                    if !chunk.is_empty() {
-                        chunks.extend_from_slice(&chunk);
-                    }
-                }
-                Bytes::from(chunks)
-            });
-            write_reply(
-                stream,
-                Reply {
-                    status: reply.status,
-                    headers: reply.headers,
-                    body: Body::Full(collected),
-                },
-                body_mode,
-                conn_mode,
-                out,
-            )
-        }
+        Body::Stream(body_stream) => write_stream_reply(
+            stream,
+            reply.status,
+            &reply.headers,
+            body_stream,
+            version,
+            body_mode,
+            conn_mode,
+            out,
+        ),
     }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal streaming HTTP writer")]
+fn write_stream_reply(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    headers: &HeaderMap,
+    mut body_stream: Pin<Box<dyn Stream<Item = Bytes> + 'static>>,
+    version: HttpVersion,
+    body_mode: BodyMode,
+    conn_mode: ConnMode,
+    out: &mut Vec<u8>,
+) -> io::Result<ConnMode> {
+    let reason = status.canonical_reason().unwrap_or("");
+    let chunked = matches!(version, HttpVersion::Http11);
+    let effective_conn = if chunked { conn_mode } else { ConnMode::Close };
+    let effective_conn_hdr = match effective_conn {
+        ConnMode::Close => "close",
+        ConnMode::KeepAlive => "keep-alive",
+    };
+    out.clear();
+    let _ = write!(
+        header_writer(out),
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        reason
+    );
+    let mut has_conn = false;
+    for (name, value) in headers {
+        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+            continue;
+        }
+        if name == header::CONNECTION {
+            has_conn = true;
+        }
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if chunked {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    if !has_conn {
+        out.extend_from_slice(b"connection: ");
+        out.extend_from_slice(effective_conn_hdr.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    stream.write_all(out)?;
+    stream.flush()?;
+
+    if matches!(body_mode, BodyMode::HeadOnly) {
+        return Ok(effective_conn);
+    }
+
+    while let Some(chunk) = block_on_local(body_stream.next()) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunked {
+            out.clear();
+            let _ = write!(header_writer(out), "{:x}\r\n", chunk.len());
+            out.extend_from_slice(&chunk);
+            out.extend_from_slice(b"\r\n");
+            stream.write_all(out)?;
+        } else {
+            stream.write_all(&chunk)?;
+        }
+        stream.flush()?;
+    }
+    if chunked {
+        stream.write_all(b"0\r\n\r\n")?;
+        stream.flush()?;
+    }
+    Ok(effective_conn)
 }
 
 struct VecFmt<'a>(&'a mut Vec<u8>);
@@ -854,6 +1101,153 @@ fn split_path(target: &str) -> &str {
     target.split('?').next().unwrap_or(target)
 }
 
+struct OwnerStream<S: ?Sized> {
+    scope: Scope,
+    prefix: Option<Bytes>,
+    stream: Pin<Box<S>>,
+}
+
+impl<S: Stream<Item = Bytes> + ?Sized> Stream for OwnerStream<S> {
+    type Item = Bytes;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        if let Some(chunk) = this.prefix.take() {
+            return Poll::Ready(Some(chunk));
+        }
+        this.scope.owner.with(|| this.stream.as_mut().poll_next(cx))
+    }
+}
+
+struct AxumBodyStream {
+    scope: Scope,
+    first: Option<Bytes>,
+    stream: Pin<Box<http_body_util::BodyStream<AxumBody>>>,
+}
+
+async fn axum_body_to_reply_body(scope: Scope, resp_body: AxumBody) -> Body {
+    let mut body_stream = Box::pin(http_body_util::BodyStream::new(resp_body));
+    let first_frame = OwnerFuture::new(&scope.owner, body_stream.next()).await;
+    match first_frame {
+        None | Some(Err(_)) => Body::Full(Bytes::new()),
+        Some(Ok(frame)) => {
+            let first = frame.into_data().unwrap_or_default();
+            let next_poll = scope.owner.with(|| {
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                body_stream.as_mut().poll_next(&mut cx)
+            });
+            match next_poll {
+                Poll::Ready(None | Some(Err(_))) => Body::Full(first),
+                Poll::Ready(Some(Ok(second_frame))) => {
+                    let mut combined = first.to_vec();
+                    if let Ok(second) = second_frame.into_data() {
+                        combined.extend_from_slice(&second);
+                    }
+                    let first_opt =
+                        (!combined.is_empty()).then(|| Bytes::from(combined));
+                    Body::Stream(Box::pin(AxumBodyStream {
+                        scope,
+                        first: first_opt,
+                        stream: body_stream,
+                    }))
+                }
+                Poll::Pending => {
+                    let first_opt = (!first.is_empty()).then_some(first);
+                    Body::Stream(Box::pin(AxumBodyStream {
+                        scope,
+                        first: first_opt,
+                        stream: body_stream,
+                    }))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PageBuffering {
+    BufferFull,
+    StreamEarly,
+}
+
+async fn finalize_wasix_page_body(
+    scope: Scope,
+    body: Body,
+    buffering: PageBuffering,
+) -> Body {
+    match body {
+        Body::Full(bytes) => Body::Full(bytes),
+        Body::Stream(mut stream)
+            if matches!(buffering, PageBuffering::BufferFull) =>
+        {
+            let mut buf = Vec::with_capacity(4096);
+            while let Some(chunk) =
+                OwnerFuture::new(&scope.owner, stream.next()).await
+            {
+                buf.extend_from_slice(&chunk);
+            }
+            Body::Full(Bytes::from(buf))
+        }
+        Body::Stream(mut stream) => {
+            let mut ready = Vec::new();
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let finished = loop {
+                match scope.owner.with(|| stream.as_mut().poll_next(&mut cx)) {
+                    Poll::Ready(Some(chunk)) => {
+                        if !chunk.is_empty() {
+                            ready.extend_from_slice(&chunk);
+                        }
+                    }
+                    Poll::Ready(None) => break true,
+                    Poll::Pending => break false,
+                }
+            };
+            if finished {
+                Body::Full(Bytes::from(ready))
+            } else {
+                let prefix = (!ready.is_empty()).then(|| Bytes::from(ready));
+                Body::Stream(Box::pin(OwnerStream {
+                    scope,
+                    prefix,
+                    stream,
+                }))
+            }
+        }
+    }
+}
+
+impl Stream for AxumBodyStream {
+    type Item = Bytes;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        if let Some(chunk) = this.first.take() {
+            return Poll::Ready(Some(chunk));
+        }
+        loop {
+            match this.scope.owner.with(|| this.stream.as_mut().poll_next(cx)) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None | Some(Err(_))) => return Poll::Ready(None),
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Poll::Ready(Some(data));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl App {
     /// Handles an HTTP request synchronously on WASIX (or any native/std host)
     /// and returns a [`Reply`].
@@ -884,6 +1278,12 @@ impl App {
         } else {
             method
         };
+        let normalized_owned = if target.starts_with('/') || target == "*" {
+            None
+        } else {
+            normalize_target(target).ok()
+        };
+        let target = normalized_owned.as_deref().unwrap_or(target);
         let path = split_path(target);
 
         if let Some(&handler) = self.server_fns.get(&(path, lookup.clone())) {
@@ -902,7 +1302,9 @@ impl App {
         }
 
         if lookup == Method::GET {
-            if let Some(reply) = self.handle_wasix_static_get(path, target) {
+            if let Some(reply) =
+                self.handle_wasix_static_get(path, target, &headers)
+            {
                 return reply;
             }
             let nav = self.wasix_page_nav(&headers);
@@ -925,6 +1327,7 @@ impl App {
         &self,
         path: &str,
         target: &str,
+        headers: &HeaderMap,
     ) -> Option<Reply> {
         #[cfg(feature = "external-hydration")]
         if let Some(body) = leptos::hydration::external_hydration_script(path) {
@@ -944,6 +1347,15 @@ impl App {
             if let Some(rest) = path.strip_prefix(prefix)
                 && let Some(rest) = rest.strip_prefix('/')
             {
+                if headers.contains_key(header::IF_NONE_MATCH) {
+                    let scope = Scope::new();
+                    let shared =
+                        Arc::new(LazyWorkerHeaders::eager(headers.clone()));
+                    return Some(scope.owner.with(|| {
+                        provide_context(WorkerRequestHeaders(shared));
+                        assets.serve(rest)
+                    }));
+                }
                 return Some(assets.serve(rest));
             }
         }
@@ -1056,10 +1468,7 @@ impl App {
             );
         }
 
-        let collected = OwnerFuture::new(&scope.owner, resp_body.collect())
-            .await
-            .map_or_else(|_| Bytes::new(), http_body_util::Collected::to_bytes);
-        reply.body = Body::Full(collected);
+        reply.body = axum_body_to_reply_body(scope, resp_body).await;
         reply
     }
 
@@ -1162,24 +1571,24 @@ impl App {
         let rewrite = build_rewrite(self.split.as_ref(), prefetch, page_nonce);
 
         let body = page_body(html, rewrite);
-        let collected = match body {
-            Body::Full(bytes) => bytes,
-            Body::Stream(mut stream) => {
-                let mut buf = Vec::with_capacity(4096);
-                while let Some(chunk) =
-                    OwnerFuture::new(&scope.owner, stream.next()).await
-                {
-                    buf.extend_from_slice(&chunk);
-                }
-                Bytes::from(buf)
-            }
+        let buffering = if slot.is_some() || mode == Mode::Async {
+            PageBuffering::BufferFull
+        } else {
+            PageBuffering::StreamEarly
         };
-
-        if let Some(idx) = slot {
-            self.cached.borrow_mut()[idx].1 = Some(collected.clone());
+        let final_body = finalize_wasix_page_body(scope, body, buffering).await;
+        if let (Some(idx), Body::Full(bytes)) = (slot, &final_body) {
+            self.cached.borrow_mut()[idx].1 = Some(bytes.clone());
         }
 
-        let mut reply = Reply::new(status, HTML, collected);
+        let mut reply = Reply {
+            status,
+            headers: HeaderMap::new(),
+            body: final_body,
+        };
+        reply
+            .headers
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(HTML));
         #[cfg(feature = "nonce")]
         if let Some(csp) = policy {
             reply.headers.insert(header::CONTENT_SECURITY_POLICY, csp);
@@ -1324,5 +1733,279 @@ mod tests {
         );
 
         handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn slow_incomplete_headers_return_408() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig::default()
+            .with_header_timeout(Some(Duration::from_millis(120)));
+
+        let handle = thread::spawn(move || {
+            let app = test_app();
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(config.read_timeout);
+            handle_connection(stream, &app, &config, &mut rbuf, &mut wbuf);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .expect("write partial");
+        thread::sleep(Duration::from_millis(60));
+        let _ = client.write_all(b"X-Slow: 1\r\n");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read");
+        assert!(
+            resp.starts_with("HTTP/1.1 408 "),
+            "expected 408, got: {resp}"
+        );
+        handle.join().expect("server");
+    }
+
+    #[test]
+    fn body_timeout_enforces_whole_body_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig::default();
+
+        let handle = thread::spawn(move || {
+            let app = test_app().body_timeout(Duration::from_millis(150));
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(config.read_timeout);
+            handle_connection(stream, &app, &config, &mut rbuf, &mut wbuf);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(
+                b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nab",
+            )
+            .expect("write head");
+        thread::sleep(Duration::from_millis(80));
+        let _ = client.write_all(b"cd");
+        thread::sleep(Duration::from_millis(120));
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read");
+        assert!(
+            resp.starts_with("HTTP/1.1 408 "),
+            "expected 408, got: {resp}"
+        );
+        handle.join().expect("server");
+    }
+
+    #[test]
+    fn expect_100_continue_and_417() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig::default();
+
+        let handle = thread::spawn(move || {
+            let app = test_app();
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &app, &config, &mut rbuf, &mut wbuf);
+            }
+        });
+
+        // 1) Valid Expect: 100-continue — wait for interim 100 before sending body
+        let mut client = TcpStream::connect(addr).expect("connect 1");
+        client
+            .write_all(
+                b"POST /health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write headers");
+        let mut interim = [0u8; 25];
+        client.read_exact(&mut interim).expect("read 100-continue");
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"hello").expect("write body");
+        let mut final_resp = String::new();
+        client.read_to_string(&mut final_resp).expect("read final");
+        assert!(
+            final_resp.starts_with("HTTP/1.1 405 "),
+            "expected 405 after 100-continue, got: {final_resp}"
+        );
+
+        // 2) Unsupported Expect value -> 417 Expectation Failed
+        let mut client2 = TcpStream::connect(addr).expect("connect 2");
+        client2
+            .write_all(
+                b"POST /health HTTP/1.1\r\nHost: localhost\r\nExpect: unknown-ext\r\nContent-Length: 0\r\n\r\n",
+            )
+            .expect("write 417");
+        let mut resp2 = String::new();
+        client2.read_to_string(&mut resp2).expect("read 417");
+        assert!(
+            resp2.starts_with("HTTP/1.1 417 "),
+            "expected 417, got: {resp2}"
+        );
+        handle.join().expect("server");
+    }
+
+    #[test]
+    fn asset_revalidation_returns_304_and_absolute_urls_match() {
+        static FILES: &[(&str, &[u8])] = &[("app.js", b"console.log(1);")];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig::default();
+
+        let handle = thread::spawn(move || {
+            let app = test_app()
+                .assets("/pkg", crate::Assets::embedded(FILES).revalidate());
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let (stream, _) = listener.accept().expect("accept");
+            handle_connection(stream, &app, &config, &mut rbuf, &mut wbuf);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        // Absolute-form URL for asset + capture ETag
+        client
+            .write_all(
+                b"GET http://example.test/pkg/app.js?v=1 HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            )
+            .expect("write 1");
+        let mut buf = [0u8; 1024];
+        let n = client.read(&mut buf).expect("read 1");
+        let first = std::str::from_utf8(&buf[..n]).expect("utf8");
+        assert!(first.starts_with("HTTP/1.1 200 OK"), "first: {first}");
+        assert!(first.contains("console.log(1);"), "first: {first}");
+        let etag = first
+            .lines()
+            .find_map(|l| l.strip_prefix("etag: "))
+            .expect("etag header")
+            .trim()
+            .to_owned();
+
+        // Conditional request with matching ETag -> bodyless 304
+        let req2 = format!(
+            "GET http://example.test/pkg/app.js HTTP/1.1\r\nHost: example.test\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req2.as_bytes()).expect("write 2");
+        let mut second = String::new();
+        client.read_to_string(&mut second).expect("read 2");
+        assert!(
+            second.starts_with("HTTP/1.1 304 "),
+            "expected 304, got: {second}"
+        );
+        assert!(
+            second.ends_with("\r\n\r\n"),
+            "304 must be bodyless: {second}"
+        );
+        handle.join().expect("server");
+    }
+
+    #[test]
+    fn streaming_reply_flushes_early_chunks_over_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_srv = Arc::clone(&gate);
+
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 256];
+            let _ = stream.read(&mut req_buf);
+            let s = futures::stream::unfold(0u8, move |step| {
+                let gate = Arc::clone(&gate_srv);
+                async move {
+                    match step {
+                        0 => Some((Bytes::from_static(b"<nav>hi</nav>"), 1)),
+                        1 => {
+                            let (lock, cvar) = &*gate;
+                            let mut ready = lock.lock().unwrap();
+                            while !*ready {
+                                ready = cvar.wait(ready).unwrap();
+                            }
+                            Some((Bytes::from_static(b"<main>done</main>"), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            let reply = Reply {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Body::Stream(Box::pin(s)),
+            };
+            let mut out = Vec::new();
+            write_reply(
+                &mut stream,
+                reply,
+                HttpVersion::Http11,
+                BodyMode::Send,
+                ConnMode::Close,
+                &mut out,
+            )
+            .expect("write stream");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write");
+
+        // First chunk must arrive BEFORE we release the gate!
+        let mut early = Vec::new();
+        let mut tmp = [0u8; 256];
+        while !String::from_utf8_lossy(&early).contains("<nav>hi</nav>") {
+            let n = client.read(&mut tmp).expect("read early chunk");
+            assert!(n > 0, "unexpected EOF before early chunk");
+            early.extend_from_slice(&tmp[..n]);
+        }
+        let early_str = String::from_utf8_lossy(&early);
+        assert!(
+            early_str.contains("transfer-encoding: chunked"),
+            "early: {early_str}"
+        );
+        assert!(
+            !early_str.contains("<main>done</main>"),
+            "late chunk arrived early"
+        );
+
+        // Release the second chunk and verify completion
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).expect("read rest");
+        assert!(rest.contains("<main>done</main>"), "rest: {rest}");
+        assert!(rest.ends_with("0\r\n\r\n"), "chunked terminator: {rest}");
+        handle.join().expect("server");
+    }
+
+    #[test]
+    fn worker_pool_spawn_failure_does_not_strand_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let pool = WorkerPool::new(1);
+
+        // Simulate consecutive spawn failures: sockets are returned in
+        // Dispatch::Spawn (never queued) and closed on drop.
+        for _ in 0..3 {
+            pool.wait_for_capacity();
+            let _c = TcpStream::connect(addr).expect("connect");
+            let (srv, _) = listener.accept().expect("accept");
+            match pool.dispatch(srv) {
+                Dispatch::Spawn(stream) => {
+                    drop(stream);
+                    pool.release_worker();
+                }
+                Dispatch::Queued => panic!("expected Dispatch::Spawn"),
+            }
+            let state = pool.state.lock().unwrap();
+            assert!(state.queue.is_empty(), "socket must not be stranded");
+            assert_eq!(state.total, 0);
+        }
     }
 }
