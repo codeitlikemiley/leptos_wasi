@@ -1,10 +1,11 @@
 # Node installer DaemonSet template for `containerd-shim-lean-v1`.
 # Mirrors the SpinKube / KWasm node-installer pattern:
 #   1. Copies `containerd-shim-lean-v1` onto the node's `/usr/local/bin`.
-#   2. Registers `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.lean]`
-#      in `/etc/containerd/config.toml` (for standard containerd) or k3s's
-#      `config.toml.tmpl`, and reloads containerd.
-#   3. Label eligible nodes with `leptos-wasi.dev/lean-shim=true`.
+#   2. Detects containerd config version (v3/v4 uses `io.containerd.cri.v1.runtime`;
+#      v2 uses `io.containerd.grpc.v1.cri`) and registers `runtimes.lean`.
+#   3. Restarts containerd inside the host root/mount namespace and verifies
+#      that the live containerd config exposes `io.containerd.lean.v1`.
+#   4. Label eligible nodes with `leptos-wasi.dev/lean-shim=true`.
 #
 # Review and adapt the containerd config path + restart command for your distro
 # (k3s, kubeadm, EKS, GKE, AKS) before applying to production clusters.
@@ -37,14 +38,23 @@ spec:
             - -ec
             - |
               install -m 0755 /usr/local/bin/containerd-shim-lean-v1 /host/usr/local/bin/containerd-shim-lean-v1
-              if ! grep -q 'io.containerd.lean.v1' /host/etc/containerd/config.toml; then
-                cat <<'TOML' >> /host/etc/containerd/config.toml
-
-              [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.lean]
-                runtime_type = "io.containerd.lean.v1"
-              TOML
-                nsenter -t 1 -m -u -i -n -- systemctl restart containerd
+              CFG=/host/etc/containerd/config.toml
+              if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b' "$CFG" 2>/dev/null; then
+                PLUGIN='io.containerd.cri.v1.runtime'
+              else
+                PLUGIN='io.containerd.grpc.v1.cri'
               fi
+              SECTION="[plugins.\"${PLUGIN}\".containerd.runtimes.lean]"
+              if ! grep -Fq "$SECTION" "$CFG" 2>/dev/null; then
+                printf '\n%s\n  runtime_type = "io.containerd.lean.v1"\n' "$SECTION" >> "$CFG"
+              fi
+              # Verify activation independently of the file check so retries
+              # always restart containerd if the handler is not yet live.
+              if ! nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump' | grep -Fq 'io.containerd.lean.v1'; then
+                echo "containerd config dump does not show io.containerd.lean.v1; check $CFG" >&2
+                exit 1
+              fi
+              nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'systemctl restart containerd && systemctl is-active --quiet containerd'
           volumeMounts:
             - name: host-bin
               mountPath: /host/usr/local/bin

@@ -1,9 +1,8 @@
 //! `containerd-shim-wasm` (`runwasi`) shim for `leptos-wasi-lean` apps.
 //!
-//! Runs `FROM scratch` Wasm OCI images (containing only `core.wasm` /
-//! `core.cwasm` and optional static assets) directly on
-//! [`lean_wasmtime_host`] with node-side AOT precompilation cached in
-//! containerd's content store.
+//! Runs `FROM scratch` Wasm OCI images (containing only `core.wasm` and
+//! optional static assets) directly on [`lean_wasmtime_host`], with node-side
+//! AOT precompilation cached in containerd's content store for OCI Wasm layers.
 
 use std::fs::File;
 use std::hash::Hash;
@@ -19,6 +18,7 @@ use containerd_shim_wasm::shim::{Compiler, Shim, Version, version};
 use lean_wasmtime_host::{ModuleSource, Options, k8s};
 
 const WASM_MAGIC: [u8; 4] = *b"\0asm";
+#[cfg(test)]
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 
 /// `containerd-shim-wasm` entrypoint for `io.containerd.lean.v1`.
@@ -115,20 +115,38 @@ pub fn options_from_oci(envs: &[String], args: &[String]) -> Result<Options> {
     Options::parse_from_env_and_args(&base_envs, flag_args)
 }
 
-fn validate_file_magic(path: &Path) -> Result<()> {
+fn validate_wasm_file(path: &Path) -> Result<()> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cwasm"))
+    {
+        bail!(
+            "refusing precompiled .cwasm file {} from container image rootfs; only trusted node-side AOT cache artifacts are allowed",
+            path.display()
+        );
+    }
     let mut file = File::open(path)
         .with_context(|| format!("module not found at {}", path.display()))?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).with_context(|| {
         format!("failed to read header of {}", path.display())
     })?;
-    if magic == WASM_MAGIC || magic == ELF_MAGIC {
+    if magic == WASM_MAGIC {
         return Ok(());
     }
     bail!(
-        "{} is neither a .wasm core module nor an AOT-precompiled .cwasm artifact",
+        "{} is not a valid WebAssembly module (expected \\0asm header)",
         path.display()
     )
+}
+
+fn validate_precompiled_options(options: &Options) -> Result<()> {
+    if !options.epoch || !options.epoch_paths.is_empty() {
+        bail!(
+            "precompiled OCI Wasm layers are compiled with epoch interruption enabled and cannot be combined with --no-epoch or --epoch-path"
+        );
+    }
+    Ok(())
 }
 
 impl Sandbox for LeanSandbox {
@@ -139,7 +157,7 @@ impl Sandbox for LeanSandbox {
         let result = match ctx.entrypoint().source {
             Source::Oci(_) => Ok(()),
             Source::File(path) if path.as_os_str().is_empty() => Ok(()),
-            Source::File(path) => validate_file_magic(&path),
+            Source::File(path) => validate_wasm_file(&path),
         };
         std::future::ready(result)
     }
@@ -155,15 +173,24 @@ impl Sandbox for LeanSandbox {
                         ctx.entrypoint().source.as_bytes()?.into_owned();
                     let precompiled =
                         ctx.entrypoint().source.is_precompiled()?;
+                    if precompiled {
+                        validate_precompiled_options(&options)?;
+                    }
                     Some(ModuleSource::Bytes { bytes, precompiled })
                 }
                 Source::File(path) => {
-                    if let Some(explicit) = &options.module {
-                        Some(ModuleSource::File(explicit.into()))
+                    let resolved = if let Some(explicit) = &options.module {
+                        std::path::PathBuf::from(explicit)
                     } else if !path.as_os_str().is_empty() {
-                        Some(ModuleSource::File(path))
+                        path
                     } else {
+                        std::path::PathBuf::new()
+                    };
+                    if resolved.as_os_str().is_empty() {
                         None
+                    } else {
+                        validate_wasm_file(&resolved)?;
+                        Some(ModuleSource::File(resolved))
                     }
                 }
             }
@@ -259,10 +286,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_file_magic_accepts_wasm_and_elf_and_rejects_text() {
+    fn validate_wasm_file_accepts_wasm_and_rejects_cwasm_and_text() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wasm_path = dir.path().join("app.wasm");
         let cwasm_path = dir.path().join("app.cwasm");
+        let elf_as_wasm = dir.path().join("fake.wasm");
         let bad_path = dir.path().join("readme.txt");
 
         std::fs::write(
@@ -272,11 +300,44 @@ mod tests {
         .expect("write wasm");
         std::fs::write(&cwasm_path, b"\x7fELF\x02\x01\x01\x00")
             .expect("write cwasm");
+        std::fs::write(&elf_as_wasm, b"\x7fELF\x02\x01\x01\x00")
+            .expect("write elf");
         std::fs::write(&bad_path, b"not wasm").expect("write txt");
 
-        validate_file_magic(&wasm_path).expect("wasm magic should pass");
-        validate_file_magic(&cwasm_path).expect("ELF cwasm magic should pass");
-        validate_file_magic(&bad_path).expect_err("plain text must fail");
+        validate_wasm_file(&wasm_path).expect("wasm magic should pass");
+        validate_wasm_file(&cwasm_path)
+            .expect_err("untrusted .cwasm in image rootfs must be rejected");
+        validate_wasm_file(&elf_as_wasm)
+            .expect_err("ELF disguised as .wasm must be rejected");
+        validate_wasm_file(&bad_path).expect_err("plain text must fail");
+    }
+
+    #[test]
+    fn precompiled_oci_layer_rejects_conflicting_epoch_flags() {
+        let default_opts =
+            options_from_oci(&[], &["/core.wasm".to_owned()]).expect("default");
+        validate_precompiled_options(&default_opts)
+            .expect("default epoch=true should be compatible");
+
+        let no_epoch = options_from_oci(
+            &[],
+            &["/core.wasm".to_owned(), "--no-epoch".to_owned()],
+        )
+        .expect("no-epoch");
+        validate_precompiled_options(&no_epoch)
+            .expect_err("--no-epoch must be rejected for precompiled layer");
+
+        let epoch_path = options_from_oci(
+            &[],
+            &[
+                "/core.wasm".to_owned(),
+                "--epoch-path".to_owned(),
+                "/api".to_owned(),
+            ],
+        )
+        .expect("epoch-path");
+        validate_precompiled_options(&epoch_path)
+            .expect_err("--epoch-path must be rejected for precompiled layer");
     }
 
     fn dummy_descriptor() -> oci_spec::image::Descriptor {

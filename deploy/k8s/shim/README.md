@@ -43,13 +43,22 @@ node-side AOT precompilation cached in containerd's content store.
      ghcr.io/example/leptos-lean-app:wasm leptos-test /core.wasm
    ```
 
-## Node-side AOT precompilation
+## Node-side AOT precompilation & security
 
-`LeanShim` implements `containerd_shim_wasm::shim::Compiler`: when containerd
-starts an image with OCI Wasm layers, `LeanCompiler` precompiles the core module
-once and caches the `.cwasm` artifact in containerd's content store under
-`runwasi.io/precompiled/lean/<cache_key>`. Subsequent pods on the same node skip
-Cranelift JIT and boot in **<5 ms**.
+- **Filesystem-layer `FROM scratch` images (`Dockerfile.wasm`)**: `docker build`
+  emits standard filesystem layers containing `/core.wasm` + `/site/pkg`
+  (**3.52 MB**). For Wasm isolation, `containerd-shim-lean-v1` **refuses**
+  untrusted `.cwasm` files from the container rootfs and compiles `/core.wasm`
+  with Cranelift on pod start.
+- **OCI Wasm layers (`application/wasm`)**: when an image declares a Wasm
+  architecture and attaches the core module with media type `application/wasm`
+  (or `application/vnd.bytecodealliance.wasm.component.layer.v0+wasm`, e.g. via
+  `oras push`), `LeanCompiler` precompiles the layer once on the node and caches
+  the trusted `.cwasm` artifact in containerd's content store under
+  `runwasi.io/precompiled/lean/<cache_key>`. Subsequent pods on the same node
+  skip Cranelift JIT and boot in **<5 ms**. Precompiled OCI layers are compiled
+  with epoch interruption enabled (incompatible with `--no-epoch` /
+  `--epoch-path`).
 
 ## Standard K8s vs `RuntimeClass: lean`
 
