@@ -1,0 +1,62 @@
+# Node installer DaemonSet template for `containerd-shim-lean-v1`.
+# Mirrors the SpinKube / KWasm node-installer pattern:
+#   1. Copies `containerd-shim-lean-v1` onto the node's `/usr/local/bin`.
+#   2. Registers `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.lean]`
+#      in `/etc/containerd/config.toml` (for standard containerd) or k3s's
+#      `config.toml.tmpl`, and reloads containerd.
+#   3. Label eligible nodes with `leptos-wasi.dev/lean-shim=true`.
+#
+# Review and adapt the containerd config path + restart command for your distro
+# (k3s, kubeadm, EKS, GKE, AKS) before applying to production clusters.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: lean-shim-installer
+  namespace: kube-system
+  labels:
+    app: lean-shim-installer
+spec:
+  selector:
+    matchLabels:
+      app: lean-shim-installer
+  template:
+    metadata:
+      labels:
+        app: lean-shim-installer
+    spec:
+      hostPID: true
+      nodeSelector:
+        leptos-wasi.dev/lean-shim: "true"
+      initContainers:
+        - name: install-shim
+          image: ghcr.io/example/containerd-shim-lean-installer:latest
+          securityContext:
+            privileged: true
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              install -m 0755 /usr/local/bin/containerd-shim-lean-v1 /host/usr/local/bin/containerd-shim-lean-v1
+              if ! grep -q 'io.containerd.lean.v1' /host/etc/containerd/config.toml; then
+                cat <<'TOML' >> /host/etc/containerd/config.toml
+
+              [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.lean]
+                runtime_type = "io.containerd.lean.v1"
+              TOML
+                nsenter -t 1 -m -u -i -n -- systemctl restart containerd
+              fi
+          volumeMounts:
+            - name: host-bin
+              mountPath: /host/usr/local/bin
+            - name: host-containerd
+              mountPath: /host/etc/containerd
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+      volumes:
+        - name: host-bin
+          hostPath:
+            path: /usr/local/bin
+        - name: host-containerd
+          hostPath:
+            path: /etc/containerd

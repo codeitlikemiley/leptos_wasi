@@ -467,6 +467,13 @@ Made `host/` (`lean-wasmtime-host`) Kubernetes-ready and shim-embeddable (`host/
 - **OCI image & manifests (`deploy/k8s/`)**: `Dockerfile` (`gcr.io/distroless/cc-debian12:nonroot`, 65 MB uncompressed including AOT `.cwasm` and `/site/pkg`), `deployment.yaml`, `service.yaml`, `pdb.yaml`, `hpa.yaml`, and `keda-scaledobject.yaml`. Verified live with `docker run --cpus=1 --read-only` (`lean_host_worker_threads 1`, `browser_test.py` `PASS docker_k8s`, `docker stop` exit code `0`).
 - **Zero 1-CPU custom-host regression** (`taskset -c 0`, AOT `.cwasm`, `oha -c 16 -z 5s --http-version 1.1`, 100% HTTP 200): counter **15,768**, about **26,869**, `POST /api/get_count` **77,189**, `POST /api/increment_count` **63,499**, `GET /api/hello` **90,346**, static `counter.js` **78,392** req/s.
 
+### `containerd-shim-lean-v1` (`runwasi` / `RuntimeClass: lean`, 3.52 MB `FROM scratch` OCI)
+
+Built Option C Phase B in `shim/` (`containerd-shim-wasm = "1.0.1"`) on top of `host/src/lib.rs` (`ModuleSource`, `Options::parse_from_env_and_args`, `precompile_bytes`, `run_with_source`) with zero hot-path or `host/` binary changes:
+
+- **Shim & node-side AOT cache (`shim/src/lib.rs`)**: `LeanShim` (`io.containerd.lean.v1`), `LeanCompiler` (precompiling OCI Wasm layers into containerd's content store under `runwasi.io/precompiled/lean/<cache_key>`), and `LeanSandbox` (`can_handle` accepting OCI layers, `.wasm`, and `.cwasm`; `run_wasi` running `lean_wasmtime_host` inside the container's rootfs & network namespace with `SIGTERM` drain).
+- **`FROM scratch` Wasm OCI image (`deploy/k8s/shim/`)**: `Dockerfile.wasm` packages only `/core.wasm` + `/site/pkg` (**3.52 MB** uncompressed — **18.5× smaller** than the 65 MB distroless image), paired with `runtimeclass.yaml`, `deployment-shim.yaml`, and `installer-daemonset.yaml`.
+
 ## Open
 
 - Routed SSR now costs about 2.7 µs against 0.9 µs without a router (down from

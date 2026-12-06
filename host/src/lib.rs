@@ -45,7 +45,25 @@ const HANDLE: &str = "wasi:http/incoming-handler@0.2.12#handle";
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 const MAX_HEAD: usize = 64 * 1024;
 
-/// Configuration for [`run`], [`run_with_state`], and [`precompile`].
+/// Source of a Wasm core module or AOT-precompiled `.cwasm` artifact.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ModuleSource {
+    /// Load a `.wasm` or `.cwasm` file from disk.
+    File(std::path::PathBuf),
+    /// Load a module from in-memory bytes (for example, an OCI Wasm layer
+    /// supplied by `containerd-shim-wasm`).
+    Bytes {
+        /// Raw `.wasm` core module bytes or AOT-precompiled `.cwasm` bytes.
+        bytes: Vec<u8>,
+        /// Whether `bytes` were AOT-precompiled by [`precompile_bytes`] with
+        /// matching Wasmtime version and engine settings.
+        precompiled: bool,
+    },
+}
+
+/// Configuration for [`run`], [`run_with_state`], [`run_with_source`], and
+/// [`precompile`].
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Listen address for HTTP traffic (default: `127.0.0.1:8080`).
@@ -149,69 +167,99 @@ impl Options {
         Ok(options)
     }
 
+    /// Parses configuration from explicit `KEY=VALUE` environment entries
+    /// overlaid with CLI arguments (without mutating or reading process env),
+    /// for embedding inside containerd shims (`containerd-shim-wasm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any environment variable or argument is malformed
+    /// or mutually exclusive.
+    pub fn parse_from_env_and_args(
+        envs: &[String],
+        args: Vec<String>,
+    ) -> Result<Self> {
+        let mut options = Self::default();
+        options.apply_env_lookup(|key| {
+            envs.iter()
+                .rev()
+                .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_owned)
+        })?;
+        options.apply_args(args)?;
+        Ok(options)
+    }
+
     fn apply_env(&mut self) -> Result<()> {
-        if let Ok(val) = std::env::var("LEAN_HOST_ADDR") {
+        self.apply_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn apply_env_lookup(
+        &mut self,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        if let Some(val) = get("LEAN_HOST_ADDR") {
             self.addr = val.parse().context("LEAN_HOST_ADDR")?;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_ADMIN_ADDR")
+        if let Some(val) = get("LEAN_HOST_ADMIN_ADDR")
             && !val.is_empty()
         {
             self.admin_addr =
                 Some(val.parse().context("LEAN_HOST_ADMIN_ADDR")?);
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_THREADS") {
+        if let Some(val) = get("LEAN_HOST_THREADS") {
             self.threads = parse_threads(&val).context("LEAN_HOST_THREADS")?;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_INSTANCES_PER_THREAD") {
+        if let Some(val) = get("LEAN_HOST_INSTANCES_PER_THREAD") {
             self.instances_per_thread =
                 val.parse().context("LEAN_HOST_INSTANCES_PER_THREAD")?;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_MAX_REUSE") {
+        if let Some(val) = get("LEAN_HOST_MAX_REUSE") {
             self.max_reuse = val.parse().context("LEAN_HOST_MAX_REUSE")?;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_MAX_MEMORY_MIB") {
+        if let Some(val) = get("LEAN_HOST_MAX_MEMORY_MIB") {
             self.max_memory =
                 val.parse::<usize>().context("LEAN_HOST_MAX_MEMORY_MIB")? << 20;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_MAX_BODY_MIB") {
+        if let Some(val) = get("LEAN_HOST_MAX_BODY_MIB") {
             self.max_body =
                 val.parse::<usize>().context("LEAN_HOST_MAX_BODY_MIB")? << 20;
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_TIMEOUT_MS") {
+        if let Some(val) = get("LEAN_HOST_TIMEOUT_MS") {
             self.timeout = Duration::from_millis(
                 val.parse().context("LEAN_HOST_TIMEOUT_MS")?,
             );
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_READ_TIMEOUT_MS") {
+        if let Some(val) = get("LEAN_HOST_READ_TIMEOUT_MS") {
             self.read_timeout = Duration::from_millis(
                 val.parse().context("LEAN_HOST_READ_TIMEOUT_MS")?,
             );
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_IDLE_TIMEOUT_MS") {
+        if let Some(val) = get("LEAN_HOST_IDLE_TIMEOUT_MS") {
             let ms: u64 = val.parse().context("LEAN_HOST_IDLE_TIMEOUT_MS")?;
             self.idle_timeout = (ms > 0).then(|| Duration::from_millis(ms));
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_SHUTDOWN_TIMEOUT_MS") {
+        if let Some(val) = get("LEAN_HOST_SHUTDOWN_TIMEOUT_MS") {
             self.shutdown_timeout = Duration::from_millis(
                 val.parse().context("LEAN_HOST_SHUTDOWN_TIMEOUT_MS")?,
             );
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_ASSETS") {
+        if let Some(val) = get("LEAN_HOST_ASSETS") {
             for item in val.split(',').filter(|s| !s.is_empty()) {
                 self.assets.push(item.to_owned());
             }
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_ASSETS_CACHE_CONTROL")
+        if let Some(val) = get("LEAN_HOST_ASSETS_CACHE_CONTROL")
             && !val.is_empty()
         {
             self.assets_cache_control = Some(val);
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_MODULE")
+        if let Some(val) = get("LEAN_HOST_MODULE")
             && !val.is_empty()
         {
             self.module = Some(val);
         }
-        if let Ok(val) = std::env::var("LEAN_HOST_TARGET")
+        if let Some(val) = get("LEAN_HOST_TARGET")
             && !val.is_empty()
         {
             self.target = Some(val);
@@ -1007,24 +1055,66 @@ fn engine(options: &Options, epoch: bool) -> Result<Engine> {
     Ok(Engine::new(&config)?)
 }
 
-fn load_module(engine: &Engine, path: &str) -> Result<Module> {
-    if Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cwasm"))
-    {
-        // SAFETY: `.cwasm` artifacts are AOT-compiled native code produced by
-        // `lean-wasmtime-host --precompile` with matching Wasmtime version and
-        // engine settings; callers must only pass trusted `.cwasm` files.
-        let module = unsafe { Module::deserialize_file(engine, path) }
-            .map_err(anyhow::Error::from)
-            .with_context(|| {
-                format!("failed to load AOT precompiled module {path}")
-            })?;
-        return Ok(module);
+fn load_module_source(
+    engine: &Engine,
+    source: &ModuleSource,
+) -> Result<Module> {
+    match source {
+        ModuleSource::File(path) => {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cwasm"))
+            {
+                // SAFETY: `.cwasm` artifacts are AOT-compiled native code
+                // produced by `lean-wasmtime-host --precompile` with matching
+                // Wasmtime version and engine settings; callers must only pass
+                // trusted `.cwasm` files.
+                let module = unsafe { Module::deserialize_file(engine, path) }
+                    .map_err(anyhow::Error::from)
+                    .with_context(|| {
+                        format!(
+                            "failed to load AOT precompiled module {}",
+                            path.display()
+                        )
+                    })?;
+                return Ok(module);
+            }
+            Module::from_file(engine, path)
+                .map_err(anyhow::Error::from)
+                .with_context(|| {
+                    format!("failed to compile Wasm module {}", path.display())
+                })
+        }
+        ModuleSource::Bytes { bytes, precompiled } => {
+            if *precompiled {
+                // SAFETY: precompiled bytes come from `precompile_bytes` (or
+                // containerd's node-local precompiled cache) built with the
+                // exact same Wasmtime version and engine configuration.
+                let module = unsafe { Module::deserialize(engine, bytes) }
+                    .map_err(anyhow::Error::from)
+                    .context(
+                        "failed to deserialize AOT precompiled module bytes",
+                    )?;
+                return Ok(module);
+            }
+            Module::new(engine, bytes)
+                .map_err(anyhow::Error::from)
+                .context("failed to compile Wasm module bytes")
+        }
     }
-    Module::from_file(engine, path)
+}
+
+/// Precompiles raw `.wasm` core module bytes ahead-of-time into `.cwasm` bytes
+/// using `options`'s Wasmtime engine configuration.
+///
+/// # Errors
+///
+/// Returns an error if configuring the engine or compiling `wasm` fails.
+pub fn precompile_bytes(options: &Options, wasm: &[u8]) -> Result<Vec<u8>> {
+    let eng = engine(options, options.epoch)?;
+    eng.precompile_module(wasm)
         .map_err(anyhow::Error::from)
-        .with_context(|| format!("failed to compile Wasm module {path}"))
+        .context("failed to precompile Wasm module bytes")
 }
 
 /// Precompiles a `.wasm` core module ahead-of-time into a `.cwasm` artifact
@@ -1040,10 +1130,7 @@ pub fn precompile(options: &Options, out_path: &Path) -> Result<()> {
     };
     let wasm = std::fs::read(input)
         .with_context(|| format!("failed to read {input}"))?;
-    let eng = engine(options, options.epoch)?;
-    let bytes = eng
-        .precompile_module(&wasm)
-        .map_err(anyhow::Error::from)
+    let bytes = precompile_bytes(options, &wasm)
         .with_context(|| format!("failed to precompile {input}"))?;
     std::fs::write(out_path, bytes)
         .with_context(|| format!("failed to write {}", out_path.display()))?;
@@ -1130,6 +1217,28 @@ pub fn run_with_state(
     options: Options,
     state: &Arc<RuntimeState>,
 ) -> Result<()> {
+    let source = options
+        .module
+        .as_ref()
+        .map(|path| ModuleSource::File(std::path::PathBuf::from(path)));
+    run_with_source(options, source.as_ref(), state)
+}
+
+/// Runs the server using an explicit [`ModuleSource`] (file path or in-memory
+/// `.wasm`/`.cwasm` bytes) and a caller-supplied [`RuntimeState`].
+///
+/// # Errors
+///
+/// Returns any module-loading, asset-loading, or listener-binding error.
+///
+/// # Panics
+///
+/// Panics if a worker thread panics unexpectedly.
+pub fn run_with_source(
+    options: Options,
+    source: Option<&ModuleSource>,
+    state: &Arc<RuntimeState>,
+) -> Result<()> {
     let epochs: &[bool] = if !options.epoch_paths.is_empty() {
         &[false, true]
     } else if options.epoch {
@@ -1140,10 +1249,10 @@ pub fn run_with_state(
     let mut lanes = Vec::new();
     for &epoch in epochs {
         let eng = engine(&options, epoch)?;
-        let pre = match (&options.module, options.static_mode) {
+        let pre = match (source, options.static_mode) {
             (_, true) => None,
-            (Some(path), false) => {
-                let module = load_module(&eng, path)?;
+            (Some(src), false) => {
+                let module = load_module_source(&eng, src)?;
                 let mut linker = Linker::new(&eng);
                 imports::link(&mut linker)?;
                 linker.define_unknown_imports_as_traps(&module)?;
@@ -1380,6 +1489,45 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("clean drain exit");
+    }
+
+    #[test]
+    fn parses_env_and_args_without_process_env() {
+        let envs = vec![
+            "LEAN_HOST_ADDR=0.0.0.0:8080".to_owned(),
+            "LEAN_HOST_ADMIN_ADDR=0.0.0.0:9090".to_owned(),
+            "LEAN_HOST_THREADS=2".to_owned(),
+            "LEAN_HOST_ASSETS=/pkg=/site/pkg".to_owned(),
+        ];
+        let options = Options::parse_from_env_and_args(
+            &envs,
+            vec!["--threads".into(), "3".into(), "/core.wasm".into()],
+        )
+        .expect("env + args should parse");
+        assert_eq!(options.addr.port(), 8080);
+        assert_eq!(options.admin_addr.map(|a| a.port()), Some(9090));
+        assert_eq!(options.threads, 3, "CLI args should override env");
+        assert_eq!(options.assets, vec!["/pkg=/site/pkg"]);
+        assert_eq!(options.module.as_deref(), Some("/core.wasm"));
+    }
+
+    #[test]
+    fn precompile_bytes_round_trips_through_module_source() {
+        let minimal_wasm = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let options = Options::default();
+        let cwasm = precompile_bytes(&options, &minimal_wasm)
+            .expect("minimal wasm should precompile");
+        assert!(
+            cwasm.starts_with(b"\x7fELF"),
+            "precompiled output on Linux should be ELF"
+        );
+        let eng = engine(&options, options.epoch).expect("engine");
+        let source = ModuleSource::Bytes {
+            bytes: cwasm,
+            precompiled: true,
+        };
+        let _module = load_module_source(&eng, &source)
+            .expect("precompiled bytes should deserialize");
     }
 
     #[test]

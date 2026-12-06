@@ -75,6 +75,7 @@ comparison app is on
 | Target | Cargo feature | Guide / Example |
 |---|---|---|
 | **Custom Wasmtime host & Kubernetes** (AOT `.cwasm`, probes, Prometheus, HPA/KEDA) | `wasi` (default) | [deploy/k8s/README.md](deploy/k8s/README.md), [docs/custom-host.md](docs/custom-host.md) |
+| **Kubernetes `RuntimeClass: lean` shim** (`containerd-shim-lean-v1`, **3.52 MB** `FROM scratch` Wasm OCI) | `wasi` (default) | [deploy/k8s/shim/README.md](deploy/k8s/shim/README.md) |
 | **Standard `wasi:http` Preview 2** (`wasmtime serve`, Spin) | `wasi` (default) | [docs/getting-started.md](docs/getting-started.md) |
 | **Spin 4.x / SpinKube (WASIp3)** (`wasi:http/handler@0.3.2`, 4.9×–20.2× over WASIp2) | `wasip3` | [benchmarks/compare/spin-p3](benchmarks/compare/spin-p3) |
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
@@ -197,7 +198,8 @@ pay for it.
 |---|---|
 | `src/` | The adapter (`wasi`, `wasip3`, and `workers` backends) |
 | `host/` | The Kubernetes-ready custom Wasmtime host (library + CLI) |
-| `deploy/k8s/` | Distroless AOT `Dockerfile` and Kubernetes / HPA / KEDA manifests |
+| `shim/` | `containerd-shim-lean-v1` (`containerd-shim-wasm` / `RuntimeClass: lean`) |
+| `deploy/k8s/` | Distroless AOT `Dockerfile`, K8s / HPA / KEDA manifests, and `shim/` (`FROM scratch` Wasm OCI + `RuntimeClass`) |
 | `vendor/` | Patched `leptos`, `leptos_meta`, `leptos_router` and `tachys` |
 | `examples/` | `islands`, `hydrate`, and `cf-counter` (Cloudflare Workers) example apps |
 | `benchmarks/` | Same-app comparison (Axum, ntex, Wasmtime, Workers, Spin WASIp3), host benchmarks, and bench guest |
