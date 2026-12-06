@@ -1,0 +1,17 @@
+[package]
+name = "leptos-wasi-lean/compare-wasix"
+version = "0.1.0"
+description = "Leptos SSR + islands + server functions on WASIX / Wasmer Edge"
+
+[[module]]
+name = "server"
+source = "target/wasm32-wasmer-wasi/release/compare-wasix.wasm"
+abi = "wasi"
+
+[[command]]
+name = "serve"
+module = "server"
+runner = "https://webc.org/runner/wasi"
+
+[command.annotations.wasi]
+env = ["PORT=8080"]

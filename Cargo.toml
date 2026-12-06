@@ -44,6 +44,8 @@ wasi = ["dep:wasi"]
 wasip3 = ["dep:wasip3", "dep:hydration_context"]
 # Cloudflare Workers (`wasm32-unknown-unknown` via the `worker` crate).
 workers = ["dep:worker", "dep:http-body", "dep:hydration_context", "dep:getrandom", "dep:getrandom03"]
+# WASIX / Wasmer Edge (`wasm32-wasmer-wasi` POSIX TCP HTTP/1.1 server).
+wasix = ["dep:hydration_context"]
 # `App::meta`: leptos_meta tags injected into `<head>`.
 meta = ["dep:leptos_meta"]
 # `App::nonce` and `App::csp`: a per-page CSP nonce.
@@ -63,6 +65,7 @@ tracing = ["dep:tracing"]
 
 # Lints from https://github.com/morganlinton/BeautifulRust (lints/lints.toml).
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("custom"))', 'cfg(target_vendor, values("wasmer"))'] }
 unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
 missing_debug_implementations = "warn"   # every public type implements Debug
 missing_docs = "warn"                    # [lib] document every public item
