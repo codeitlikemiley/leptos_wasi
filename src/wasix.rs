@@ -643,6 +643,12 @@ fn read_header_block(
             }
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_header_end(buf) {
+                    break Ok(Some(pos));
+                }
+                if buf.len() > config.max_header_bytes {
+                    break Err(ParseError::HeadersTooLarge);
+                }
                 if deadline.is_none() {
                     deadline = Some(header_budget.map(|d| Instant::now() + d));
                 }
@@ -1139,8 +1145,8 @@ async fn axum_body_to_reply_body(scope: Scope, resp_body: AxumBody) -> Body {
         Some(Ok(frame)) => {
             let first = frame.into_data().unwrap_or_default();
             let next_poll = scope.owner.with(|| {
-                let waker = futures::task::noop_waker();
-                let mut cx = Context::from_waker(&waker);
+                let mut cx =
+                    Context::from_waker(futures::task::noop_waker_ref());
                 body_stream.as_mut().poll_next(&mut cx)
             });
             match next_poll {
@@ -1196,9 +1202,8 @@ async fn finalize_wasix_page_body(
             Body::Full(Bytes::from(buf))
         }
         Body::Stream(mut stream) => {
-            let mut ready = Vec::new();
-            let waker = futures::task::noop_waker();
-            let mut cx = Context::from_waker(&waker);
+            let mut ready = Vec::with_capacity(4096);
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let finished = loop {
                 match scope.owner.with(|| stream.as_mut().poll_next(&mut cx)) {
                     Poll::Ready(Some(chunk)) => {
@@ -1224,6 +1229,26 @@ async fn finalize_wasix_page_body(
                     }
                     if ready.is_empty() {
                         return Body::Full(Bytes::new());
+                    }
+                    // Drain any chunks that became synchronously ready once the
+                    // first chunk resolved (e.g. `leptos_meta` head injection)
+                    // so non-suspended pages still use single-write `Content-Length`.
+                    let done_now = loop {
+                        match scope
+                            .owner
+                            .with(|| stream.as_mut().poll_next(&mut cx))
+                        {
+                            Poll::Ready(Some(chunk)) => {
+                                if !chunk.is_empty() {
+                                    ready.extend_from_slice(&chunk);
+                                }
+                            }
+                            Poll::Ready(None) => break true,
+                            Poll::Pending => break false,
+                        }
+                    };
+                    if done_now {
+                        return Body::Full(Bytes::from(ready));
                     }
                 }
                 let prefix = (!ready.is_empty()).then(|| Bytes::from(ready));
