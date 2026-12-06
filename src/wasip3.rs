@@ -396,7 +396,7 @@ async fn finish_p3_page(
     scope: Scope,
     overrides: &WorkerOverrides,
 ) -> (Reply, Option<Scope>) {
-    if mode == Mode::InOrder {
+    if mode == Mode::Async {
         let bytes = collect_html(&scope.owner, html, rewrite).await;
         reply.body = Body::Full(bytes);
         overrides.apply(&mut reply);
@@ -481,7 +481,7 @@ async fn read_p3_body_with_policy(
         return Ok(Bytes::new());
     }
     let (res_tx, res_rx) = wasip3::wit_future::new(|| Ok(()));
-    let (mut stream_reader, _trailers_rx) =
+    let (mut stream_reader, trailers_rx) =
         P3Request::consume_body(request, res_rx);
 
     let collect = async {
@@ -499,6 +499,8 @@ async fn read_p3_body_with_policy(
                 stream_reader.read(Vec::with_capacity(chunk_cap)).await;
             if !data.is_empty() {
                 if buf.len().saturating_add(data.len()) > policy.max_bytes {
+                    drop(stream_reader);
+                    drop(trailers_rx);
                     let _ = res_tx.write(Ok(())).await;
                     return Err(Refused::TooLarge);
                 }
@@ -515,6 +517,10 @@ async fn read_p3_body_with_policy(
                     return Err(Refused::Failed);
                 }
             }
+        }
+        drop(stream_reader);
+        if trailers_rx.await.is_err() {
+            return Err(Refused::Failed);
         }
         let _ = res_tx.write(Ok(())).await;
         Ok(Bytes::from(buf))
@@ -1264,5 +1270,90 @@ mod tests {
         o2.apply(&mut r2);
         assert_eq!(r1.status, StatusCode::CREATED);
         assert_eq!(r2.status, StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn p3_async_mode_buffers_late_status_and_in_order_streams_pending() {
+        struct PendingOnce {
+            stage: u8,
+            set_late_status: bool,
+        }
+        impl Stream for PendingOnce {
+            type Item = String;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        Poll::Ready(Some(String::from("<shell>")))
+                    }
+                    1 => {
+                        self.stage = 2;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    2 => {
+                        self.stage = 3;
+                        if self.set_late_status {
+                            crate::ResponseOptions::default()
+                                .set_status(StatusCode::CREATED);
+                        }
+                        Poll::Ready(Some(String::from("<late/>")))
+                    }
+                    _ => Poll::Ready(None),
+                }
+            }
+        }
+
+        // Mode::Async buffers the whole stream and applies late ResponseOptions.
+        let async_scope = Scope::new();
+        let async_overrides = WorkerOverrides::default();
+        async_scope.owner.with(|| {
+            provide_context(async_overrides.clone());
+        });
+        let (async_reply, async_live) =
+            futures::executor::block_on(finish_p3_page(
+                Reply::new(StatusCode::OK, HTML, Bytes::new()),
+                Mode::Async,
+                PendingOnce {
+                    stage: 0,
+                    set_late_status: true,
+                },
+                None,
+                async_scope,
+                &async_overrides,
+            ));
+        assert_eq!(async_reply.status, StatusCode::CREATED);
+        assert!(async_live.is_none());
+        match async_reply.body {
+            Body::Full(bytes) => {
+                assert_eq!(bytes.as_ref(), b"<shell><late/>");
+            }
+            Body::Stream(_) => panic!("Mode::Async must buffer full body"),
+        }
+
+        // Mode::InOrder streams once the first chunk is ready and pending follows.
+        let in_order_scope = Scope::new();
+        let in_order_overrides = WorkerOverrides::default();
+        in_order_scope.owner.with(|| {
+            provide_context(in_order_overrides.clone());
+        });
+        let (in_order_reply, in_order_live) =
+            futures::executor::block_on(finish_p3_page(
+                Reply::new(StatusCode::OK, HTML, Bytes::new()),
+                Mode::InOrder,
+                PendingOnce {
+                    stage: 0,
+                    set_late_status: false,
+                },
+                None,
+                in_order_scope,
+                &in_order_overrides,
+            ));
+        assert_eq!(in_order_reply.status, StatusCode::OK);
+        assert!(in_order_live.is_some());
+        assert!(matches!(in_order_reply.body, Body::Stream(_)));
     }
 }
