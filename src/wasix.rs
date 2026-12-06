@@ -1213,6 +1213,19 @@ async fn finalize_wasix_page_body(
             if finished {
                 Body::Full(Bytes::from(ready))
             } else {
+                if ready.is_empty() {
+                    while let Some(chunk) =
+                        OwnerFuture::new(&scope.owner, stream.next()).await
+                    {
+                        if !chunk.is_empty() {
+                            ready.extend_from_slice(&chunk);
+                            break;
+                        }
+                    }
+                    if ready.is_empty() {
+                        return Body::Full(Bytes::new());
+                    }
+                }
                 let prefix = (!ready.is_empty()).then(|| Bytes::from(ready));
                 Body::Stream(Box::pin(OwnerStream {
                     scope,
@@ -2014,5 +2027,77 @@ mod tests {
             assert!(state.queue.is_empty(), "socket must not be stranded");
             assert_eq!(state.total, 0);
         }
+    }
+
+    #[test]
+    fn delayed_first_chunk_preserves_redirect_and_status() {
+        struct YieldOnce(bool);
+        impl Future for YieldOnce {
+            type Output = ();
+            fn poll(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<()> {
+                if self.0 {
+                    Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        let scope = new_ssr_scope();
+        let overrides = WorkerOverrides::default();
+        scope.owner.with(|| provide_context(overrides.clone()));
+
+        let s = futures::stream::unfold(0u8, move |step| async move {
+            match step {
+                0 => {
+                    YieldOnce(false).await;
+                    crate::use_response().redirect("/login");
+                    Some((Bytes::from_static(b"<p>chunk1</p>"), 1))
+                }
+                1 => {
+                    YieldOnce(false).await;
+                    Some((Bytes::from_static(b"<p>chunk2</p>"), 2))
+                }
+                _ => None,
+            }
+        });
+
+        let body = block_on_local(finalize_wasix_page_body(
+            scope,
+            Body::Stream(Box::pin(s)),
+            PageBuffering::StreamEarly,
+        ));
+
+        // Overrides set while preparing chunk 1 must be visible BEFORE streaming continues.
+        let mut reply = Reply::text("");
+        overrides.apply(&mut reply);
+        assert_eq!(reply.status, StatusCode::FOUND);
+        assert_eq!(
+            reply
+                .headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+
+        let Body::Stream(mut stream) = body else {
+            panic!("expected Body::Stream after first chunk");
+        };
+        let mut chunks = Vec::new();
+        while let Some(c) = block_on_local(stream.next()) {
+            chunks.push(c);
+        }
+        assert_eq!(
+            chunks,
+            vec![
+                Bytes::from_static(b"<p>chunk1</p>"),
+                Bytes::from_static(b"<p>chunk2</p>"),
+            ]
+        );
     }
 }
