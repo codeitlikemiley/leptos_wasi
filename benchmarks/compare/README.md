@@ -100,3 +100,8 @@ Notes:
   via instance reuse (4,428–4,933 req/s counter, 5,682–5,702 req/s about,
   6,207–6,299 req/s `get_count`, 5,668–5,767 req/s `increment_count`,
   7,964–8,002 req/s `hello`, 7,773–7,856 req/s static `counter.js`).
+- `workers/` serves the same `compare-app` on Cloudflare Workers (`workerd`,
+  `App::handle_web` direct Web API fast path), reaching 6,172 req/s counter,
+  8,678 req/s about, 8,396 req/s islands-router nav, 11,487 req/s `get_count`,
+  7,957 req/s `increment_count`, 13,609 req/s `hello`, and 11,625 req/s static
+  `counter.js` on 1 CPU.

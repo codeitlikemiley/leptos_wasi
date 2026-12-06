@@ -1,18 +1,24 @@
 # Adapter
 
-`leptos-wasi-lean` runs a Leptos app as a `wasi:http` (Preview 2) component.
-It is designed around the number of host calls per request: a buffered `GET`
-makes 9, the minimum for reading a request and writing a response through
+`leptos-wasi-lean` runs a Leptos app as a `wasi:http` Preview 2 component
+(`default = ["wasi"]`), a **WASI Preview 3** component (`wasip3` feature for
+Spin 4.x / SpinKube), or a **Cloudflare Worker** (`workers` feature).
+On WASIp2 it is designed around the number of host calls per request: a buffered
+`GET` makes 9, the minimum for reading a request and writing a response through
 `wasi:http`. On the [custom host](custom-host.md) it makes none, through a
 shared mailbox in guest memory (see
 [optimizations](optimizations.md#mailbox-no-host-calls-for-ready-responses)).
 
 ## Cargo features
 
-All off by default. A build without a feature compiles none of its code.
+`wasi` is enabled by default; all other features are off by default. A build
+without a feature compiles none of its code.
 
 | Feature | Adds |
 |---|---|
+| `wasi` *(default)* | `wasi:http` Preview 2 (`App::handle`) and custom-host mailbox ABI |
+| `wasip3` | `wasi:http/handler@0.3.2` (`App::handle_wasip3`, `App::handle_wasip3_with_context`) for Spin 4.x / SpinKube instance reuse |
+| `workers` | Cloudflare Workers (`App::handle_worker`, direct Web API `App::handle_web`) on `wasm32-unknown-unknown` |
 | `meta` | `App::meta()`: `leptos_meta` tags injected into `<head>` |
 | `nonce` | `App::nonce()` and `App::csp(policy)`: a CSP nonce per page |
 | `islands` | Islands SSR (`leptos/islands`) |
@@ -205,5 +211,4 @@ real `wasi:http` sink and `host` are exercised by the benchmark guest
 ## Not supported yet
 
 - Streaming request bodies: they are read in full.
-- WASIp3.
 - A future that waits on nothing the host knows about returns 500.

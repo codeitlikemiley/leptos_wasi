@@ -105,9 +105,38 @@ Peak RSS on 4 CPUs: Axum 12.6 MiB, ntex 19.8 MiB, original `leptos_wasi`
   CPUs) and also beats Axum and ntex on the counter and about pages.
 - **Server functions (custom host):** faster than Axum on all three endpoints
   at 4 CPUs (`get_count` 1.25×, `increment_count` 1.07×, `hello` 1.51×) and
-  within −7% to +30% of ntex.
+  within −7% to +30% of ntex in the 5-server run. After the lazy SSR `Url` and
+  `POST` fast-path changes ([PR #66](https://github.com/codeitlikemiley/leptos_wasi/pull/66)),
+  head-to-head 4-CPU `bench.py` against ntex beats ntex on **all 7/7 endpoints**
+  (`increment_count` 233,781 vs 217,349 = 1.08×; `get_count` 281,354 vs 249,175
+  = 1.13×; `about` 105,978 vs 42,005 = 2.52×; `counter` 56,103 vs 29,430 = 1.91×).
 - **Static files:** the custom host serves `/pkg` natively (`--assets`), so
   its row measures the host, not Leptos.
+
+### Cloudflare Workers, Spin 4.3 (WASIp3), and Kubernetes AOT (1 CPU)
+
+Same `compare-app` measured on 1 CPU (`-c 16`, 100% HTTP 200) across the
+additional deployment targets added in PRs #67–#69:
+
+| Endpoint | Lean (custom host AOT `.cwasm`) | Cloudflare Workers (`workerd`) | Spin 4.3 (`WASIp3`, `reuse=10000`) | Spin 4.3 (`WASIp2`) |
+|---|---:|---:|---:|---:|
+| counter page (`GET /`) | **15,768** | 6,172 | 4,933 (p99 5.39 ms) | 1,004 |
+| about page (`GET /about`) | **26,869** | 8,678 | 5,702 (p99 5.73 ms) | 1,068 |
+| islands-router nav | – | 8,396 | 5,514 (p99 4.08 ms) | 919 |
+| `POST /api/get_count` | **77,189** | 11,487 | 6,299 (p99 3.41 ms) | 1,166 |
+| `POST /api/increment_count` | **63,499** | 7,957 | 5,767 (p99 3.88 ms) | 1,149 |
+| `GET /api/hello` (JSON) | **90,346** | 13,609 | 8,002 (p99 2.36 ms) | 1,255 |
+| static `counter.js` | **78,392** | 11,625 | 7,856 (p99 5.64 ms) | 389 |
+
+- **Kubernetes AOT `.cwasm` cold start** (`deploy/k8s/Dockerfile`, 65 MB
+  uncompressed distroless nonroot image): `/readyz` **356.0 ms → 2.9 ms
+  (124×)**; first HTTP 200 **359.7 ms → 4.5 ms (80×)**, with 0% throughput
+  regression.
+- **Spin 4.3 `WASIp3`** enables instance reuse (`wasi:http/handler@0.3.2`) and
+  is **4.9×–20.2× faster** than Spin `WASIp2`.
+- **Cloudflare Workers (`App::handle_web`)** bypasses `worker`'s `http::Request`
+  bridge and lifts raw 1-CPU `workerd` throughput **2.21×–4.20×** over the
+  bridged path.
 
 Raw data: [`results/4cpu`](../benchmarks/compare/results/4cpu),
 [`results/1cpu`](../benchmarks/compare/results/1cpu).
