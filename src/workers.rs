@@ -308,8 +308,7 @@ where
     #[cfg(target_arch = "wasm32")]
     if let Some(timeout) = policy.timeout {
         let mut collect = std::pin::pin!(collect);
-        let mut delay =
-            std::pin::pin!(worker::Delay::from(clamp_delay(timeout)));
+        let mut delay = std::pin::pin!(LiveDelay::new(timeout));
         return match futures::future::select(collect.as_mut(), delay.as_mut())
             .await
         {
@@ -1426,6 +1425,64 @@ pub(crate) fn header_map_from_web_headers(
     map
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+struct ForwardWake(Arc<std::sync::Mutex<Option<std::task::Waker>>>);
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl std::task::Wake for ForwardWake {
+    fn wake(self: Arc<Self>) {
+        if let Some(waker) = self.0.lock().ok().and_then(|mut s| s.take()) {
+            waker.wake();
+        }
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(waker) = self.0.lock().ok().and_then(|s| s.clone()) {
+            waker.wake();
+        }
+    }
+}
+
+/// Wraps [`worker::Delay`] so polling it with a transient waker (such as
+/// `Waker::noop()` during [`App::handle_web_js`]'s synchronous probe) never
+/// loses the timer wake-up once a real executor (`future_to_promise`) takes
+/// over. `worker::Delay` stores only the first waker passed to `poll`; the
+/// forwarding waker delegates to whichever waker polled most recently.
+#[cfg(target_arch = "wasm32")]
+struct LiveDelay {
+    inner: worker::Delay,
+    slot: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    forward: std::task::Waker,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LiveDelay {
+    fn new(duration: std::time::Duration) -> Self {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let forward =
+            std::task::Waker::from(Arc::new(ForwardWake(Arc::clone(&slot))));
+        Self {
+            inner: worker::Delay::from(clamp_delay(duration)),
+            slot,
+            forward,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Future for LiveDelay {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Ok(mut guard) = this.slot.lock() {
+            *guard = Some(cx.waker().clone());
+        }
+        let mut inner_cx = Context::from_waker(&this.forward);
+        Pin::new(&mut this.inner).poll(&mut inner_cx)
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 async fn read_web_body_with_policy(
     request: &worker::web_sys::Request,
@@ -1446,8 +1503,7 @@ async fn read_web_body_with_policy(
         let future = worker::wasm_bindgen_futures::JsFuture::from(promise);
         let value = match policy.timeout {
             Some(timeout) => {
-                let mut delay =
-                    std::pin::pin!(worker::Delay::from(clamp_delay(timeout)));
+                let mut delay = std::pin::pin!(LiveDelay::new(timeout));
                 let mut fut = std::pin::pin!(future);
                 match futures::future::select(fut.as_mut(), delay.as_mut())
                     .await
@@ -1496,22 +1552,19 @@ fn reply_to_web_response(
             .map_err(Into::into)
         }
         Body::Full(bytes) => {
-            if matches!(body_mode, BodyMode::HeadOnly) {
-                if !reply.headers.contains_key(header::CONTENT_LENGTH) {
-                    reply.headers.insert(
-                        header::CONTENT_LENGTH,
-                        HeaderValue::from(bytes.len()),
-                    );
-                }
-                let init =
-                    build_web_response_init(reply.status, &reply.headers)?;
-                return worker::web_sys::Response::new_with_opt_u8_array_and_init(
-                    None, &init,
-                )
-                .map_err(Into::into);
+            let allows_body = !reply.status.is_informational()
+                && reply.status != StatusCode::NO_CONTENT
+                && reply.status != StatusCode::NOT_MODIFIED;
+            if allows_body
+                && !reply.headers.contains_key(header::CONTENT_LENGTH)
+            {
+                reply.headers.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from(bytes.len()),
+                );
             }
             let init = build_web_response_init(reply.status, &reply.headers)?;
-            if bytes.is_empty() {
+            if matches!(body_mode, BodyMode::HeadOnly) || bytes.is_empty() {
                 return worker::web_sys::Response::new_with_opt_u8_array_and_init(
                     None, &init,
                 )
@@ -1757,5 +1810,36 @@ mod tests {
         assert_eq!(parse_method("POST"), Method::POST);
         assert_eq!(parse_method("HEAD"), Method::HEAD);
         assert_eq!(parse_method("CUSTOM").as_str(), "CUSTOM");
+    }
+
+    #[test]
+    fn forward_wake_refreshes_waker_after_noop_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountWake(Arc<AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let forward =
+            std::task::Waker::from(Arc::new(ForwardWake(Arc::clone(&slot))));
+
+        // Poll 1: transient noop waker (like `handle_web_js`'s sync probe).
+        *slot.lock().expect("lock") = Some(std::task::Waker::noop().clone());
+        // Simulate `worker::Delay` capturing only the forwarding waker on poll 1.
+        let captured = forward;
+
+        // Poll 2: real executor takes over and registers a live waker.
+        let woke = Arc::new(AtomicUsize::new(0));
+        let live =
+            std::task::Waker::from(Arc::new(CountWake(Arc::clone(&woke))));
+        *slot.lock().expect("lock") = Some(live);
+
+        // Timer fires later using the waker captured on poll 1.
+        captured.wake();
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
     }
 }
