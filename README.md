@@ -55,7 +55,7 @@ Workers (`workerd`), and Spin 4.3 (`WASIp3` vs `WASIp2`), req/s:
 | `GET /api/hello` (JSON) | **90,189** (AOT: **90,346**) | 71,344 | 70,153 | 23,249 | 13,609 | 8,002 | 1,255 | 15,301 |
 | Static `counter.js` | **79,680** (AOT: **78,392**) | 15,825 | 10,940 | 13,345 | 11,625 | 7,856 | 389 | 5,688 |
 
-### Kubernetes cold start & container footprint
+### Kubernetes cold start, containerd shim, & container footprint
 
 Precompiling `core.wasm` → `.cwasm` during `docker build` (`deploy/k8s/Dockerfile`, `gcr.io/distroless/cc-debian12:nonroot`, **65 MB** uncompressed including AOT module and static assets):
 
@@ -63,6 +63,20 @@ Precompiling `core.wasm` → `.cwasm` during `docker build` (`deploy/k8s/Dockerf
 |---|---:|---:|---:|
 | `/readyz` 200 | 356.0 ms | **2.9 ms** | **124×** |
 | First HTTP 200 | 359.7 ms | **4.5 ms** | **80×** |
+
+Running the same app as an **820.9 KiB compressed / 3.52 MB uncompressed** `FROM scratch` Wasm OCI image (`deploy/k8s/shim/Dockerfile.wasm`) inside live `containerd 2.4.2` via `containerd-shim-lean-v1` (`--runtime io.containerd.lean.v1`, `oha`, 100% HTTP 200):
+
+| Endpoint | `containerd-shim-lean-v1` (4 CPUs, `-c 64`) | `containerd-shim-lean-v1` (1 CPU, `-c 16`) |
+|---|---:|---:|
+| Counter page (`GET /`) | **58,750 req/s** | **14,987 req/s** |
+| About page (`GET /about`) | **106,712 req/s** | **26,203 req/s** |
+| Islands-router nav | **100,869 req/s** | **27,355 req/s** |
+| `POST /api/get_count` | **278,982 req/s** | **67,688 req/s** |
+| `POST /api/increment_count` | **261,884 req/s** | **62,646 req/s** |
+| `GET /api/hello` (JSON) | **323,563 req/s** | **77,523 req/s** |
+| Static `counter.js` | **270,145 req/s** | **65,174 req/s** |
+
+Beats native Axum and ntex on **7/7 endpoints** inside a live `containerd` sandbox, and runs **3.0×–10.9× faster than Spin 4.3 WASIp3** and **2.4×–7.9× faster than Cloudflare Workers** on 1 CPU.
 
 Full methodology, latency, memory, and per-optimization breakdowns are in
 [docs/benchmarks.md](docs/benchmarks.md) and
@@ -75,6 +89,7 @@ comparison app is on
 | Target | Cargo feature | Guide / Example |
 |---|---|---|
 | **Custom Wasmtime host & Kubernetes** (AOT `.cwasm`, probes, Prometheus, HPA/KEDA) | `wasi` (default) | [deploy/k8s/README.md](deploy/k8s/README.md), [docs/custom-host.md](docs/custom-host.md) |
+| **Kubernetes `RuntimeClass: lean` shim** (`containerd-shim-lean-v1`, **3.52 MB** `FROM scratch` Wasm OCI) | `wasi` (default) | [deploy/k8s/shim/README.md](deploy/k8s/shim/README.md) |
 | **Standard `wasi:http` Preview 2** (`wasmtime serve`, Spin) | `wasi` (default) | [docs/getting-started.md](docs/getting-started.md) |
 | **Spin 4.x / SpinKube (WASIp3)** (`wasi:http/handler@0.3.2`, 4.9×–20.2× over WASIp2) | `wasip3` | [benchmarks/compare/spin-p3](benchmarks/compare/spin-p3) |
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
@@ -197,7 +212,8 @@ pay for it.
 |---|---|
 | `src/` | The adapter (`wasi`, `wasip3`, and `workers` backends) |
 | `host/` | The Kubernetes-ready custom Wasmtime host (library + CLI) |
-| `deploy/k8s/` | Distroless AOT `Dockerfile` and Kubernetes / HPA / KEDA manifests |
+| `shim/` | `containerd-shim-lean-v1` (`containerd-shim-wasm` / `RuntimeClass: lean`) |
+| `deploy/k8s/` | Distroless AOT `Dockerfile`, K8s / HPA / KEDA manifests, and `shim/` (`FROM scratch` Wasm OCI + `RuntimeClass`) |
 | `vendor/` | Patched `leptos`, `leptos_meta`, `leptos_router` and `tachys` |
 | `examples/` | `islands`, `hydrate`, and `cf-counter` (Cloudflare Workers) example apps |
 | `benchmarks/` | Same-app comparison (Axum, ntex, Wasmtime, Workers, Spin WASIp3), host benchmarks, and bench guest |
