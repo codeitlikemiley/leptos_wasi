@@ -99,6 +99,20 @@ comparison app is on
 
 ## Custom host operations
 
+### Direct TLS (HTTPS/1.1)
+
+TLS is disabled by default so the cleartext HTTP/1.1 fast path has zero
+overhead. Pass `--tls-cert` and `--tls-key` (or `LEAN_HOST_TLS_CERT` and
+`LEAN_HOST_TLS_KEY`) to terminate TLS directly on `--addr` using `rustls`
+(ALPN `http/1.1`), while `--admin-addr` stays cleartext HTTP/1.1 for probes and
+Prometheus scrapes:
+
+```sh
+lean-wasmtime-host --addr 0.0.0.0:8443 --admin-addr 127.0.0.1:9090 \
+  --tls-cert /etc/tls/tls.crt --tls-key /etc/tls/tls.key \
+  app.cwasm
+```
+
 ### Multi-tenant host routing
 
 `lean-wasmtime-host` can serve multiple isolated apps in one process. Repeat

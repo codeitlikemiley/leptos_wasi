@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-use tokio::io::AsyncReadExt;
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
@@ -44,13 +43,13 @@ impl Drop for NotifyOnDrop {
 /// Returns `Some((reader, leftover))` when the request body reaches clean EOF
 /// so the connection can be reused for HTTP/1.1 keep-alive; returns `None` on
 /// framing error, timeout, size overflow, disconnect, or receiver drop.
-pub(crate) async fn read_stream_body(
-    mut reader: OwnedReadHalf,
+pub(crate) async fn read_stream_body<R: AsyncRead + Unpin + 'static>(
+    mut reader: R,
     mut buf: Vec<u8>,
     config: StreamBodyConfig,
     tx: mpsc::Sender<std::result::Result<Vec<u8>, StreamBodyError>>,
     notify: Arc<Notify>,
-) -> Option<(OwnedReadHalf, Vec<u8>)> {
+) -> Option<(R, Vec<u8>)> {
     let _wake_on_drop = NotifyOnDrop(Arc::clone(&notify));
     let deadline = config.deadline;
     let outcome = match config.mode {
@@ -82,8 +81,8 @@ pub(crate) async fn read_stream_body(
     }
 }
 
-async fn fill_buf(
-    reader: &mut OwnedReadHalf,
+async fn fill_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     deadline: Instant,
 ) -> Result<(), Option<StreamBodyError>> {
@@ -107,8 +106,8 @@ async fn send_chunk(
     Ok(())
 }
 
-async fn read_fixed(
-    reader: &mut OwnedReadHalf,
+async fn read_fixed<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     mut remaining: usize,
     deadline: Instant,
@@ -131,8 +130,8 @@ async fn read_fixed(
     Ok(())
 }
 
-async fn read_chunked(
-    reader: &mut OwnedReadHalf,
+async fn read_chunked<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     max_body: usize,
     max_trailer_bytes: usize,
@@ -181,8 +180,8 @@ async fn read_chunked(
     }
 }
 
-async fn read_until_crlf(
-    reader: &mut OwnedReadHalf,
+async fn read_until_crlf<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     max_line: usize,
     deadline: Instant,
@@ -201,8 +200,8 @@ async fn read_until_crlf(
     }
 }
 
-async fn read_trailers(
-    reader: &mut OwnedReadHalf,
+async fn read_trailers<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     max_trailer_bytes: usize,
     deadline: Instant,
