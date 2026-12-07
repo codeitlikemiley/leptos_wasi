@@ -1761,16 +1761,7 @@ impl App {
             if let Some(rest) = path.strip_prefix(prefix)
                 && let Some(rest) = rest.strip_prefix('/')
             {
-                if headers.contains_key(header::IF_NONE_MATCH) {
-                    let scope = Scope::new();
-                    let shared =
-                        Arc::new(LazyWorkerHeaders::eager(headers.clone()));
-                    return Some(scope.owner.with(|| {
-                        provide_context(WorkerRequestHeaders(shared));
-                        assets.serve(rest)
-                    }));
-                }
-                return Some(assets.serve(rest));
+                return Some(assets.serve_with_headers(rest, headers));
             }
         }
 

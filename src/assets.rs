@@ -4,7 +4,7 @@
 //! source sees it. Anything that could escape the asset root, or change
 //! meaning under a second decoding, is refused with 400.
 
-use crate::{Body, Reply, request_header};
+use crate::{Body, Reply, with_headers};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use std::{collections::HashMap, fmt::Write as _};
@@ -191,9 +191,32 @@ enum Source {
     Dir(String),
 }
 
-struct Embedded {
+struct Variant {
     bytes: &'static [u8],
     etag: HeaderValue,
+}
+
+struct Embedded {
+    identity: Variant,
+    br: Option<Variant>,
+    gz: Option<Variant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Identity,
+    Gzip,
+    Brotli,
+}
+
+impl Encoding {
+    fn header_value(self) -> Option<HeaderValue> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some(HeaderValue::from_static("gzip")),
+            Self::Brotli => Some(HeaderValue::from_static("br")),
+        }
+    }
 }
 
 /// Where the files under one prefix come from.
@@ -222,13 +245,53 @@ impl Assets {
     /// Files compiled into the component, as `(relative path, bytes)`.
     /// Costs no host calls per request. Each file gets a strong `ETag`,
     /// computed once.
+    ///
+    /// Sibling `.br` and `.gz` entries (for example `app.js` + `app.js.br` +
+    /// `app.js.gz`) are paired with their base file and negotiated from
+    /// `Accept-Encoding` (`br` > `gzip` > `identity`, honoring `q=0`), with
+    /// `Vary: accept-encoding` and encoding-specific `ETag` values.
     pub fn embedded(files: &[(&'static str, &'static [u8])]) -> Self {
-        let files = files
-            .iter()
+        let mut raw: HashMap<&'static str, &'static [u8]> =
+            files.iter().copied().collect();
+        let mut br_siblings: HashMap<&'static str, &'static [u8]> =
+            HashMap::new();
+        let mut gz_siblings: HashMap<&'static str, &'static [u8]> =
+            HashMap::new();
+        let keys: Vec<&'static str> = raw.keys().copied().collect();
+        for key in keys {
+            if let Some(base) = key.strip_suffix(".br")
+                && !is_compressed_ext(base)
+                && raw.contains_key(base)
+                && let Some(bytes) = raw.remove(key)
+            {
+                br_siblings.insert(base, bytes);
+            } else if let Some(base) = key.strip_suffix(".gz")
+                && !is_compressed_ext(base)
+                && raw.contains_key(base)
+                && let Some(bytes) = raw.remove(key)
+            {
+                gz_siblings.insert(base, bytes);
+            }
+        }
+        let files = raw
+            .into_iter()
             .map(|(path, bytes)| {
-                let etag = HeaderValue::from_str(&etag_of(bytes))
-                    .unwrap_or(HeaderValue::from_static("\"0\""));
-                (*path, Embedded { bytes, etag })
+                let identity = Variant {
+                    bytes,
+                    etag: HeaderValue::from_str(&etag_of(bytes, ""))
+                        .unwrap_or(HeaderValue::from_static("\"0\"")),
+                };
+                let br = br_siblings.remove(path).map(|bytes| Variant {
+                    bytes,
+                    etag: HeaderValue::from_str(&etag_of(bytes, "-br"))
+                        .unwrap_or(HeaderValue::from_static("\"0-br\"")),
+                });
+                let gz = gz_siblings.remove(path).map(|bytes| Variant {
+                    bytes,
+                    etag: HeaderValue::from_str(&etag_of(bytes, "-gz"))
+                        .unwrap_or(HeaderValue::from_static("\"0-gz\"")),
+                });
+                (path, Embedded { identity, br, gz })
             })
             .collect();
         Self {
@@ -274,8 +337,61 @@ impl Assets {
         self
     }
 
+    /// Whether serving `rest` will inspect request headers (`Accept-Encoding`
+    /// for precompressed siblings or `If-None-Match` when `revalidate()` is on).
+    #[cfg(any(
+        feature = "wasip3",
+        all(
+            feature = "workers",
+            target_arch = "wasm32",
+            not(target_feature = "atomics")
+        )
+    ))]
+    pub(crate) fn needs_headers(&self, rest: &str) -> bool {
+        let Source::Embedded(files) = &self.source else {
+            return false;
+        };
+        let Ok(path) = normalize(rest) else {
+            return false;
+        };
+        files.get(path.as_str()).is_some_and(|file| {
+            self.etag || file.br.is_some() || file.gz.is_some()
+        })
+    }
+
     /// The reply for `rest`, the request path after the prefix.
+    #[cfg_attr(
+        not(any(
+            feature = "wasi",
+            feature = "workers",
+            feature = "wasip3",
+            test
+        )),
+        expect(
+            dead_code,
+            reason = "other targets pass request headers directly"
+        )
+    )]
     pub(crate) fn serve(&self, rest: &str) -> Reply {
+        self.serve_impl(rest, None)
+    }
+
+    /// The reply for `rest` using an already-parsed request header map.
+    #[cfg(any(
+        feature = "wasix",
+        feature = "workers",
+        feature = "wasip3",
+        test
+    ))]
+    pub(crate) fn serve_with_headers(
+        &self,
+        rest: &str,
+        req_headers: &HeaderMap,
+    ) -> Reply {
+        self.serve_impl(rest, Some(req_headers))
+    }
+
+    fn serve_impl(&self, rest: &str, req_headers: Option<&HeaderMap>) -> Reply {
         let path = match normalize(rest) {
             Ok(path) if !path.is_empty() => path,
             Ok(_) => return plain(StatusCode::NOT_FOUND, "Not found"),
@@ -283,25 +399,52 @@ impl Assets {
                 return plain(StatusCode::BAD_REQUEST, "Invalid asset path");
             }
         };
-        let (bytes, etag) = match &self.source {
+        let (bytes, etag, has_compressed, encoding) = match &self.source {
             Source::Embedded(files) => match files.get(path.as_str()) {
                 Some(file) => {
-                    (Bytes::from_static(file.bytes), Some(&file.etag))
+                    let has_compressed = file.br.is_some() || file.gz.is_some();
+                    let encoding = if has_compressed {
+                        match req_headers {
+                            Some(h) => negotiate_from_map(h, file),
+                            None => {
+                                with_headers(|h| negotiate_from_map(h, file))
+                            }
+                        }
+                    } else {
+                        Encoding::Identity
+                    };
+                    let variant = match encoding {
+                        Encoding::Brotli => {
+                            file.br.as_ref().unwrap_or(&file.identity)
+                        }
+                        Encoding::Gzip => {
+                            file.gz.as_ref().unwrap_or(&file.identity)
+                        }
+                        Encoding::Identity => &file.identity,
+                    };
+                    (
+                        Bytes::from_static(variant.bytes),
+                        Some(&variant.etag),
+                        has_compressed,
+                        encoding,
+                    )
                 }
                 None => return plain(StatusCode::NOT_FOUND, "Not found"),
             },
             Source::Callback(read) => match read(&path) {
-                Some(bytes) => (bytes, None),
+                Some(bytes) => (bytes, None, false, Encoding::Identity),
                 None => return plain(StatusCode::NOT_FOUND, "Not found"),
             },
             Source::Dir(root) => {
                 match std::fs::read(format!("{root}/{path}")) {
-                    Ok(bytes) => (Bytes::from(bytes), None),
+                    Ok(bytes) => {
+                        (Bytes::from(bytes), None, false, Encoding::Identity)
+                    }
                     Err(_) => return plain(StatusCode::NOT_FOUND, "Not found"),
                 }
             }
         };
-        let mut headers = HeaderMap::with_capacity(5);
+        let mut headers = HeaderMap::with_capacity(7);
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(content_type(&path)),
@@ -310,14 +453,25 @@ impl Assets {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
+        if has_compressed {
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static("accept-encoding"),
+            );
+        }
+        if let Some(enc) = encoding.header_value() {
+            headers.insert(header::CONTENT_ENCODING, enc);
+        }
         if let Some(value) = &self.cache_control {
             headers.insert(header::CACHE_CONTROL, value.clone());
         }
         if let (true, Some(etag)) = (self.etag, etag) {
             headers.insert(header::ETAG, etag.clone());
-            if request_header(header::IF_NONE_MATCH)
-                .is_some_and(|value| none_match(&value, etag))
-            {
+            let fresh = match req_headers {
+                Some(h) => header_map_none_match(h, etag),
+                None => with_headers(|h| header_map_none_match(h, etag)),
+            };
+            if fresh {
                 return Reply {
                     status: StatusCode::NOT_MODIFIED,
                     headers,
@@ -334,19 +488,125 @@ impl Assets {
     }
 }
 
+fn is_compressed_ext(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("br") || ext.eq_ignore_ascii_case("gz")
+    })
+}
+
 fn plain(status: StatusCode, message: &'static str) -> Reply {
     Reply::text(message).with_status(status)
 }
 
+fn header_map_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .any(|value| none_match(value, etag))
+}
+
+fn negotiate_from_map(headers: &HeaderMap, file: &Embedded) -> Encoding {
+    let mut br_q: Option<u16> = None;
+    let mut gz_q: Option<u16> = None;
+    let mut id_q: Option<u16> = None;
+    let mut star_q: Option<u16> = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or_default().trim();
+            if coding.is_empty() {
+                continue;
+            }
+            let Some(q) = parse_q(parts) else {
+                continue;
+            };
+            if coding.eq_ignore_ascii_case("br") {
+                br_q = Some(q);
+            } else if coding.eq_ignore_ascii_case("gzip")
+                || coding.eq_ignore_ascii_case("x-gzip")
+            {
+                gz_q = Some(q);
+            } else if coding.eq_ignore_ascii_case("identity") {
+                id_q = Some(q);
+            } else if coding == "*" {
+                star_q = Some(q);
+            }
+        }
+    }
+    let br = if file.br.is_some() {
+        br_q.or(star_q).unwrap_or(0)
+    } else {
+        0
+    };
+    let gz = if file.gz.is_some() {
+        gz_q.or(star_q).unwrap_or(0)
+    } else {
+        0
+    };
+    let id = id_q.unwrap_or(0);
+    if br > 0 && br >= gz && br >= id {
+        Encoding::Brotli
+    } else if gz > 0 && gz >= id {
+        Encoding::Gzip
+    } else {
+        Encoding::Identity
+    }
+}
+
+/// Parses RFC 9110 `qvalue` (`0`..=`1` with up to 3 decimals) into `0..=1000`.
+fn parse_q<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
+    let mut q = 1000u16;
+    for param in params {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("q") {
+            continue;
+        }
+        let v = v.trim();
+        let parsed = if let Some(frac) = v.strip_prefix("1.") {
+            if frac.is_empty()
+                || frac.len() > 3
+                || !frac.bytes().all(|b| b == b'0')
+            {
+                return None;
+            }
+            1000
+        } else if v == "1" {
+            1000
+        } else if v == "0" {
+            0
+        } else {
+            let frac = v.strip_prefix("0.")?;
+            if frac.is_empty()
+                || frac.len() > 3
+                || !frac.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let mut val = frac.parse::<u16>().ok()?;
+            for _ in frac.len()..3 {
+                val *= 10;
+            }
+            val
+        };
+        q = parsed;
+    }
+    Some(q)
+}
+
 /// FNV-1a over the bytes: stable across builds of the same file.
-fn etag_of(bytes: &[u8]) -> String {
+fn etag_of(bytes: &[u8], suffix: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let mut out = String::with_capacity(20);
-    let _ = write!(out, "\"{hash:016x}-{:x}\"", bytes.len());
+    let mut out = String::with_capacity(24);
+    let _ = write!(out, "\"{hash:016x}-{:x}{suffix}\"", bytes.len());
     out
 }
 
@@ -544,5 +804,71 @@ mod tests {
         assert!(none_match(&etag, &etag));
         assert!(none_match(&HeaderValue::from_static("\"x\", *"), &etag));
         assert!(!none_match(&HeaderValue::from_static("\"x\""), &etag));
+    }
+
+    #[test]
+    fn embedded_precompressed_negotiates_encoding_vary_and_etags() {
+        let assets = Assets::embedded(&[
+            ("app.js", b"console.log('raw')"),
+            ("app.js.br", b"BR"),
+            ("app.js.gz", b"GZ"),
+            ("plain.css", b"body{}"),
+            ("orphan.br", b"RAW_ORPHAN"),
+        ])
+        .revalidate();
+
+        let mut ae_br_gz = HeaderMap::new();
+        ae_br_gz.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+
+        // Plain file without compressed siblings omits Vary and Content-Encoding.
+        let plain = assets.serve_with_headers("plain.css", &ae_br_gz);
+        assert_eq!(plain.status, StatusCode::OK);
+        assert!(!plain.headers.contains_key(header::VARY));
+        assert!(!plain.headers.contains_key(header::CONTENT_ENCODING));
+
+        // Paired .br sibling is not directly exposed; orphan .br still is.
+        assert_eq!(assets.serve("app.js.br").status, StatusCode::NOT_FOUND);
+        assert_eq!(assets.serve("orphan.br").status, StatusCode::OK);
+
+        // Prefers br > gzip on equal quality.
+        let br = assets.serve_with_headers("app.js", &ae_br_gz);
+        assert_eq!(br.headers[header::CONTENT_ENCODING], "br");
+        assert_eq!(br.headers[header::VARY], "accept-encoding");
+        assert_eq!(br.headers[header::CONTENT_LENGTH], "2");
+        let br_etag = br.headers[header::ETAG].clone();
+        assert!(br_etag.to_str().unwrap().ends_with("-br\""));
+
+        // q=0 disables br and falls back to gzip.
+        let mut ae_gz = HeaderMap::new();
+        ae_gz.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=0, gzip;q=0.8"),
+        );
+        let gz = assets.serve_with_headers("app.js", &ae_gz);
+        assert_eq!(gz.headers[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(gz.headers[header::VARY], "accept-encoding");
+
+        // Identity fallback still emits Vary: accept-encoding and distinct ETag.
+        let id = assets.serve_with_headers("app.js", &HeaderMap::new());
+        assert!(!id.headers.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(id.headers[header::VARY], "accept-encoding");
+        assert_ne!(id.headers[header::ETAG], br_etag);
+
+        // 304 matches per-encoding ETag only.
+        let mut inm_br_on_id = HeaderMap::new();
+        inm_br_on_id.insert(header::IF_NONE_MATCH, br_etag);
+        assert_eq!(
+            assets.serve_with_headers("app.js", &inm_br_on_id).status,
+            StatusCode::OK
+        );
+        inm_br_on_id
+            .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        let not_mod = assets.serve_with_headers("app.js", &inm_br_on_id);
+        assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(not_mod.headers[header::CONTENT_ENCODING], "br");
+        assert_eq!(not_mod.headers[header::VARY], "accept-encoding");
     }
 }

@@ -712,7 +712,8 @@ impl App {
             return reply_to_web_response(reply, body_mode, None);
         }
 
-        if let Some(reply) = self.handle_static_get(path, target) {
+        if let Some(reply) = self.handle_web_static_get(path, target, &request)
+        {
             return reply_to_web_response(reply, body_mode, None);
         }
 
@@ -894,7 +895,9 @@ impl App {
             return reply_to_http(reply, body_mode, None);
         }
 
-        if let Some(reply) = self.handle_static_get(path, target) {
+        if let Some(reply) =
+            self.handle_static_get(path, target, Some(&headers))
+        {
             return reply_to_http(reply, body_mode, None);
         }
 
@@ -921,7 +924,42 @@ impl App {
         reply_to_http(reply, body_mode, scope)
     }
 
-    fn handle_static_get(&self, path: &str, target: &str) -> Option<Reply> {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    fn handle_web_static_get(
+        &self,
+        path: &str,
+        target: &str,
+        request: &worker::web_sys::Request,
+    ) -> Option<Reply> {
+        for (prefix, assets) in &self.assets {
+            if let Some(rest) = path.strip_prefix(prefix)
+                && let Some(rest) = rest.strip_prefix('/')
+            {
+                if assets.needs_headers(rest) {
+                    let web_headers = request.headers();
+                    let mut map = HeaderMap::with_capacity(2);
+                    for name in [header::ACCEPT_ENCODING, header::IF_NONE_MATCH]
+                    {
+                        if let Ok(Some(val)) = web_headers.get(name.as_str())
+                            && let Ok(hv) = HeaderValue::from_str(&val)
+                        {
+                            map.insert(name, hv);
+                        }
+                    }
+                    return Some(assets.serve_with_headers(rest, &map));
+                }
+                return Some(assets.serve(rest));
+            }
+        }
+        self.handle_static_get(path, target, None)
+    }
+
+    fn handle_static_get(
+        &self,
+        path: &str,
+        target: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Option<Reply> {
         #[cfg(feature = "external-hydration")]
         if let Some(body) = leptos::hydration::external_hydration_script(path) {
             let mut reply = Reply::new(
@@ -940,7 +978,10 @@ impl App {
             if let Some(rest) = path.strip_prefix(prefix)
                 && let Some(rest) = rest.strip_prefix('/')
             {
-                return Some(assets.serve(rest));
+                return Some(match headers {
+                    Some(h) => assets.serve_with_headers(rest, h),
+                    None => assets.serve(rest),
+                });
             }
         }
 
