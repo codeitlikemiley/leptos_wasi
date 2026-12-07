@@ -74,6 +74,7 @@ impl H2Responder {
         &mut self,
         status: u16,
         headers_raw: &[u8],
+        declared_length: Option<u64>,
         body: Bytes,
     ) -> std::io::Result<()> {
         let H2State::Pending(mut respond) =
@@ -84,7 +85,11 @@ impl H2Responder {
                 "h2 response already sent",
             ));
         };
-        let extra_len = u64::try_from(body.len()).ok();
+        let extra_len = if self.body_mode == BodyMode::HeadOnly {
+            declared_length
+        } else {
+            u64::try_from(body.len()).ok()
+        };
         let response = build_response(status, headers_raw, extra_len)?;
         let end_of_stream =
             self.body_mode == BodyMode::HeadOnly || body.is_empty();
@@ -1049,5 +1054,29 @@ mod tests {
 
         let (parts, ()) = req.into_parts();
         assert_eq!(convert_request(&parts, 1024).err(), Some(431));
+    }
+
+    #[test]
+    fn build_response_preserves_head_declared_length_and_omits_when_absent() {
+        let with_len =
+            build_response(200, b"content-type: text/html\r\n", Some(640))
+                .expect("build response with declared length");
+        assert_eq!(
+            with_len
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("640")
+        );
+
+        let without_len =
+            build_response(200, b"content-type: text/html\r\n", None)
+                .expect("build response without declared length");
+        assert!(
+            without_len
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .is_none()
+        );
     }
 }

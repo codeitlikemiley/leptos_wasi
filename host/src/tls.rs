@@ -57,12 +57,14 @@ impl ConnWriter {
         &mut self,
         status: u16,
         headers_raw: &[u8],
+        declared_length: Option<u64>,
         body: bytes::Bytes,
     ) -> std::io::Result<()> {
         if let Self::H2(responder) = self {
             return Box::pin(responder.send_buffered(
                 status,
                 headers_raw,
+                declared_length,
                 body,
             ))
             .await;

@@ -625,6 +625,7 @@ enum H2Reply {
     Buffered {
         status: u16,
         headers: Vec<u8>,
+        declared_length: Option<u64>,
         body: Vec<u8>,
     },
 }
@@ -1024,6 +1025,7 @@ impl Pool {
                 H2Reply::Buffered {
                     status: host.status,
                     headers: std::mem::take(&mut host.response_headers),
+                    declared_length: host.declared_length,
                     body: std::mem::take(&mut host.response_body),
                 }
             }
@@ -1064,12 +1066,14 @@ impl Pool {
             H2Reply::Buffered {
                 status,
                 headers,
+                declared_length,
                 body,
             } => {
                 writer
                     .h2_send_buffered(
                         status,
                         &headers,
+                        declared_length,
                         bytes::Bytes::from(body),
                     )
                     .await
