@@ -334,6 +334,56 @@ async fn send_data_with_backpressure(
     Ok(())
 }
 
+/// Tracks active HTTP/2 connection drivers on a worker so graceful shutdown
+/// waits for queued `DATA` and `GOAWAY` frames to flush before exiting the
+/// `LocalSet`.
+pub(crate) struct ConnTracker {
+    active: Cell<usize>,
+    notify: Notify,
+}
+
+impl ConnTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Cell::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn track(self: &Rc<Self>) -> ConnGuard {
+        self.active.set(self.active.get().saturating_add(1));
+        ConnGuard {
+            tracker: Rc::clone(self),
+        }
+    }
+
+    pub(crate) async fn wait_closed(&self, deadline: tokio::time::Instant) {
+        loop {
+            let notified = self.notify.notified();
+            if self.active.get() == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) struct ConnGuard {
+    tracker: Rc<ConnTracker>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let next = self.tracker.active.get().saturating_sub(1);
+        self.tracker.active.set(next);
+        if next == 0 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
 struct StreamCountGuard {
     active: Rc<Cell<usize>>,
     idle_notify: Rc<Notify>,
@@ -354,7 +404,9 @@ impl Drop for StreamCountGuard {
 pub(crate) async fn serve_connection(
     pool: Rc<Pool>,
     tls_stream: TlsStream<TcpStream>,
+    tracker: Rc<ConnTracker>,
 ) {
+    let _conn_guard = tracker.track();
     let max_header_list = u32::try_from(MAX_HEAD).unwrap_or(65_536);
     let mut builder = server::Builder::new();
     builder
@@ -379,7 +431,7 @@ pub(crate) async fn serve_connection(
     let active_streams = Rc::new(Cell::new(0usize));
     let idle_notify = Rc::new(Notify::new());
     let idle_timeout = pool.options.idle_timeout;
-    let mut shutting_down = false;
+    let mut drain_mode = DrainMode::PeerClosed;
 
     loop {
         let next = if active_streams.get() == 0 {
@@ -390,11 +442,11 @@ pub(crate) async fn serve_connection(
                     biased;
                     item = h2_conn.accept() => item,
                     () = &mut sleep => {
-                        shutting_down = true;
+                        drain_mode = DrainMode::Graceful;
                         break;
                     }
                     () = pool.state.notified_shutdown() => {
-                        shutting_down = true;
+                        drain_mode = DrainMode::Graceful;
                         break;
                     }
                 }
@@ -403,7 +455,7 @@ pub(crate) async fn serve_connection(
                     biased;
                     item = h2_conn.accept() => item,
                     () = pool.state.notified_shutdown() => {
-                        shutting_down = true;
+                        drain_mode = DrainMode::Graceful;
                         break;
                     }
                 }
@@ -414,7 +466,7 @@ pub(crate) async fn serve_connection(
                 item = h2_conn.accept() => item,
                 () = idle_notify.notified() => continue,
                 () = pool.state.notified_shutdown() => {
-                    shutting_down = true;
+                    drain_mode = DrainMode::Graceful;
                     break;
                 }
             }
@@ -442,12 +494,39 @@ pub(crate) async fn serve_connection(
         ));
     }
 
-    if shutting_down {
+    drain_connection(h2_conn, drain_mode, &pool).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    Graceful,
+    PeerClosed,
+}
+
+async fn drain_connection(
+    mut h2_conn: server::Connection<TlsStream<TcpStream>, Bytes>,
+    drain_mode: DrainMode,
+    pool: &Pool,
+) {
+    let close_bound = if pool.state.is_draining() {
+        pool.options.shutdown_timeout
+    } else {
+        pool.options.shutdown_timeout.min(GRACEFUL_CLOSE_CAP)
+    };
+    let drain_deadline = tokio::time::Instant::now() + close_bound;
+    if drain_mode == DrainMode::Graceful {
         h2_conn.graceful_shutdown();
+        while let Ok(Some(accepted)) =
+            tokio::time::timeout_at(drain_deadline, h2_conn.accept()).await
+        {
+            let Ok((_req, mut respond)) = accepted else {
+                break;
+            };
+            respond.send_reset(Reason::REFUSED_STREAM);
+        }
     }
-    let close_bound = pool.options.shutdown_timeout.min(GRACEFUL_CLOSE_CAP);
-    let _ = tokio::time::timeout(
-        close_bound,
+    let _ = tokio::time::timeout_at(
+        drain_deadline,
         poll_fn(|cx| h2_conn.poll_closed(cx)),
     )
     .await;
@@ -458,6 +537,7 @@ struct ConvertedRequest {
     target: Vec<u8>,
     headers: Vec<u8>,
     content_length: Option<usize>,
+    expect_continue: bool,
 }
 
 fn convert_request(
@@ -474,6 +554,7 @@ fn convert_request(
     let mut headers = Vec::with_capacity(256);
     let mut seen_host: Option<&str> = None;
     let mut content_length: Option<usize> = None;
+    let mut expect_continue = false;
 
     for (name, value) in req.headers() {
         let name_bytes = name.as_str().as_bytes();
@@ -503,6 +584,12 @@ fn convert_request(
                 return Err(413);
             }
             content_length = Some(parsed);
+        } else if name == http::header::EXPECT
+            && value
+                .to_str()
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("100-continue"))
+        {
+            expect_continue = true;
         }
         headers.extend_from_slice(name_bytes);
         headers.extend_from_slice(b": ");
@@ -529,6 +616,7 @@ fn convert_request(
         target,
         headers,
         content_length,
+        expect_continue,
     })
 }
 
@@ -601,6 +689,50 @@ async fn read_h2_body(
     }
 }
 
+async fn collect_h2_body(
+    mut recv: RecvStream,
+    max_body: usize,
+    declared_len: Option<usize>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Vec<u8>, StreamBodyError> {
+    let mut body = Vec::with_capacity(declared_len.unwrap_or(0).min(64 * 1024));
+    loop {
+        let Ok(item) = tokio::time::timeout_at(deadline, recv.data()).await
+        else {
+            return Err(StreamBodyError::TimedOut);
+        };
+        let Some(chunk) = item else {
+            if let Some(expected) = declared_len
+                && body.len() != expected
+            {
+                return Err(StreamBodyError::BadFraming);
+            }
+            return Ok(body);
+        };
+        let Ok(bytes) = chunk else {
+            return Err(StreamBodyError::Disconnected);
+        };
+        let len = bytes.len();
+        let next_total = body.len().saturating_add(len);
+        if next_total > max_body
+            || declared_len.is_some_and(|expected| next_total > expected)
+        {
+            return Err(StreamBodyError::TooLarge);
+        }
+        if len > 0 {
+            body.extend_from_slice(&bytes);
+            let _ = recv.flow_control().release_capacity(len);
+        }
+    }
+}
+
+fn send_continue(respond: &mut SendResponse<Bytes>) {
+    if let Ok(cont) = Response::builder().status(StatusCode::CONTINUE).body(())
+    {
+        let _ = respond.send_informational(cont);
+    }
+}
+
 async fn serve_stream(
     pool: Rc<Pool>,
     request: http::Request<RecvStream>,
@@ -632,20 +764,20 @@ async fn serve_stream(
     };
 
     let recv = request.into_body();
-    let writer = ConnWriter::H2(Box::new(H2Responder::new(
-        respond,
-        write_timeout,
-        body_mode,
-    )));
     let mut out = Vec::with_capacity(4096);
-    let view = Request {
-        method: &converted.method,
-        target: &converted.target,
-        headers: &converted.headers,
-        body: &[],
-    };
 
     if recv.is_end_stream() {
+        let writer = ConnWriter::H2(Box::new(H2Responder::new(
+            respond,
+            write_timeout,
+            body_mode,
+        )));
+        let view = Request {
+            method: &converted.method,
+            target: &converted.target,
+            headers: &converted.headers,
+            body: &[],
+        };
         let _ = pool.serve(&view, writer, &mut out).await;
         return;
     }
@@ -655,21 +787,66 @@ async fn serve_stream(
         Err((status, msg)) => {
             pool.state.record_request();
             pool.state.record_status(status);
+            let writer = ConnWriter::H2(Box::new(H2Responder::new(
+                respond,
+                write_timeout,
+                body_mode,
+            )));
             let _ = crate::simple(writer, &mut out, status, msg).await;
             return;
         }
     };
+
+    let deadline = tokio::time::Instant::now() + pool.options.read_timeout;
+    if converted
+        .content_length
+        .is_some_and(|len| len <= crate::STREAM_BODY_THRESHOLD)
+    {
+        serve_buffered_post(
+            &pool, &converted, recv, respond, body_mode, deadline, &mut out,
+        )
+        .await;
+        return;
+    }
+
     let Ok(_stream_slot) = tenant.stream_slots.try_acquire() else {
         pool.state.record_5xx();
+        let writer = ConnWriter::H2(Box::new(H2Responder::new(
+            respond,
+            write_timeout,
+            body_mode,
+        )));
         let _ =
             crate::simple(writer, &mut out, 503, "streaming capacity reached")
                 .await;
         return;
     };
+    serve_streamed_post(
+        &pool, &converted, recv, respond, body_mode, deadline, &mut out,
+    )
+    .await;
+}
+
+async fn serve_streamed_post(
+    pool: &Pool,
+    converted: &ConvertedRequest,
+    recv: RecvStream,
+    mut respond: SendResponse<Bytes>,
+    body_mode: BodyMode,
+    deadline: tokio::time::Instant,
+    out: &mut Vec<u8>,
+) {
+    if converted.expect_continue {
+        send_continue(&mut respond);
+    }
+    let writer = ConnWriter::H2(Box::new(H2Responder::new(
+        respond,
+        pool.options.read_timeout,
+        body_mode,
+    )));
     let _upload_guard = pool.state.track_streaming_upload();
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let notify = Arc::new(Notify::new());
-    let deadline = tokio::time::Instant::now() + pool.options.read_timeout;
     let reader_task = tokio::task::spawn_local(read_h2_body(
         recv,
         pool.options.max_body,
@@ -678,6 +855,12 @@ async fn serve_stream(
         tx,
         Arc::clone(&notify),
     ));
+    let view = Request {
+        method: &converted.method,
+        target: &converted.target,
+        headers: &converted.headers,
+        body: &[],
+    };
 
     let _ = pool
         .serve_with_body(
@@ -687,8 +870,63 @@ async fn serve_stream(
                 notify,
             }),
             writer,
-            &mut out,
+            out,
         )
         .await;
     reader_task.abort();
+}
+
+async fn serve_buffered_post(
+    pool: &Pool,
+    converted: &ConvertedRequest,
+    recv: RecvStream,
+    mut respond: SendResponse<Bytes>,
+    body_mode: BodyMode,
+    deadline: tokio::time::Instant,
+    out: &mut Vec<u8>,
+) {
+    if converted.expect_continue {
+        send_continue(&mut respond);
+    }
+    let writer = ConnWriter::H2(Box::new(H2Responder::new(
+        respond,
+        pool.options.read_timeout,
+        body_mode,
+    )));
+    let body = match collect_h2_body(
+        recv,
+        pool.options.max_body,
+        converted.content_length,
+        deadline,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(StreamBodyError::TooLarge) => {
+            pool.state.record_request();
+            pool.state.record_status(413);
+            let _ = crate::simple(writer, out, 413, "payload too large").await;
+            return;
+        }
+        Err(StreamBodyError::TimedOut) => {
+            pool.state.record_request();
+            pool.state.record_status(408);
+            let _ = crate::simple(writer, out, 408, "request timeout").await;
+            return;
+        }
+        Err(StreamBodyError::BadFraming) => {
+            pool.state.record_request();
+            pool.state.record_status(400);
+            let _ = crate::simple(writer, out, 400, "bad request").await;
+            return;
+        }
+        Err(StreamBodyError::Disconnected) => return,
+    };
+    let view = Request {
+        method: &converted.method,
+        target: &converted.target,
+        headers: &converted.headers,
+        body: &body,
+    };
+    let _ = pool.serve(&view, writer, out).await;
 }

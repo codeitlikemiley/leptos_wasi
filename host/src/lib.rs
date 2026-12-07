@@ -1487,6 +1487,7 @@ async fn tls_connection(
     acceptor: TlsAcceptor,
     stream: TcpStream,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    h2_conns: Rc<h2::ConnTracker>,
 ) {
     let _ = stream.set_nodelay(true);
     let handshake = tokio::select! {
@@ -1502,7 +1503,7 @@ async fn tls_connection(
         return;
     };
     if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
-        h2::serve_connection(pool, tls_stream).await;
+        h2::serve_connection(pool, tls_stream, h2_conns).await;
     } else {
         let (reader, writer) = tokio::io::split(tls_stream);
         connection(pool, reader, ConnWriter::Tls(writer)).await;
@@ -1514,6 +1515,7 @@ async fn accept_tls_loop(
     pool: Rc<Pool>,
     acceptor: TlsAcceptor,
     max_handshakes: usize,
+    h2_conns: Rc<h2::ConnTracker>,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(max_handshakes));
     loop {
@@ -1537,6 +1539,7 @@ async fn accept_tls_loop(
             acceptor.clone(),
             stream,
             permit,
+            Rc::clone(&h2_conns),
         ));
     }
     drop(listener);
@@ -1723,13 +1726,18 @@ fn worker(
             access_logger,
         });
         if let Some(acceptor) = tls_acceptor {
+            let h2_conns = Rc::new(h2::ConnTracker::new());
             accept_tls_loop(
                 listener,
                 Rc::clone(&pool),
                 acceptor,
                 MAX_CONCURRENT_TLS_HANDSHAKES_PER_WORKER,
+                Rc::clone(&h2_conns),
             )
             .await?;
+            let drain_deadline = tokio::time::Instant::now() + shutdown_timeout;
+            let _ = pool.state.wait_drained(shutdown_timeout).await;
+            h2_conns.wait_closed(drain_deadline).await;
         } else {
             loop {
                 tokio::select! {
@@ -1745,8 +1753,8 @@ fn worker(
                 }
             }
             drop(listener);
+            let _ = pool.state.wait_drained(shutdown_timeout).await;
         }
-        let _ = pool.state.wait_drained(shutdown_timeout).await;
         Ok(())
     })
 }
@@ -2992,6 +3000,7 @@ mod tests {
                     Rc::clone(&pool),
                     acceptor,
                     1,
+                    Rc::new(h2::ConnTracker::new()),
                 ));
 
                 // Occupy the single TLS handshake slot with a stalled TCP peer.
@@ -3332,5 +3341,73 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("clean H2 idle drain");
+    }
+
+    #[tokio::test]
+    async fn tls_h2_expect_continue_and_small_post_succeeds() {
+        use rustls_pki_types::ServerName;
+
+        let cert = tls::tests::generate_ephemeral_cert("h2-continue");
+        let addr = reserve_loopback_port();
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            read_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Disabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let connector = tls_test_connector(&cert.cert_path, &[b"h2"]);
+        let tcp = TcpStream::connect(addr).await.expect("h2 continue connect");
+        let tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("h2 continue handshake");
+        let (mut client, h2_conn) = ::h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 client handshake");
+        let conn_task = tokio::spawn(h2_conn);
+
+        // Small fixed-length POST with Expect: 100-continue must buffer
+        // without consuming a streaming slot and complete cleanly.
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/")
+            .header(http::header::CONTENT_LENGTH, "5")
+            .header(http::header::EXPECT, "100-continue")
+            .body(())
+            .expect("continue req");
+        let (resp, mut send_body) =
+            client.send_request(req, false).expect("send continue req");
+        send_body
+            .send_data(bytes::Bytes::from_static(b"hello"), true)
+            .expect("send body");
+        let reply = resp.await.expect("continue reply");
+        assert_eq!(reply.status(), http::StatusCode::OK);
+        assert_eq!(read_h2_response(reply.into_body()).await, b"Hello, World!");
+
+        // Drain while the H2 connection is open; worker must wait for H2
+        // connection close/GOAWAY before exiting.
+        state.begin_drain();
+        drop(client);
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .expect("H2 drain close should not hang")
+            .expect("h2 conn join");
+        assert!(closed.is_ok(), "expected clean H2 drain, got {closed:?}");
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean H2 drain exit");
     }
 }
