@@ -18,6 +18,9 @@ pub struct TenantConfig {
     /// Optional per-tenant override for max concurrent instances per worker
     /// thread.
     pub instances_per_thread: Option<usize>,
+    /// Optional per-tenant guest environment variables (`KEY=VAL`), merged on
+    /// top of global [`crate::Options::env`].
+    pub env: Vec<(String, String)>,
 }
 
 /// Errors returned when validating an incoming HTTP/1.1 `Host` header in
@@ -55,25 +58,30 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
         assets: Vec::new(),
         max_memory: None,
         instances_per_thread: None,
+        env: Vec::new(),
     };
     for opt in parts {
-        let opt = opt.trim();
-        if opt.is_empty() {
+        if opt.trim().is_empty() {
             continue;
         }
-        let (key, val) = opt.split_once('=').with_context(|| {
-            format!("invalid tenant option {opt:?} in {raw:?}")
-        })?;
+        let opt_trimmed_start = opt.trim_start();
+        let (key, val) =
+            opt_trimmed_start.split_once('=').with_context(|| {
+                format!("invalid tenant option for host {:?}", config.host)
+            })?;
         match key.trim() {
             "assets" => {
+                let val = val.trim();
                 if !val.contains('=') {
                     bail!(
-                        "tenant assets option {val:?} must be <prefix>=<dir>"
+                        "tenant assets option for host {:?} must be <prefix>=<dir>",
+                        config.host
                     );
                 }
                 config.assets.push(val.to_owned());
             }
             "max-memory-mib" => {
+                let val = val.trim();
                 let mib: usize = val.parse().with_context(|| {
                     format!("invalid max-memory-mib {val:?}")
                 })?;
@@ -83,6 +91,7 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
                 config.max_memory = Some(mib << 20);
             }
             "instances" => {
+                let val = val.trim();
                 let n: usize = val
                     .parse()
                     .with_context(|| format!("invalid instances {val:?}"))?;
@@ -91,7 +100,27 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
                 }
                 config.instances_per_thread = Some(n);
             }
-            other => bail!("unknown tenant option {other:?} in {raw:?}"),
+            "env" => {
+                let (env_key, env_val) =
+                    val.split_once('=').with_context(|| {
+                        format!(
+                            "tenant env option for host {:?} must be KEY=VALUE",
+                            config.host
+                        )
+                    })?;
+                let env_key = env_key.trim();
+                if env_key.is_empty() || env_key.contains('\0') {
+                    bail!(
+                        "tenant env option for host {:?} has invalid key",
+                        config.host
+                    );
+                }
+                config.env.push((env_key.to_owned(), env_val.to_owned()));
+            }
+            other => bail!(
+                "unknown tenant option {other:?} for host {:?}",
+                config.host
+            ),
         }
     }
     Ok(config)

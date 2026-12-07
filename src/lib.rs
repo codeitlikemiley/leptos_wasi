@@ -21,6 +21,8 @@
 //! by then is flushed first, so slow responses stream.
 
 mod assets;
+#[cfg(feature = "crypto")]
+pub mod crypto;
 #[cfg(feature = "wasi")]
 mod direct;
 #[cfg(feature = "wasi")]

@@ -311,6 +311,22 @@ All 7 `benchmarks/compare` endpoints on `lean-wasmtime-host` (`2bacb75`, 4 serve
 
 On the `benchmarks/host` parity app (`lean-core.wasm`, 4 CPUs, 64 concurrent requests, 3 rounds), multiplexed HTTPS HTTP/2 (`-c 4 -p 16`) reached 326k req/s (0.40 ms p99) on `/json` and 357k req/s (0.37 ms p99) on `/users/12345`.
 
+### Production primitives regression check (`ultra` `8b44383` vs candidate)
+
+Interleaved 3-round A/B check across all 7 `benchmarks/compare` endpoints (100% HTTP 200, 0 errors) confirming zero hot-path regression from per-instance ChaCha20 CSPRNG, `lean:crypto/v1`, explicit guest env, full outbound HTTP, and opt-in `--compress` (disabled by default):
+
+| Endpoint | 4-CPU HTTP/1.1 (`-c 64`) | 4-CPU HTTPS H1 (`-c 64`) | 1-CPU HTTPS H2 (`-c 4 -p 4`, zero skew) |
+|---|---:|---:|---:|
+| counter page (`GET /`) | 60,011 (+3.45%) | 53,876 (+3.29%) | 14,785 (+1.88%) |
+| about page (`GET /about`) | 108,692 (+7.82%) | 92,111 (−4.33%) | 25,881 (+1.64%) |
+| islands-router nav (`GET /about`) | 106,634 (−0.44%) | 90,348 (+2.56%) | 25,338 (+0.19%) |
+| `POST /api/get_count` | 276,399 (−1.98%) | 234,069 (+0.24%) | 75,597 (−0.07%) |
+| `POST /api/increment_count` | 236,555 (+0.69%) | 203,805 (+2.34%) | 59,679 (+0.37%) |
+| `GET /api/hello` (JSON) | 366,813 (+6.46%) | 297,484 (+8.38%) | 97,927 (+2.41%) |
+| static `counter.js` | 315,175 (+11.77%) | 94,893 (−0.37%) | 34,247 (−0.64%) |
+
+With `--compress` enabled on `benchmarks/compare`, `GET /` compresses dynamically to 1,465 bytes (`content-encoding: br`, `vary: accept-encoding`) or 1,696 bytes (`gzip`), and `GET /about` compresses to 718 bytes (`br`).
+
 ## Reproduce
 
 - Same-app comparison: [`benchmarks/compare/README.md`](../benchmarks/compare/README.md)

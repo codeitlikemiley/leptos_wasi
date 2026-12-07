@@ -198,15 +198,57 @@ variant is acceptable. Paired sibling URLs are not exposed directly.
 On the comparison app it serves `counter.js` at 297,796 req/s
 on 4 CPUs, against 50,456 for embedded assets under `wasmtime serve`.
 
-## Runtime imports
+## Runtime imports and production primitives
 
-The host answers a few imports the Rust standard library and Leptos call:
+The host answers the WASI and optional host-accelerated imports stateful
+production apps need while keeping stateless request paths zero-overhead:
 
-- `wasi:random` seeds the guest's CSPRNG for CSP nonces.
-- `wasi:filesystem/preopens` reports no directories, so Leptos'
-  `HydrationScripts` manifest lookup fails with `ENOENT` instead of
-  trapping.
-- Environment, clocks and stderr.
+- **`wasi:random` (per-instance OS-seeded ChaCha20 CSPRNG):**
+  `get-random-u64`, `get-random-bytes` (up to 64 MiB per call, written
+  directly into cached guest linear memory without an intermediate host
+  `Vec`), `wasi:random/insecure`, and `wasi:random/insecure-seed` are backed
+  by a lazily initialized per-instance ChaCha20 CSPRNG seeded from
+  `getrandom(2)` and reseeded every 1 MiB. Guests generating session IDs,
+  CSRF tokens, UUIDs, or IVs pay zero per-call syscalls.
+- **Host-accelerated cryptography (`lean:crypto/v1`):** Optional host imports
+  backed by native `ring` / AES-NI / SHA-NI for `sha256`, `hmac-sha256`,
+  constant-time `hmac-sha256-verify`, `aes-256-gcm-seal`/`open`, and
+  `aes-256-cbc-encrypt`/`decrypt` (PKCS#7, compatible with Laravel
+  `EncryptCookies` + HMAC-SHA256). Enable the root crate's `crypto` feature
+  for portable pure-Rust fallback (Spin, Workers, WASIX, `wasmtime serve`) or
+  `host-crypto` on `wasm32` to dispatch to `lean:crypto/v1`.
+- **Guest environment variables (`wasi:cli/environment`):** Isolated by
+  default (`get-environment` returns 0 vars so host process secrets never
+  leak). Pass variables explicitly via repeatable `--env KEY=VALUE`,
+  `--env-pass KEY` (refuses `LEAN_HOST_*` control variables), `LEAN_HOST_ENV`,
+  `LEAN_HOST_ENV_PASS`, or per-tenant `env=KEY=VALUE` overrides inside
+  `--tenant`.
+- **Complete outbound HTTP (`wasi:http/outgoing-handler`):** Supports
+  `GET`/`HEAD`/`POST`/`PUT`/`DELETE`/`CONNECT`/`OPTIONS`/`TRACE`/`PATCH`
+  methods, full `fields` operations (`entries`, `get`, `has`, `set`,
+  `append`, `delete`, `clone`), request bodies (up to 16 MiB),
+  `request-options` timeouts (`first-byte-timeout` and `between-bytes-timeout`;
+  default 30 s, capped at 120 s; `connect-timeout` returns WASI unsupported on
+  the shared client), response body caps (32 MiB), and preserved response
+  headers. Automatic HTTP redirects are disabled (`Policy::none()`, matching
+  standard WASI HTTP hosts) so 3xx responses return their status and `Location`
+  header directly to the guest without forwarding custom headers across origins.
+- **Opt-in dynamic response compression (`--compress` / `LEAN_HOST_COMPRESS`):**
+  Off by default. When enabled, negotiates `Accept-Encoding` (`br` preferred
+  over `gzip` on ties, respecting `q=0`) on buffered HTTP/1.1 and HTTP/2
+  responses >= 1 KiB with compressible `Content-Type`s (`text/*`, JSON, JS,
+  XML, SVG, Wasm). Skips `HEAD`, `204`/`206`/`304`, already-encoded responses,
+  and incompressible payloads; adds `Vary: accept-encoding` on eligible
+  responses (including identity variants), emits `Content-Encoding`, updates
+  `Content-Length`, and weakens strong `ETag`s.
+- **State and databases:** `wasi:sockets` is intentionally not exposed. Use
+  outbound HTTP against HTTP-native databases/caches (Turso/libSQL HTTP,
+  Neon serverless HTTP, PostgREST, Upstash Redis/QStash, or an internal
+  connection-pooled sidecar API) with credentials passed via `--env` /
+  `--env-pass`.
+- **`wasi:filesystem/preopens`**, clocks, and stderr: preopens reports no
+  directories so Leptos' `HydrationScripts` manifest lookup fails with
+  `ENOENT` instead of trapping.
 
 ## Limits
 
