@@ -15,6 +15,7 @@ mod assets;
 mod imports;
 pub mod k8s;
 mod mailbox;
+mod stream_body;
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -27,15 +28,20 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use assets::Assets;
 use imports::{
-    Framing, Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, write_chunk,
+    BodyWaitTracker, Framing, Host, INCOMING_REQUEST, RESPONSE_OUTPARAM,
+    RequestBodyStream, StreamBodyError, write_chunk,
 };
 use k8s::RuntimeState;
 use mailbox::Mailbox;
 use socket2::{Domain, Protocol, Socket, Type};
+use stream_body::{
+    STREAM_BODY_THRESHOLD, STREAM_CHANNEL_CAPACITY, StreamBodyConfig,
+    StreamBodyMode, read_stream_body,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, mpsc};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
     OptLevel, PoolingAllocationConfig, Store, StoreLimitsBuilder, TypedFunc,
@@ -397,7 +403,44 @@ struct Pool {
     assets: Assets,
     client: reqwest::Client,
     slots: Semaphore,
+    stream_slots: Semaphore,
     state: Arc<RuntimeState>,
+}
+
+struct StreamContext {
+    body: RequestBodyStream,
+    notify: Arc<Notify>,
+}
+
+async fn await_guest_call<F, T>(
+    mut call: std::pin::Pin<&mut F>,
+    started: tokio::time::Instant,
+    timeout: Duration,
+    body_wait: Option<&BodyWaitTracker>,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(tracker) = body_wait else {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        return tokio::time::timeout(remaining, call).await.map_err(|_| ());
+    };
+    loop {
+        let exec_elapsed = started.elapsed().saturating_sub(tracker.waited());
+        let remaining = timeout.saturating_sub(exec_elapsed);
+        if remaining.is_zero() {
+            return Err(());
+        }
+        if let Ok(result) = tokio::time::timeout(remaining, call.as_mut()).await
+        {
+            return Ok(result);
+        }
+        if !tracker.is_waiting()
+            && started.elapsed().saturating_sub(tracker.waited()) >= timeout
+        {
+            return Err(());
+        }
+    }
 }
 
 impl Pool {
@@ -451,13 +494,23 @@ impl Pool {
 
     /// Runs one request and writes its response. Returns the writer when
     /// the connection can be kept open.
+    async fn serve(
+        &self,
+        request: &Request<'_>,
+        writer: OwnedWriteHalf,
+        out: &mut Vec<u8>,
+    ) -> Option<OwnedWriteHalf> {
+        self.serve_with_body(request, None, writer, out).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one request's lifecycle: checkout, call, timeout, recycle"
     )]
-    async fn serve(
+    async fn serve_with_body(
         &self,
         request: &Request<'_>,
+        stream: Option<StreamContext>,
         mut writer: OwnedWriteHalf,
         out: &mut Vec<u8>,
     ) -> Option<OwnedWriteHalf> {
@@ -472,7 +525,7 @@ impl Pool {
             )
         {
             writer.write_all(out).await.ok()?;
-            return Some(writer);
+            return stream.is_none().then_some(writer);
         }
         let lane = self.lane(request.target);
         let Some(pre) = &lane.pre else {
@@ -480,7 +533,7 @@ impl Pool {
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!",
             );
             writer.write_all(out).await.ok()?;
-            return Some(writer);
+            return stream.is_none().then_some(writer);
         };
         let _slot = self.slots.acquire().await.ok()?;
         let idle = lane.idle.borrow_mut().pop();
@@ -491,15 +544,34 @@ impl Pool {
                 Err(error) => {
                     eprintln!("instantiation failed: {error:?}");
                     self.state.record_5xx();
-                    return simple(writer, out, 503, "instance unavailable")
-                        .await;
+                    let next =
+                        simple(writer, out, 503, "instance unavailable").await;
+                    return stream.is_none().then_some(next).flatten();
                 }
             },
         };
+        let is_streaming_req = stream.is_some();
+        let started = tokio::time::Instant::now();
+        let body_wait = is_streaming_req.then(|| {
+            Arc::new(BodyWaitTracker::new(
+                started,
+                self.options.timeout,
+                lane.epoch.then_some(EPOCH_TICK),
+            ))
+        });
         let host = guest.store.data_mut();
         host.method.clear();
         host.method.extend_from_slice(request.method);
         host.body_read = false;
+        let prev_notify = if let Some(ctx) = stream {
+            host.body_stream = Some(ctx.body);
+            host.body_wait.clone_from(&body_wait);
+            Some(std::mem::replace(&mut host.notify, ctx.notify))
+        } else {
+            host.body_stream = None;
+            host.body_wait = None;
+            None
+        };
         host.responded = false;
         host.status = 500;
         host.streaming = false;
@@ -512,6 +584,7 @@ impl Pool {
         {
             host.calls = 0;
         }
+        let inline_body = (!is_streaming_req).then_some(request.body);
         let placed = guest
             .mailbox
             .map(|mailbox| {
@@ -523,11 +596,14 @@ impl Pool {
                     request.method,
                     request.target,
                     request.headers,
-                    request.body,
+                    inline_body,
                 )
             })
             .unwrap_or_default();
-        if !placed.direct || !placed.headers || !placed.body {
+        if !placed.direct
+            || !placed.headers
+            || (!placed.body && !is_streaming_req)
+        {
             let host = guest.store.data_mut();
             if !placed.direct {
                 host.target.clear();
@@ -537,7 +613,7 @@ impl Pool {
                 host.headers.clear();
                 host.headers.extend_from_slice(request.headers);
             }
-            if !placed.body {
+            if !placed.body && !is_streaming_req {
                 host.body.clear();
                 host.body.extend_from_slice(request.body);
             }
@@ -548,7 +624,8 @@ impl Pool {
             eprintln!("guest trapped: {error:?}");
             self.state.record_5xx();
             let writer = guest.store.data_mut().writer.take()?;
-            return simple(writer, out, 500, "guest trapped").await;
+            let next = simple(writer, out, 500, "guest trapped").await;
+            return (!is_streaming_req).then_some(next).flatten();
         }
         let ticks = u64::try_from(
             self.options.timeout.as_millis() / EPOCH_TICK.as_millis(),
@@ -559,7 +636,6 @@ impl Pool {
             guest.store.set_epoch_deadline(ticks);
         }
         let outcome = {
-            let started = tokio::time::Instant::now();
             let mut call = std::pin::pin!(guest.handle.call_async(
                 &mut guest.store,
                 (INCOMING_REQUEST, RESPONSE_OUTPARAM),
@@ -569,9 +645,13 @@ impl Pool {
             match std::future::Future::poll(call.as_mut(), &mut cx) {
                 std::task::Poll::Ready(result) => Ok(result),
                 std::task::Poll::Pending => {
-                    let remaining =
-                        self.options.timeout.saturating_sub(started.elapsed());
-                    tokio::time::timeout(remaining, call).await
+                    await_guest_call(
+                        call,
+                        started,
+                        self.options.timeout,
+                        body_wait.as_deref(),
+                    )
+                    .await
                 }
             }
         };
@@ -597,6 +677,17 @@ impl Pool {
             (outcome, _) => outcome,
         };
         let host = guest.store.data_mut();
+        let stream_err =
+            host.body_stream.as_ref().and_then(RequestBodyStream::error);
+        let body_eof = host
+            .body_stream
+            .as_mut()
+            .is_none_or(RequestBodyStream::is_eof);
+        host.body_stream = None;
+        host.body_wait = None;
+        if let Some(prev) = prev_notify {
+            host.notify = prev;
+        }
         #[cfg(feature = "count-calls")]
         eprintln!(
             "host-calls {} {} {}",
@@ -619,8 +710,35 @@ impl Pool {
                 eprintln!("guest trapped: {error:?}");
                 Some((500, "guest trapped"))
             }
-            Err(_) => Some((504, "request timed out")),
+            Err(()) => Some((504, "request timed out")),
         };
+        let effective_status = if direct_reply {
+            parse_reply_status(out).unwrap_or(host.status)
+        } else {
+            host.status
+        };
+        if let Some(err) = stream_err
+            && !host.streaming
+            && (failure.is_some()
+                || matches!(effective_status, 400 | 500..=599))
+        {
+            let status = match err {
+                StreamBodyError::TooLarge => 413,
+                StreamBodyError::TimedOut => 408,
+                StreamBodyError::BadFraming | StreamBodyError::Disconnected => {
+                    400
+                }
+            };
+            if failure.is_none() {
+                guest.uses += 1;
+                if guest.uses < self.options.max_reuse {
+                    guest.store.data_mut().table.clear();
+                    lane.idle.borrow_mut().push(guest);
+                }
+            }
+            let _ = simple(writer, out, status, imports::reason(status)).await;
+            return None;
+        }
         if let Some((status, message)) = failure {
             self.state.record_5xx();
             // The instance may be mid-call or corrupt: never reuse it.
@@ -642,6 +760,10 @@ impl Pool {
                     out.extend_from_slice(b"0\r\n\r\n");
                 }
             } else {
+                if !body_eof {
+                    host.response_headers
+                        .extend_from_slice(b"connection: close\r\n");
+                }
                 host.write_head(out, Framing::Length);
                 out.extend_from_slice(&host.response_body);
             }
@@ -652,6 +774,9 @@ impl Pool {
             lane.idle.borrow_mut().push(guest);
         }
         writer.write_all(out).await.ok()?;
+        if !body_eof {
+            return None;
+        }
         Some(writer)
     }
 }
@@ -681,16 +806,97 @@ struct Request<'a> {
     body: &'a [u8],
 }
 
+struct StreamHead<'a> {
+    method: &'a [u8],
+    target: &'a [u8],
+    headers: &'a [u8],
+    head_len: usize,
+    mode: StreamBodyMode,
+    expect_continue: bool,
+}
+
 enum Parsed<'a> {
     Incomplete,
     Invalid(u16),
     Ready(Request<'a>, usize),
+    Stream(StreamHead<'a>),
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[derive(Default)]
+struct FramingHeaders {
+    body_len: Option<usize>,
+    has_chunked: bool,
+    expect_continue: bool,
+}
+
+#[inline]
+fn parse_framing_headers(
+    headers: &[u8],
+) -> std::result::Result<FramingHeaders, u16> {
+    let mut framing = FramingHeaders::default();
+    let mut has_te = false;
+    for line in headers.split(|byte| *byte == b'\n') {
+        let Some(&first) = line.first() else {
+            continue;
+        };
+        if !matches!(first | 0x20, b'c' | b't' | b'e') {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let Ok(value) = std::str::from_utf8(&line[colon + 1..]) else {
+                return Err(400);
+            };
+            // Two different lengths could be read two ways; refuse them.
+            match value.trim().parse::<usize>() {
+                Ok(len) if framing.body_len.is_none_or(|seen| seen == len) => {
+                    framing.body_len = Some(len);
+                }
+                _ => return Err(400),
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            has_te = true;
+            let Ok(value) = std::str::from_utf8(&line[colon + 1..]) else {
+                return Err(400);
+            };
+            let tokens: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            if tokens.len() == 1
+                && tokens[0].eq_ignore_ascii_case("chunked")
+                && !framing.has_chunked
+            {
+                framing.has_chunked = true;
+            } else {
+                return Err(501);
+            }
+        } else if name.eq_ignore_ascii_case(b"expect") {
+            let Ok(value) = std::str::from_utf8(&line[colon + 1..]) else {
+                return Err(417);
+            };
+            if value.trim().eq_ignore_ascii_case("100-continue") {
+                framing.expect_continue = true;
+            } else {
+                return Err(417);
+            }
+        }
+    }
+    if has_te && framing.body_len.is_some() {
+        return Err(400);
+    }
+    Ok(framing)
 }
 
 fn parse(buf: &[u8], max_body: usize) -> Parsed<'_> {
@@ -712,37 +918,35 @@ fn parse(buf: &[u8], max_body: usize) -> Parsed<'_> {
         return Parsed::Invalid(400);
     };
     let headers = &head[line_end + 2..];
-    let mut body_len = None;
-    for line in headers.split(|byte| *byte == b'\n') {
-        let Some(&first) = line.first() else {
-            continue;
-        };
-        if !matches!(first | 0x20, b'c' | b't') {
-            continue;
-        }
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
-            continue;
-        };
-        let name = &line[..colon];
-        if name.eq_ignore_ascii_case(b"content-length") {
-            let Ok(value) = std::str::from_utf8(&line[colon + 1..]) else {
-                return Parsed::Invalid(400);
-            };
-            // Two different lengths could be read two ways; refuse them.
-            match value.trim().parse::<usize>() {
-                Ok(len) if body_len.is_none_or(|seen| seen == len) => {
-                    body_len = Some(len);
-                }
-                _ => return Parsed::Invalid(400),
-            }
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            return Parsed::Invalid(411);
-        }
+    let framing = match parse_framing_headers(headers) {
+        Ok(framing) => framing,
+        Err(status) => return Parsed::Invalid(status),
+    };
+    if framing.has_chunked {
+        return Parsed::Stream(StreamHead {
+            method,
+            target,
+            headers,
+            head_len: end + 4,
+            mode: StreamBodyMode::Chunked,
+            expect_continue: framing.expect_continue,
+        });
     }
-    let body_len = body_len.unwrap_or(0);
+    let body_len = framing.body_len.unwrap_or(0);
     if body_len > max_body {
         return Parsed::Invalid(413);
+    }
+    if body_len > STREAM_BODY_THRESHOLD
+        || (framing.expect_continue && body_len > 0)
+    {
+        return Parsed::Stream(StreamHead {
+            method,
+            target,
+            headers,
+            head_len: end + 4,
+            mode: StreamBodyMode::Fixed(body_len),
+            expect_continue: framing.expect_continue,
+        });
     }
     let total = end + 4 + body_len;
     if buf.len() < total {
@@ -839,15 +1043,136 @@ async fn read_next_bytes(
     }
 }
 
+fn parse_reply_status(out: &[u8]) -> Option<u16> {
+    let rest = out.strip_prefix(b"HTTP/1.1 ")?;
+    let digits = rest.get(..3)?;
+    std::str::from_utf8(digits).ok()?.parse::<u16>().ok()
+}
+
+struct OwnedStreamRequest {
+    method: Vec<u8>,
+    target: Vec<u8>,
+    headers: Vec<u8>,
+    initial: Vec<u8>,
+    mode: StreamBodyMode,
+    expect_continue: bool,
+    read_deadline: tokio::time::Instant,
+}
+
+impl OwnedStreamRequest {
+    fn from_head(
+        head: &StreamHead<'_>,
+        initial: &[u8],
+        read_deadline: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            method: head.method.to_vec(),
+            target: head.target.to_vec(),
+            headers: head.headers.to_vec(),
+            initial: initial.to_vec(),
+            mode: head.mode,
+            expect_continue: head.expect_continue,
+            read_deadline,
+        }
+    }
+}
+
+async fn serve_streaming_request(
+    pool: &Pool,
+    reader: tokio::net::tcp::OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    req: OwnedStreamRequest,
+    out: &mut Vec<u8>,
+) -> Option<(tokio::net::tcp::OwnedReadHalf, OwnedWriteHalf, Vec<u8>)> {
+    let Ok(_stream_slot) = pool.stream_slots.try_acquire() else {
+        pool.state.record_5xx();
+        let _ = simple(writer, out, 503, "streaming capacity reached").await;
+        return None;
+    };
+    if req.expect_continue
+        && writer
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+    {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let notify = Arc::new(Notify::new());
+    let reader_task = tokio::task::spawn_local(read_stream_body(
+        reader,
+        req.initial,
+        StreamBodyConfig {
+            mode: req.mode,
+            max_body: pool.options.max_body,
+            deadline: req.read_deadline,
+            max_trailer_bytes: MAX_HEAD,
+        },
+        tx,
+        Arc::clone(&notify),
+    ));
+    let view = Request {
+        method: &req.method,
+        target: &req.target,
+        headers: &req.headers,
+        body: &[],
+    };
+    let next_writer = pool
+        .serve_with_body(
+            &view,
+            Some(StreamContext {
+                body: RequestBodyStream::new(rx),
+                notify,
+            }),
+            writer,
+            out,
+        )
+        .await;
+    let Some(next_writer) = next_writer else {
+        reader_task.abort();
+        return None;
+    };
+    // `serve_with_body` only returns `Some` after observing body EOF, so the
+    // reader task has already dropped `tx` and is finishing immediately.
+    let Ok(Some((reader, leftover))) = reader_task.await else {
+        return None;
+    };
+    Some((reader, next_writer, leftover))
+}
+
+async fn read_into_connection_buf(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut Option<OwnedWriteHalf>,
+    buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    deadline: &mut Deadline,
+    started: &mut bool,
+    pool: &Pool,
+) -> bool {
+    if buf.capacity() - buf.len() < 4096 {
+        buf.reserve(8192);
+    }
+    let Some(read) =
+        read_next_bytes(reader, buf, deadline, started, pool).await
+    else {
+        if !buf.is_empty()
+            && let Some(writer) = writer.take()
+        {
+            simple(writer, out, 408, imports::reason(408)).await;
+        }
+        return false;
+    };
+    matches!(read, Ok(n) if n > 0)
+}
+
 async fn connection(pool: Rc<Pool>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
-    let (mut reader, writer) = stream.into_split();
-    let mut writer = Some(writer);
-    let mut buf = Vec::with_capacity(8192);
-    let mut out = Vec::with_capacity(8192);
-    let mut deadline = Deadline::new();
-    let mut started = false;
-    let mut active_guard = None;
+    let (reader, writer) = stream.into_split();
+    let (mut reader, mut writer) = (Some(reader), Some(writer));
+    let (mut buf, mut out) =
+        (Vec::with_capacity(8192), Vec::with_capacity(8192));
+    let (mut deadline, mut started, mut active_guard) =
+        (Deadline::new(), false, None);
     loop {
         let mut start = 0;
         loop {
@@ -866,16 +1191,47 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
                     return;
                 }
                 Parsed::Ready(request, used) => {
+                    started = false;
                     active_guard
                         .get_or_insert_with(|| pool.state.track_in_flight());
-                    let Some(current) = writer.take() else {
-                        return;
-                    };
+                    let Some(current) = writer.take() else { return };
                     writer = pool.serve(&request, current, &mut out).await;
                     if writer.is_none() {
                         return;
                     }
                     start += used;
+                }
+                Parsed::Stream(head) => {
+                    active_guard
+                        .get_or_insert_with(|| pool.state.track_in_flight());
+                    let read_deadline = if started {
+                        deadline.at
+                    } else {
+                        tokio::time::Instant::now() + pool.options.read_timeout
+                    };
+                    started = false;
+                    let owned = OwnedStreamRequest::from_head(
+                        &head,
+                        &buf[start + head.head_len..],
+                        read_deadline,
+                    );
+                    buf.clear();
+                    start = 0;
+                    let (Some(cur_reader), Some(cur_writer)) =
+                        (reader.take(), writer.take())
+                    else {
+                        return;
+                    };
+                    let Some((next_reader, next_writer, leftover)) =
+                        serve_streaming_request(
+                            &pool, cur_reader, cur_writer, owned, &mut out,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    (reader, writer, buf) =
+                        (Some(next_reader), Some(next_writer), leftover);
                 }
             }
         }
@@ -888,36 +1244,24 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
         } else {
             active_guard.get_or_insert_with(|| pool.state.track_in_flight());
         }
-        if buf.capacity() - buf.len() < 4096 {
-            buf.reserve(8192);
-        }
-        // A started request must arrive in full within `read_timeout` of
-        // its first bytes; between requests a connection may idle for
-        // `idle_timeout`.
-        let Some(read) = read_next_bytes(
-            &mut reader,
+        let Some(cur_reader) = reader.as_mut() else {
+            return;
+        };
+        if !read_into_connection_buf(
+            cur_reader,
+            &mut writer,
             &mut buf,
+            &mut out,
             &mut deadline,
             &mut started,
             &pool,
         )
         .await
-        else {
-            if !buf.is_empty()
-                && let Some(writer) = writer.take()
-            {
-                simple(writer, &mut out, 408, imports::reason(408)).await;
-            }
+        {
             return;
-        };
-        match read {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if !buf.is_empty() {
-                    active_guard
-                        .get_or_insert_with(|| pool.state.track_in_flight());
-                }
-            }
+        }
+        if !buf.is_empty() {
+            active_guard.get_or_insert_with(|| pool.state.track_in_flight());
         }
     }
 }
@@ -999,9 +1343,11 @@ fn worker(
             })
             .collect();
         let shutdown_timeout = options.shutdown_timeout;
+        let stream_limit = (options.instances_per_thread / 2).max(1);
         let pool = Rc::new(Pool {
             lanes,
             slots: Semaphore::new(options.instances_per_thread),
+            stream_slots: Semaphore::new(stream_limit),
             options,
             assets,
             client,
@@ -1340,7 +1686,7 @@ mod tests {
     fn status(raw: &[u8]) -> Option<u16> {
         match parse(raw, 1024) {
             Parsed::Invalid(status) => Some(status),
-            Parsed::Incomplete | Parsed::Ready(..) => None,
+            Parsed::Incomplete | Parsed::Ready(..) | Parsed::Stream(_) => None,
         }
     }
 
@@ -1574,10 +1920,82 @@ mod tests {
             Some(413)
         );
         assert_eq!(
-            status(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n"),
-            Some(411)
+            status(
+                b"POST / HTTP/1.1\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n"
+            ),
+            Some(400)
         );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n"),
+            Some(501)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nexpect: unknown\r\n\r\n"),
+            Some(417)
+        );
+        assert!(matches!(
+            parse(
+                b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
+                1024
+            ),
+            Parsed::Stream(StreamHead {
+                mode: StreamBodyMode::Chunked,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(
+                b"POST / HTTP/1.1\r\ncontent-length: 70000\r\n\r\n",
+                1024 * 1024
+            ),
+            Parsed::Stream(StreamHead {
+                mode: StreamBodyMode::Fixed(70000),
+                ..
+            })
+        ));
         assert_eq!(status(b"GARBAGE\r\n\r\n"), Some(400));
         assert_eq!(status(&vec![b'a'; MAX_HEAD + 1]), Some(431));
+        assert_eq!(
+            parse_reply_status(b"HTTP/1.1 400 Bad Request\r\n"),
+            Some(400)
+        );
+        assert_eq!(parse_reply_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(parse_reply_status(b"garbage"), None);
+    }
+
+    #[tokio::test]
+    async fn body_wait_excludes_upload_time_but_keeps_exec_timeout() {
+        let started = tokio::time::Instant::now();
+        let timeout = Duration::from_millis(60);
+        let tracker = BodyWaitTracker::new(started, timeout, Some(EPOCH_TICK));
+
+        // Waiting on request-body data does not expire the execution timeout.
+        let body_wait_fut = async {
+            let _guard = tracker.enter();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            42u32
+        };
+        let mut pinned = std::pin::pin!(body_wait_fut);
+        let result =
+            await_guest_call(pinned.as_mut(), started, timeout, Some(&tracker))
+                .await;
+        assert_eq!(result, Ok(42));
+        assert!(tracker.waited() >= Duration::from_millis(100));
+
+        // A guest that never waits on the body still times out at `timeout`.
+        let started2 = tokio::time::Instant::now();
+        let tracker2 =
+            BodyWaitTracker::new(started2, timeout, Some(EPOCH_TICK));
+        let non_body_fut = tokio::time::sleep(Duration::from_millis(250));
+        let mut pinned2 = std::pin::pin!(non_body_fut);
+        let result2 = await_guest_call(
+            pinned2.as_mut(),
+            started2,
+            timeout,
+            Some(&tracker2),
+        )
+        .await;
+        assert!(result2.is_err());
+        assert!(started2.elapsed() < Duration::from_millis(200));
     }
 }

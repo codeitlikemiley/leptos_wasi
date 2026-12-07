@@ -226,8 +226,10 @@ pay for it.
 
 - The custom host only runs apps built with this adapter. It is not a
   general-purpose WASI host.
-- Request bodies are read in full before the handler runs; there is no
-  streaming request body yet.
+- Small fixed-length request bodies (`Content-Length <= 64 KiB`) are buffered
+  on the fast path; `Transfer-Encoding: chunked` and larger bodies stream on
+  demand across all targets (`wasi`, `wasip3`, `workers`, `wasix`, and the
+  custom host).
 
 ## License
 

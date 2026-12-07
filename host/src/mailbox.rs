@@ -118,7 +118,7 @@ impl Mailbox {
         method: &[u8],
         target: &[u8],
         headers: &[u8],
-        body: &[u8],
+        body: Option<&[u8]>,
     ) -> Placed {
         let (Some(code), Ok(len)) =
             (method_code(method), u32::try_from(target.len()))
@@ -158,7 +158,8 @@ impl Mailbox {
                 let _ = write(data, self.at, REQ_HEADERS_LEN, 0);
             }
 
-            if let Ok(blen) = u32::try_from(body.len())
+            if let Some(body) = body
+                && let Ok(blen) = u32::try_from(body.len())
                 && blen <= self.req_body_capacity
                 && let Some(at) = self.at.checked_add(self.req_body_offset)
                 && let Some(dst) = range(data, at, blen)
@@ -376,7 +377,7 @@ mod tests {
             b"POST",
             b"/a?b=1",
             b"x: 1\r\n",
-            b"hi",
+            Some(b"hi"),
         );
         assert_eq!(
             placed,
@@ -391,12 +392,12 @@ mod tests {
         assert_eq!(get(&data, 8 + TARGET_V1, 6), Some(&b"/a?b=1"[..]));
         assert!(
             !mailbox
-                .put_request(&mut data, b"GET", &[b'a'; 17], b"", b"")
+                .put_request(&mut data, b"GET", &[b'a'; 17], b"", Some(b""))
                 .direct
         );
         assert!(
             !mailbox
-                .put_request(&mut data, b"BREW", b"/", b"", b"")
+                .put_request(&mut data, b"BREW", b"/", b"", Some(b""))
                 .direct
         );
         let edge = Mailbox {
@@ -409,7 +410,11 @@ mod tests {
             req_body_offset: 0,
             req_body_capacity: 0,
         };
-        assert!(!edge.put_request(&mut data, b"GET", b"/", b"", b"").direct);
+        assert!(
+            !edge
+                .put_request(&mut data, b"GET", b"/", b"", Some(b""))
+                .direct
+        );
     }
 
     #[test]
@@ -428,7 +433,7 @@ mod tests {
             b"POST",
             b"/api/inc",
             b"content-length: 4\r\n",
-            b"n=42",
+            Some(b"n=42"),
         );
         assert_eq!(
             placed,
@@ -453,7 +458,7 @@ mod tests {
             b"POST",
             b"/upload",
             b"x: 1\r\n",
-            &[b'z'; 13],
+            Some(&[b'z'; 13]),
         );
         assert_eq!(
             placed,
@@ -472,7 +477,7 @@ mod tests {
             b"POST",
             b"/big-hdr",
             &[b'h'; 25],
-            b"ok",
+            Some(b"ok"),
         );
         assert_eq!(
             placed,
