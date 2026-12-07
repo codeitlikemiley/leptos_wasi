@@ -403,7 +403,14 @@ struct Pool {
     assets: Assets,
     client: reqwest::Client,
     slots: Semaphore,
+    stream_slots: Semaphore,
     state: Arc<RuntimeState>,
+}
+
+struct StreamContext {
+    body: RequestBodyStream,
+    notify: Arc<Notify>,
+    read_deadline: tokio::time::Instant,
 }
 
 impl Pool {
@@ -473,7 +480,7 @@ impl Pool {
     async fn serve_with_body(
         &self,
         request: &Request<'_>,
-        stream: Option<(RequestBodyStream, Arc<Notify>)>,
+        stream: Option<StreamContext>,
         mut writer: OwnedWriteHalf,
         out: &mut Vec<u8>,
     ) -> Option<OwnedWriteHalf> {
@@ -518,12 +525,15 @@ impl Pool {
         host.method.clear();
         host.method.extend_from_slice(request.method);
         host.body_read = false;
-        let prev_notify = if let Some((body_stream, notify)) = stream {
-            host.body_stream = Some(body_stream);
-            Some(std::mem::replace(&mut host.notify, notify))
+        let (prev_notify, read_deadline) = if let Some(ctx) = stream {
+            host.body_stream = Some(ctx.body);
+            (
+                Some(std::mem::replace(&mut host.notify, ctx.notify)),
+                Some(ctx.read_deadline),
+            )
         } else {
             host.body_stream = None;
-            None
+            (None, None)
         };
         host.responded = false;
         host.status = 500;
@@ -580,11 +590,16 @@ impl Pool {
             let next = simple(writer, out, 500, "guest trapped").await;
             return (!is_streaming_req).then_some(next).flatten();
         }
-        let ticks = u64::try_from(
-            self.options.timeout.as_millis() / EPOCH_TICK.as_millis(),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1);
+        let exec_budget = match read_deadline {
+            Some(dl) => self.options.timeout.saturating_add(
+                dl.saturating_duration_since(tokio::time::Instant::now()),
+            ),
+            None => self.options.timeout,
+        };
+        let ticks =
+            u64::try_from(exec_budget.as_millis() / EPOCH_TICK.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
         if lane.epoch {
             guest.store.set_epoch_deadline(ticks);
         }
@@ -600,7 +615,7 @@ impl Pool {
                 std::task::Poll::Ready(result) => Ok(result),
                 std::task::Poll::Pending => {
                     let remaining =
-                        self.options.timeout.saturating_sub(started.elapsed());
+                        exec_budget.saturating_sub(started.elapsed());
                     tokio::time::timeout(remaining, call).await
                 }
             }
@@ -661,9 +676,15 @@ impl Pool {
             }
             Err(_) => Some((504, "request timed out")),
         };
+        let effective_status = if direct_reply {
+            parse_reply_status(out).unwrap_or(host.status)
+        } else {
+            host.status
+        };
         if let Some(err) = stream_err
             && !host.streaming
-            && (failure.is_some() || (!direct_reply && host.status >= 500))
+            && (failure.is_some()
+                || matches!(effective_status, 400 | 500..=599))
         {
             let status = match err {
                 StreamBodyError::TooLarge => 413,
@@ -778,6 +799,7 @@ struct FramingHeaders {
     expect_continue: bool,
 }
 
+#[inline]
 fn parse_framing_headers(
     headers: &[u8],
 ) -> std::result::Result<FramingHeaders, u16> {
@@ -985,6 +1007,12 @@ async fn read_next_bytes(
     }
 }
 
+fn parse_reply_status(out: &[u8]) -> Option<u16> {
+    let rest = out.strip_prefix(b"HTTP/1.1 ")?;
+    let digits = rest.get(..3)?;
+    std::str::from_utf8(digits).ok()?.parse::<u16>().ok()
+}
+
 struct OwnedStreamRequest {
     method: Vec<u8>,
     target: Vec<u8>,
@@ -992,10 +1020,15 @@ struct OwnedStreamRequest {
     initial: Vec<u8>,
     mode: StreamBodyMode,
     expect_continue: bool,
+    read_deadline: tokio::time::Instant,
 }
 
 impl OwnedStreamRequest {
-    fn from_head(head: &StreamHead<'_>, initial: &[u8]) -> Self {
+    fn from_head(
+        head: &StreamHead<'_>,
+        initial: &[u8],
+        read_deadline: tokio::time::Instant,
+    ) -> Self {
         Self {
             method: head.method.to_vec(),
             target: head.target.to_vec(),
@@ -1003,6 +1036,7 @@ impl OwnedStreamRequest {
             initial: initial.to_vec(),
             mode: head.mode,
             expect_continue: head.expect_continue,
+            read_deadline,
         }
     }
 }
@@ -1014,6 +1048,11 @@ async fn serve_streaming_request(
     req: OwnedStreamRequest,
     out: &mut Vec<u8>,
 ) -> Option<(tokio::net::tcp::OwnedReadHalf, OwnedWriteHalf, Vec<u8>)> {
+    let Ok(_stream_slot) = pool.stream_slots.try_acquire() else {
+        pool.state.record_5xx();
+        let _ = simple(writer, out, 503, "streaming capacity reached").await;
+        return None;
+    };
     if req.expect_continue
         && writer
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -1030,7 +1069,7 @@ async fn serve_streaming_request(
         StreamBodyConfig {
             mode: req.mode,
             max_body: pool.options.max_body,
-            read_timeout: pool.options.read_timeout,
+            deadline: req.read_deadline,
             max_trailer_bytes: MAX_HEAD,
         },
         tx,
@@ -1045,7 +1084,11 @@ async fn serve_streaming_request(
     let next_writer = pool
         .serve_with_body(
             &view,
-            Some((RequestBodyStream::new(rx), notify)),
+            Some(StreamContext {
+                body: RequestBodyStream::new(rx),
+                notify,
+                read_deadline: req.read_deadline,
+            }),
             writer,
             out,
         )
@@ -1125,9 +1168,16 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
                 Parsed::Stream(head) => {
                     active_guard
                         .get_or_insert_with(|| pool.state.track_in_flight());
+                    let read_deadline = if started {
+                        deadline.at
+                    } else {
+                        tokio::time::Instant::now() + pool.options.read_timeout
+                    };
+                    started = false;
                     let owned = OwnedStreamRequest::from_head(
                         &head,
                         &buf[start + head.head_len..],
+                        read_deadline,
                     );
                     buf.clear();
                     start = 0;
@@ -1257,9 +1307,11 @@ fn worker(
             })
             .collect();
         let shutdown_timeout = options.shutdown_timeout;
+        let stream_limit = (options.instances_per_thread / 2).max(1);
         let pool = Rc::new(Pool {
             lanes,
             slots: Semaphore::new(options.instances_per_thread),
+            stream_slots: Semaphore::new(stream_limit),
             options,
             assets,
             client,

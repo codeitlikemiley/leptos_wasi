@@ -2,7 +2,6 @@
 //! custom Wasmtime host (`Transfer-Encoding: chunked` and `Content-Length > 64 KiB`).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::tcp::OwnedReadHalf;
@@ -26,7 +25,7 @@ pub(crate) enum StreamBodyMode {
 pub(crate) struct StreamBodyConfig {
     pub mode: StreamBodyMode,
     pub max_body: usize,
-    pub read_timeout: Duration,
+    pub deadline: Instant,
     pub max_trailer_bytes: usize,
 }
 
@@ -53,7 +52,7 @@ pub(crate) async fn read_stream_body(
     notify: Arc<Notify>,
 ) -> Option<(OwnedReadHalf, Vec<u8>)> {
     let _wake_on_drop = NotifyOnDrop(Arc::clone(&notify));
-    let deadline = Instant::now() + config.read_timeout;
+    let deadline = config.deadline;
     let outcome = match config.mode {
         StreamBodyMode::Fixed(total) => {
             read_fixed(&mut reader, &mut buf, total, deadline, &tx, &notify)
@@ -249,6 +248,7 @@ fn parse_chunk_size_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -288,7 +288,7 @@ mod tests {
             StreamBodyConfig {
                 mode: StreamBodyMode::Chunked,
                 max_body: 1024,
-                read_timeout: Duration::from_secs(2),
+                deadline: Instant::now() + Duration::from_secs(2),
                 max_trailer_bytes: 4096,
             },
             tx,
@@ -323,7 +323,7 @@ mod tests {
             StreamBodyConfig {
                 mode: StreamBodyMode::Chunked,
                 max_body: 6,
-                read_timeout: Duration::from_secs(2),
+                deadline: Instant::now() + Duration::from_secs(2),
                 max_trailer_bytes: 4096,
             },
             tx,
@@ -347,7 +347,7 @@ mod tests {
             StreamBodyConfig {
                 mode: StreamBodyMode::Chunked,
                 max_body: 1024,
-                read_timeout: Duration::from_secs(2),
+                deadline: Instant::now() + Duration::from_secs(2),
                 max_trailer_bytes: 4096,
             },
             tx,
@@ -376,7 +376,7 @@ mod tests {
             StreamBodyConfig {
                 mode: StreamBodyMode::Chunked,
                 max_body: 1024,
-                read_timeout: Duration::from_millis(60),
+                deadline: Instant::now() + Duration::from_millis(60),
                 max_trailer_bytes: 4096,
             },
             tx,
@@ -408,7 +408,7 @@ mod tests {
             StreamBodyConfig {
                 mode: StreamBodyMode::Fixed(expected.len()),
                 max_body: expected.len(),
-                read_timeout: Duration::from_secs(2),
+                deadline: Instant::now() + Duration::from_secs(2),
                 max_trailer_bytes: 4096,
             },
             tx,
