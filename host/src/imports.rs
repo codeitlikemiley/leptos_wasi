@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
 
@@ -58,6 +58,149 @@ impl Pending {
     }
 }
 
+/// Failure reported by the host-side streaming request-body reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamBodyError {
+    BadFraming,
+    TooLarge,
+    TimedOut,
+    Disconnected,
+}
+
+/// Host-side streaming request body fed by a per-connection reader task.
+pub(crate) struct RequestBodyStream {
+    rx: mpsc::Receiver<std::result::Result<Vec<u8>, StreamBodyError>>,
+    buf: Vec<u8>,
+    offset: usize,
+    closed: bool,
+    error: Option<StreamBodyError>,
+}
+
+enum StreamRead {
+    Bytes(Vec<u8>),
+    Closed,
+    Failed,
+}
+
+impl RequestBodyStream {
+    pub(crate) fn new(
+        rx: mpsc::Receiver<std::result::Result<Vec<u8>, StreamBodyError>>,
+    ) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            offset: 0,
+            closed: false,
+            error: None,
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<StreamBodyError> {
+        self.error
+    }
+
+    pub(crate) fn is_eof(&mut self) -> bool {
+        self.poll_try_fill();
+        self.closed && self.offset == self.buf.len() && self.error.is_none()
+    }
+
+    fn poll_try_fill(&mut self) {
+        if self.offset < self.buf.len() || self.closed || self.error.is_some() {
+            return;
+        }
+        self.buf.clear();
+        self.offset = 0;
+        loop {
+            match self.rx.try_recv() {
+                Ok(Ok(chunk)) if chunk.is_empty() => {}
+                Ok(Ok(chunk)) => {
+                    self.buf = chunk;
+                    return;
+                }
+                Ok(Err(err)) => {
+                    self.error = Some(err);
+                    self.closed = true;
+                    return;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    return;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    fn is_ready(&mut self) -> bool {
+        self.poll_try_fill();
+        self.offset < self.buf.len() || self.closed || self.error.is_some()
+    }
+
+    fn take_buffered(&mut self, max: usize) -> Option<Vec<u8>> {
+        if self.offset >= self.buf.len() {
+            return None;
+        }
+        let available = self.buf.len() - self.offset;
+        let take = available.min(max);
+        let out = if self.offset == 0 && take == self.buf.len() {
+            std::mem::take(&mut self.buf)
+        } else {
+            let slice = self.buf[self.offset..self.offset + take].to_vec();
+            self.offset += take;
+            if self.offset == self.buf.len() {
+                self.buf.clear();
+                self.offset = 0;
+            }
+            slice
+        };
+        Some(out)
+    }
+
+    fn read_nonblocking(&mut self, max: usize) -> StreamRead {
+        self.poll_try_fill();
+        if let Some(bytes) = self.take_buffered(max) {
+            return StreamRead::Bytes(bytes);
+        }
+        if self.error.is_some() {
+            StreamRead::Failed
+        } else if self.closed {
+            StreamRead::Closed
+        } else {
+            StreamRead::Bytes(Vec::new())
+        }
+    }
+
+    async fn read_blocking(&mut self, max: usize) -> StreamRead {
+        loop {
+            if let Some(bytes) = self.take_buffered(max) {
+                return StreamRead::Bytes(bytes);
+            }
+            if self.error.is_some() {
+                return StreamRead::Failed;
+            }
+            if self.closed {
+                return StreamRead::Closed;
+            }
+            match self.rx.recv().await {
+                Some(Ok(chunk)) if chunk.is_empty() => {}
+                Some(Ok(chunk)) => {
+                    self.buf = chunk;
+                    self.offset = 0;
+                }
+                Some(Err(err)) => {
+                    self.error = Some(err);
+                    self.closed = true;
+                    return StreamRead::Failed;
+                }
+                None => {
+                    self.closed = true;
+                    return StreamRead::Closed;
+                }
+            }
+        }
+    }
+}
+
 enum Resource {
     Fields,
     OutgoingRequest {
@@ -77,6 +220,8 @@ enum Resource {
     InputStream(Bytes),
     Timer(Instant),
     FutureReady(Arc<Pending>),
+    RequestBodyReady,
+    StreamError,
     AlwaysReady,
 }
 
@@ -133,6 +278,7 @@ pub(crate) struct Host {
     pub headers: Vec<u8>,
     pub body: Vec<u8>,
     pub body_read: bool,
+    pub body_stream: Option<RequestBodyStream>,
     pub responded: bool,
     pub status: u16,
     pub response_headers: Vec<u8>,
@@ -163,6 +309,7 @@ impl Host {
             headers: Vec::new(),
             body: Vec::new(),
             body_read: false,
+            body_stream: None,
             responded: false,
             status: 500,
             response_headers: Vec::new(),
@@ -223,9 +370,11 @@ pub(crate) fn reason(status: u16) -> &'static str {
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Content Too Large",
+        417 => "Expectation Failed",
         418 => "I'm a teapot",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -334,9 +483,45 @@ async fn read_result(
     Ok(())
 }
 
-async fn read(cx: &mut Cx<'_>, this: u32, max: u64, ret: u32) -> Result<()> {
+async fn write_stream_read(
+    cx: &mut Cx<'_>,
+    ret: u32,
+    outcome: StreamRead,
+) -> Result<()> {
+    match outcome {
+        StreamRead::Bytes(bytes) => read_result(cx, ret, Some(&bytes)).await,
+        StreamRead::Closed => read_result(cx, ret, None).await,
+        StreamRead::Failed => {
+            let err_handle = cx.data_mut().table.push(Resource::StreamError);
+            w8(cx, ret, 1)?;
+            w8(cx, ret + 4, 0)?; // stream-error::last-operation-failed
+            w32(cx, ret + 8, err_handle)
+        }
+    }
+}
+
+enum ReadMode {
+    NonBlocking,
+    Blocking,
+}
+
+async fn read(
+    cx: &mut Cx<'_>,
+    this: u32,
+    max: u64,
+    ret: u32,
+    mode: ReadMode,
+) -> Result<()> {
     let max = usize::try_from(max).unwrap_or(usize::MAX).min(1 << 20);
     if this == REQUEST_BODY_STREAM {
+        if let Some(mut stream) = cx.data_mut().body_stream.take() {
+            let outcome = match mode {
+                ReadMode::Blocking => stream.read_blocking(max).await,
+                ReadMode::NonBlocking => stream.read_nonblocking(max),
+            };
+            cx.data_mut().body_stream = Some(stream);
+            return write_stream_read(cx, ret, outcome).await;
+        }
         if cx.data().body_read || cx.data().body.is_empty() {
             return read_result(cx, ret, None).await;
         }
@@ -544,23 +729,36 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
             }
         },
     )?;
-    for name in [
+    linker.func_wrap_async(
+        STREAMS,
         "[method]input-stream.read",
+        |mut cx: Cx<'_>, (this, len, ret): (u32, u64, u32)| {
+            Box::new(async move {
+                read(&mut cx, this, len, ret, ReadMode::NonBlocking).await
+            })
+        },
+    )?;
+    linker.func_wrap_async(
+        STREAMS,
         "[method]input-stream.blocking-read",
-    ] {
-        linker.func_wrap_async(
-            STREAMS,
-            name,
-            |mut cx: Cx<'_>, (this, len, ret): (u32, u64, u32)| {
-                Box::new(async move { read(&mut cx, this, len, ret).await })
-            },
-        )?;
-    }
+        |mut cx: Cx<'_>, (this, len, ret): (u32, u64, u32)| {
+            Box::new(async move {
+                read(&mut cx, this, len, ret, ReadMode::Blocking).await
+            })
+        },
+    )?;
     linker.func_wrap(
         STREAMS,
         "[method]input-stream.subscribe",
-        |mut cx: Cx<'_>, _this: u32| -> u32 {
-            cx.data_mut().table.push(Resource::AlwaysReady)
+        |mut cx: Cx<'_>, this: u32| -> u32 {
+            let resource = if this == REQUEST_BODY_STREAM
+                && cx.data().body_stream.is_some()
+            {
+                Resource::RequestBodyReady
+            } else {
+                Resource::AlwaysReady
+            };
+            cx.data_mut().table.push(resource)
         },
     )?;
 
@@ -1078,6 +1276,9 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
     flush_streamed(cx).await?;
     let notify = Arc::clone(&cx.data().notify);
     loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let now = Instant::now();
         let mut deadline: Option<Instant> = None;
         let mut ready = Vec::new();
@@ -1090,6 +1291,11 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
                     at <= now
                 }
                 Some(Resource::FutureReady(pending)) => pending.is_done(),
+                Some(Resource::RequestBodyReady) => cx
+                    .data_mut()
+                    .body_stream
+                    .as_mut()
+                    .is_none_or(RequestBodyStream::is_ready),
                 _ => true,
             };
             if is_ready {
@@ -1110,10 +1316,10 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
             Some(deadline) => {
                 tokio::select! {
                     () = tokio::time::sleep_until(deadline) => {}
-                    () = notify.notified() => {}
+                    () = notified => {}
                 }
             }
-            None => notify.notified().await,
+            None => notified.await,
         }
     }
 }
