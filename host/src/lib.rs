@@ -984,7 +984,14 @@ impl Pool {
                 }
             }
             self.finish_observation(request, status, obs_start);
-            let _ = simple(writer, out, status, imports::reason(status)).await;
+            close_after_simple(
+                writer,
+                out,
+                status,
+                imports::reason(status),
+                self.options.read_timeout,
+            )
+            .await;
             return None;
         }
         if let Some((status, message)) = failure {
@@ -1021,9 +1028,22 @@ impl Pool {
         }
         writer.write_all(out).await.ok()?;
         if !body_eof {
+            writer.shutdown(self.options.read_timeout).await;
             return None;
         }
         Some(writer)
+    }
+}
+
+async fn close_after_simple(
+    writer: ConnWriter,
+    out: &mut Vec<u8>,
+    status: u16,
+    message: &str,
+    timeout: Duration,
+) {
+    if let Some(mut writer) = simple(writer, out, status, message).await {
+        writer.shutdown(timeout).await;
     }
 }
 
@@ -1042,7 +1062,12 @@ async fn simple(
         message.len()
     );
     writer.write_all(out).await.ok()?;
-    (status < 500 || status == 503 || status == 504).then_some(writer)
+    if status < 500 || status == 503 || status == 504 {
+        Some(writer)
+    } else {
+        writer.shutdown(Duration::from_secs(2)).await;
+        None
+    }
 }
 
 struct Request<'a> {
@@ -1335,13 +1360,27 @@ async fn serve_streaming_request<R: AsyncRead + Unpin + 'static>(
         Err((status, msg)) => {
             pool.state.record_request();
             pool.state.record_status(status);
-            let _ = simple(writer, out, status, msg).await;
+            close_after_simple(
+                writer,
+                out,
+                status,
+                msg,
+                pool.options.read_timeout,
+            )
+            .await;
             return None;
         }
     };
     let Ok(_stream_slot) = tenant.stream_slots.try_acquire() else {
         pool.state.record_5xx();
-        let _ = simple(writer, out, 503, "streaming capacity reached").await;
+        close_after_simple(
+            writer,
+            out,
+            503,
+            "streaming capacity reached",
+            pool.options.read_timeout,
+        )
+        .await;
         return None;
     };
     let _upload_guard = pool.state.track_streaming_upload();
@@ -1384,13 +1423,14 @@ async fn serve_streaming_request<R: AsyncRead + Unpin + 'static>(
             out,
         )
         .await;
-    let Some(next_writer) = next_writer else {
+    let Some(mut next_writer) = next_writer else {
         reader_task.abort();
         return None;
     };
     // `serve_with_body` only returns `Some` after observing body EOF, so the
     // reader task has already dropped `tx` and is finishing immediately.
     let Ok(Some((reader, leftover))) = reader_task.await else {
+        next_writer.shutdown(pool.options.read_timeout).await;
         return None;
     };
     Some((reader, next_writer, leftover))
