@@ -125,7 +125,7 @@ impl Assets {
         let has_compressed = file.br.is_some() || file.gz.is_some();
         let encoding = if has_compressed {
             let Some(encoding) = negotiate_encoding(headers, file) else {
-                not_acceptable(out);
+                not_acceptable(out, method);
                 return true;
             };
             encoding
@@ -265,13 +265,16 @@ fn simple(out: &mut Vec<u8>, status: u16, message: &str) {
     );
 }
 
-fn not_acceptable(out: &mut Vec<u8>) {
+fn not_acceptable(out: &mut Vec<u8>, method: &[u8]) {
     const MSG: &str = "Not acceptable";
     let _ = write!(
         out,
-        "HTTP/1.1 406 Not Acceptable\r\ncontent-type: text/plain; charset=utf-8\r\nvary: accept-encoding\r\ncontent-length: {}\r\n\r\n{MSG}",
+        "HTTP/1.1 406 Not Acceptable\r\ncontent-type: text/plain; charset=utf-8\r\nvary: accept-encoding\r\ncontent-length: {}\r\n\r\n",
         MSG.len()
     );
+    if method != b"HEAD" {
+        out.extend_from_slice(MSG.as_bytes());
+    }
 }
 
 fn header_values<'a>(
@@ -727,5 +730,25 @@ mod tests {
             refused_star.contains("vary: accept-encoding\r\n"),
             "{refused_star}"
         );
+        let refused_head = get(
+            &br_only_assets,
+            "HEAD",
+            "/pkg/only.js",
+            "Accept-Encoding: gzip, identity;q=0\r\n",
+        )
+        .unwrap();
+        assert!(
+            refused_head.starts_with("HTTP/1.1 406 Not Acceptable"),
+            "{refused_head}"
+        );
+        assert!(
+            refused_head.contains("vary: accept-encoding\r\n"),
+            "{refused_head}"
+        );
+        assert!(
+            refused_head.contains("content-length: 14\r\n"),
+            "{refused_head}"
+        );
+        assert!(refused_head.ends_with("\r\n\r\n"), "{refused_head}");
     }
 }
