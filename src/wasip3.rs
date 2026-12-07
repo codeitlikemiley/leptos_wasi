@@ -1460,6 +1460,7 @@ mod tests {
                 "/api/hello",
                 Arc::new(LazyWorkerHeaders::eager(headers.clone())),
                 AxumBody::empty(),
+                None,
                 || {},
             ));
         assert_eq!(reply.status, StatusCode::OK);
@@ -1474,6 +1475,7 @@ mod tests {
                 "/api/hello",
                 Arc::new(LazyWorkerHeaders::eager(headers)),
                 AxumBody::empty(),
+                None,
                 || {},
             ));
         assert_eq!(reply.status, StatusCode::FOUND);
