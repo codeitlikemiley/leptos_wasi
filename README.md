@@ -239,8 +239,8 @@ Then build and open the styled counter demo on the custom host:
 ```
 
 It serves `http://127.0.0.1:8090` by default; set `PORT` to change the port.
-The counter demo uses Tailwind through `cargo-leptos`; the smaller
-`examples/islands` fixture intentionally has no stylesheet.
+The counter, hydrate, and islands demos use Tailwind through `cargo-leptos`;
+`examples/cf-counter` uses a hand-written static stylesheet.
 
 **1. Write the app.** Add the adapter, and patch the router so routed pages
 render faster:

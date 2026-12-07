@@ -15,6 +15,8 @@ or Devin session to install these pinned tools, or install them manually:
   later, to extract the core module the custom host runs.
 - [`cargo-leptos`](https://github.com/leptos-rs/cargo-leptos) 0.3.13, only if
   the app has a browser build (hydration or islands).
+- [`tailwindcss`](https://github.com/tailwindlabs/tailwindcss) 4, only for
+  the styled examples and comparison app.
 - Wasmtime 50, only to run the component on `wasmtime serve`.
 
 ## 1. Create the crate

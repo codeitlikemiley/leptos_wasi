@@ -8,11 +8,12 @@ embedded and served from `/pkg`.
 
 ## Build
 
-Needs `cargo-leptos` 0.3.13 and `wasm-tools`.
+Needs `cargo-leptos` 0.3.13, `tailwindcss` 4, and `wasm-tools`.
 
 ```sh
-# 1. Browser build: target/site/pkg with islands.js, islands.wasm, the
-#    lazy chunks, __wasm_split_manifest.json and the split loader.
+# 1. Browser build: target/site/pkg with islands.js, islands.wasm,
+#    islands.css (Tailwind), the lazy chunks, __wasm_split_manifest.json
+#    and the split loader.
 cargo leptos build --release --split --frontend-only
 
 # 2. Server build: build.rs embeds target/site/pkg (LEAN_ISLANDS_PKG

@@ -8,10 +8,10 @@ and a `#[server]` counter. The browser build is embedded and served from
 
 ## Build
 
-Needs `cargo-leptos` 0.3.13.
+Needs `cargo-leptos` 0.3.13 and `tailwindcss` 4.
 
 ```sh
-cargo leptos build --release --frontend-only
+cargo leptos build --release --frontend-only  # writes hydrate.js/.wasm/.css
 cargo build --release --lib --target wasm32-wasip2 \
   --no-default-features --features ssr
 ```
