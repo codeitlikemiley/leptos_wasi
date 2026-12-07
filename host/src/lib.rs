@@ -56,6 +56,7 @@ use wasmtime::{
 const HANDLE: &str = "wasi:http/incoming-handler@0.2.12#handle";
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 const MAX_HEAD: usize = 64 * 1024;
+const MAX_CONCURRENT_TLS_HANDSHAKES_PER_WORKER: usize = 256;
 
 /// Source of a Wasm core module or AOT-precompiled `.cwasm` artifact.
 #[derive(Debug, Clone)]
@@ -1430,6 +1431,7 @@ async fn tls_connection(
     pool: Rc<Pool>,
     acceptor: TlsAcceptor,
     stream: TcpStream,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
     let handshake = tokio::select! {
@@ -1440,6 +1442,7 @@ async fn tls_connection(
         ) => result,
         () = pool.state.notified_shutdown() => return,
     };
+    drop(handshake_permit);
     let Ok(Ok(tls_stream)) = handshake else {
         return;
     };
@@ -1626,17 +1629,26 @@ fn worker(
             state: Arc::clone(&state),
             access_logger,
         });
+        let tls_handshake_slots = tls_acceptor.as_ref().map(|_| {
+            Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES_PER_WORKER))
+        });
         loop {
             tokio::select! {
                 biased;
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
-                    if let Some(acceptor) = &tls_acceptor {
-                        tokio::task::spawn_local(tls_connection(
-                            Rc::clone(&pool),
-                            acceptor.clone(),
-                            stream,
-                        ));
+                    if let (Some(acceptor), Some(slots)) =
+                        (&tls_acceptor, &tls_handshake_slots)
+                    {
+                        if let Ok(permit) = Arc::clone(slots).try_acquire_owned()
+                        {
+                            tokio::task::spawn_local(tls_connection(
+                                Rc::clone(&pool),
+                                acceptor.clone(),
+                                stream,
+                                permit,
+                            ));
+                        }
                     } else {
                         tokio::task::spawn_local(cleartext_connection(
                             Rc::clone(&pool),
