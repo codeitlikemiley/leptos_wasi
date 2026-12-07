@@ -28,8 +28,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use assets::Assets;
 use imports::{
-    Framing, Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, RequestBodyStream,
-    StreamBodyError, write_chunk,
+    BodyWaitTracker, Framing, Host, INCOMING_REQUEST, RESPONSE_OUTPARAM,
+    RequestBodyStream, StreamBodyError, write_chunk,
 };
 use k8s::RuntimeState;
 use mailbox::Mailbox;
@@ -410,7 +410,37 @@ struct Pool {
 struct StreamContext {
     body: RequestBodyStream,
     notify: Arc<Notify>,
-    read_deadline: tokio::time::Instant,
+}
+
+async fn await_guest_call<F, T>(
+    mut call: std::pin::Pin<&mut F>,
+    started: tokio::time::Instant,
+    timeout: Duration,
+    body_wait: Option<&BodyWaitTracker>,
+) -> std::result::Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(tracker) = body_wait else {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        return tokio::time::timeout(remaining, call).await.map_err(|_| ());
+    };
+    loop {
+        let exec_elapsed = started.elapsed().saturating_sub(tracker.waited());
+        let remaining = timeout.saturating_sub(exec_elapsed);
+        if remaining.is_zero() {
+            return Err(());
+        }
+        if let Ok(result) = tokio::time::timeout(remaining, call.as_mut()).await
+        {
+            return Ok(result);
+        }
+        if !tracker.is_waiting()
+            && started.elapsed().saturating_sub(tracker.waited()) >= timeout
+        {
+            return Err(());
+        }
+    }
 }
 
 impl Pool {
@@ -521,19 +551,26 @@ impl Pool {
             },
         };
         let is_streaming_req = stream.is_some();
+        let started = tokio::time::Instant::now();
+        let body_wait = is_streaming_req.then(|| {
+            Arc::new(BodyWaitTracker::new(
+                started,
+                self.options.timeout,
+                lane.epoch.then_some(EPOCH_TICK),
+            ))
+        });
         let host = guest.store.data_mut();
         host.method.clear();
         host.method.extend_from_slice(request.method);
         host.body_read = false;
-        let (prev_notify, read_deadline) = if let Some(ctx) = stream {
+        let prev_notify = if let Some(ctx) = stream {
             host.body_stream = Some(ctx.body);
-            (
-                Some(std::mem::replace(&mut host.notify, ctx.notify)),
-                Some(ctx.read_deadline),
-            )
+            host.body_wait.clone_from(&body_wait);
+            Some(std::mem::replace(&mut host.notify, ctx.notify))
         } else {
             host.body_stream = None;
-            (None, None)
+            host.body_wait = None;
+            None
         };
         host.responded = false;
         host.status = 500;
@@ -590,21 +627,15 @@ impl Pool {
             let next = simple(writer, out, 500, "guest trapped").await;
             return (!is_streaming_req).then_some(next).flatten();
         }
-        let exec_budget = match read_deadline {
-            Some(dl) => self.options.timeout.saturating_add(
-                dl.saturating_duration_since(tokio::time::Instant::now()),
-            ),
-            None => self.options.timeout,
-        };
-        let ticks =
-            u64::try_from(exec_budget.as_millis() / EPOCH_TICK.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1);
+        let ticks = u64::try_from(
+            self.options.timeout.as_millis() / EPOCH_TICK.as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
         if lane.epoch {
             guest.store.set_epoch_deadline(ticks);
         }
         let outcome = {
-            let started = tokio::time::Instant::now();
             let mut call = std::pin::pin!(guest.handle.call_async(
                 &mut guest.store,
                 (INCOMING_REQUEST, RESPONSE_OUTPARAM),
@@ -614,9 +645,13 @@ impl Pool {
             match std::future::Future::poll(call.as_mut(), &mut cx) {
                 std::task::Poll::Ready(result) => Ok(result),
                 std::task::Poll::Pending => {
-                    let remaining =
-                        exec_budget.saturating_sub(started.elapsed());
-                    tokio::time::timeout(remaining, call).await
+                    await_guest_call(
+                        call,
+                        started,
+                        self.options.timeout,
+                        body_wait.as_deref(),
+                    )
+                    .await
                 }
             }
         };
@@ -649,6 +684,7 @@ impl Pool {
             .as_mut()
             .is_none_or(RequestBodyStream::is_eof);
         host.body_stream = None;
+        host.body_wait = None;
         if let Some(prev) = prev_notify {
             host.notify = prev;
         }
@@ -674,7 +710,7 @@ impl Pool {
                 eprintln!("guest trapped: {error:?}");
                 Some((500, "guest trapped"))
             }
-            Err(_) => Some((504, "request timed out")),
+            Err(()) => Some((504, "request timed out")),
         };
         let effective_status = if direct_reply {
             parse_reply_status(out).unwrap_or(host.status)
@@ -1087,7 +1123,6 @@ async fn serve_streaming_request(
             Some(StreamContext {
                 body: RequestBodyStream::new(rx),
                 notify,
-                read_deadline: req.read_deadline,
             }),
             writer,
             out,
@@ -1156,6 +1191,7 @@ async fn connection(pool: Rc<Pool>, stream: TcpStream) {
                     return;
                 }
                 Parsed::Ready(request, used) => {
+                    started = false;
                     active_guard
                         .get_or_insert_with(|| pool.state.track_in_flight());
                     let Some(current) = writer.take() else { return };
@@ -1919,5 +1955,47 @@ mod tests {
         ));
         assert_eq!(status(b"GARBAGE\r\n\r\n"), Some(400));
         assert_eq!(status(&vec![b'a'; MAX_HEAD + 1]), Some(431));
+        assert_eq!(
+            parse_reply_status(b"HTTP/1.1 400 Bad Request\r\n"),
+            Some(400)
+        );
+        assert_eq!(parse_reply_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(parse_reply_status(b"garbage"), None);
+    }
+
+    #[tokio::test]
+    async fn body_wait_excludes_upload_time_but_keeps_exec_timeout() {
+        let started = tokio::time::Instant::now();
+        let timeout = Duration::from_millis(60);
+        let tracker = BodyWaitTracker::new(started, timeout, Some(EPOCH_TICK));
+
+        // Waiting on request-body data does not expire the execution timeout.
+        let body_wait_fut = async {
+            let _guard = tracker.enter();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            42u32
+        };
+        let mut pinned = std::pin::pin!(body_wait_fut);
+        let result =
+            await_guest_call(pinned.as_mut(), started, timeout, Some(&tracker))
+                .await;
+        assert_eq!(result, Ok(42));
+        assert!(tracker.waited() >= Duration::from_millis(100));
+
+        // A guest that never waits on the body still times out at `timeout`.
+        let started2 = tokio::time::Instant::now();
+        let tracker2 =
+            BodyWaitTracker::new(started2, timeout, Some(EPOCH_TICK));
+        let non_body_fut = tokio::time::sleep(Duration::from_millis(250));
+        let mut pinned2 = std::pin::pin!(non_body_fut);
+        let result2 = await_guest_call(
+            pinned2.as_mut(),
+            started2,
+            timeout,
+            Some(&tracker2),
+        )
+        .await;
+        assert!(result2.is_err());
+        assert!(started2.elapsed() < Duration::from_millis(200));
     }
 }

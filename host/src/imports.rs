@@ -7,15 +7,18 @@
 //! live in [`Table`].
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
-use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
+use wasmtime::{
+    AsContextMut, Caller, Linker, Memory, Result, StoreLimits, TypedFunc,
+};
 
 const HTTP: &str = "wasi:http/types@0.2.12";
 const STREAMS: &str = "wasi:io/streams@0.2.12";
@@ -263,6 +266,86 @@ impl Table {
     }
 }
 
+/// Tracks time a streamed request's guest spends suspended waiting for
+/// request-body bytes so upload time is excluded from the guest execution
+/// timeout without letting CPU-bound guests overrun their execution budget.
+pub(crate) struct BodyWaitTracker {
+    origin: Instant,
+    exec_timeout: Duration,
+    epoch_tick: Option<Duration>,
+    total_ns: AtomicU64,
+    /// `elapsed_ns + 1` while currently awaiting request-body bytes, or `0`.
+    waiting_since_ns: AtomicU64,
+}
+
+impl BodyWaitTracker {
+    pub(crate) fn new(
+        origin: Instant,
+        exec_timeout: Duration,
+        epoch_tick: Option<Duration>,
+    ) -> Self {
+        Self {
+            origin,
+            exec_timeout,
+            epoch_tick,
+            total_ns: AtomicU64::new(0),
+            waiting_since_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn enter(&self) -> BodyWaitGuard<'_> {
+        let start = self.elapsed_ns();
+        self.waiting_since_ns
+            .store(start.saturating_add(1), Ordering::Release);
+        BodyWaitGuard {
+            tracker: self,
+            start_ns: start,
+        }
+    }
+
+    pub(crate) fn waited(&self) -> Duration {
+        let total = self.total_ns.load(Ordering::Acquire);
+        let since = self.waiting_since_ns.load(Ordering::Acquire);
+        let extra = if since == 0 {
+            0
+        } else {
+            self.elapsed_ns().saturating_sub(since - 1)
+        };
+        Duration::from_nanos(total.saturating_add(extra))
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting_since_ns.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn remaining_epoch_ticks(&self) -> Option<u64> {
+        let tick = self.epoch_tick?;
+        let exec_elapsed = self.origin.elapsed().saturating_sub(self.waited());
+        let remaining = self.exec_timeout.saturating_sub(exec_elapsed);
+        let ticks = u64::try_from(remaining.as_millis() / tick.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        Some(ticks)
+    }
+}
+
+pub(crate) struct BodyWaitGuard<'a> {
+    tracker: &'a BodyWaitTracker,
+    start_ns: u64,
+}
+
+impl Drop for BodyWaitGuard<'_> {
+    fn drop(&mut self) {
+        let delta = self.tracker.elapsed_ns().saturating_sub(self.start_ns);
+        self.tracker.total_ns.fetch_add(delta, Ordering::AcqRel);
+        self.tracker.waiting_since_ns.store(0, Ordering::Release);
+    }
+}
+
 pub(crate) struct Host {
     pub memory: Option<Memory>,
     pub realloc: Option<TypedFunc<(u32, u32, u32, u32), u32>>,
@@ -279,6 +362,7 @@ pub(crate) struct Host {
     pub body: Vec<u8>,
     pub body_read: bool,
     pub body_stream: Option<RequestBodyStream>,
+    pub body_wait: Option<Arc<BodyWaitTracker>>,
     pub responded: bool,
     pub status: u16,
     pub response_headers: Vec<u8>,
@@ -310,6 +394,7 @@ impl Host {
             body: Vec::new(),
             body_read: false,
             body_stream: None,
+            body_wait: None,
             responded: false,
             status: 500,
             response_headers: Vec::new(),
@@ -515,11 +600,22 @@ async fn read(
     let max = usize::try_from(max).unwrap_or(usize::MAX).min(1 << 20);
     if this == REQUEST_BODY_STREAM {
         if let Some(mut stream) = cx.data_mut().body_stream.take() {
+            let tracker = cx.data().body_wait.clone();
             let outcome = match mode {
-                ReadMode::Blocking => stream.read_blocking(max).await,
+                ReadMode::Blocking => {
+                    let _guard = tracker.as_deref().map(BodyWaitTracker::enter);
+                    stream.read_blocking(max).await
+                }
                 ReadMode::NonBlocking => stream.read_nonblocking(max),
             };
             cx.data_mut().body_stream = Some(stream);
+            if matches!(mode, ReadMode::Blocking)
+                && let Some(ticks) = tracker
+                    .as_deref()
+                    .and_then(BodyWaitTracker::remaining_epoch_ticks)
+            {
+                cx.as_context_mut().set_epoch_deadline(ticks);
+            }
             return write_stream_read(cx, ret, outcome).await;
         }
         if cx.data().body_read || cx.data().body.is_empty() {
@@ -1281,6 +1377,7 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
         notified.as_mut().enable();
         let now = Instant::now();
         let mut deadline: Option<Instant> = None;
+        let mut waiting_on_body = false;
         let mut ready = Vec::new();
         for (index, handle) in (0u32..).zip(&handles) {
             let is_ready = match cx.data_mut().table.get_mut(*handle) {
@@ -1291,11 +1388,17 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
                     at <= now
                 }
                 Some(Resource::FutureReady(pending)) => pending.is_done(),
-                Some(Resource::RequestBodyReady) => cx
-                    .data_mut()
-                    .body_stream
-                    .as_mut()
-                    .is_none_or(RequestBodyStream::is_ready),
+                Some(Resource::RequestBodyReady) => {
+                    let ready_now = cx
+                        .data_mut()
+                        .body_stream
+                        .as_mut()
+                        .is_none_or(RequestBodyStream::is_ready);
+                    if !ready_now {
+                        waiting_on_body = true;
+                    }
+                    ready_now
+                }
                 _ => true,
             };
             if is_ready {
@@ -1312,14 +1415,26 @@ async fn poll(cx: &mut Cx<'_>, list: u32, len: u32, ret: u32) -> Result<()> {
             w32(cx, ret + 4, count)?;
             return Ok(());
         }
-        match deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
-                    () = notified => {}
+        let tracker = waiting_on_body
+            .then(|| cx.data().body_wait.clone())
+            .flatten();
+        {
+            let _guard = tracker.as_deref().map(BodyWaitTracker::enter);
+            match deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {}
+                        () = notified => {}
+                    }
                 }
+                None => notified.await,
             }
-            None => notified.await,
+        }
+        if let Some(ticks) = tracker
+            .as_deref()
+            .and_then(BodyWaitTracker::remaining_epoch_ticks)
+        {
+            cx.as_context_mut().set_epoch_deadline(ticks);
         }
     }
 }
