@@ -52,6 +52,10 @@ const MAX_OUTBOUND_RESPONSE_BODY: usize = 32 * 1024 * 1024;
 const MAX_FIELDS_BYTES: usize = 64 * 1024;
 /// Maximum number of header entries in a single guest `Fields` resource.
 const MAX_FIELDS_ENTRIES: usize = 256;
+/// Maximum aggregate bytes across all live `Fields` resources in one instance (256 KiB).
+const MAX_TOTAL_FIELDS_BYTES: usize = 256 * 1024;
+/// Maximum number of simultaneously live `Fields` resources in one instance.
+const MAX_LIVE_FIELDS: usize = 64;
 /// Default outbound HTTP request timeout when guest `request-options` omits one.
 const DEFAULT_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard cap on guest-requested outbound HTTP timeout.
@@ -330,10 +334,19 @@ enum Resource {
     AlwaysReady,
 }
 
+fn pairs_bytes(pairs: &HeaderPairs) -> usize {
+    pairs
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum()
+}
+
 #[derive(Default)]
 pub(crate) struct Table {
     slots: Vec<Option<Resource>>,
     free: Vec<usize>,
+    fields_bytes: usize,
+    live_fields: usize,
 }
 
 impl Table {
@@ -348,6 +361,18 @@ impl Table {
         TABLE_BASE + u32::try_from(index).expect("fewer than 2^32 resources")
     }
 
+    fn push_fields(&mut self, pairs: HeaderPairs) -> Result<u32> {
+        let bytes = pairs_bytes(&pairs);
+        if self.live_fields >= MAX_LIVE_FIELDS
+            || self.fields_bytes.saturating_add(bytes) > MAX_TOTAL_FIELDS_BYTES
+        {
+            wasmtime::bail!("guest header allocation exceeded instance limit");
+        }
+        self.live_fields += 1;
+        self.fields_bytes = self.fields_bytes.saturating_add(bytes);
+        Ok(self.push(Resource::Fields(pairs)))
+    }
+
     fn get_mut(&mut self, handle: u32) -> Option<&mut Resource> {
         let index = addr(handle.checked_sub(TABLE_BASE)?);
         self.slots.get_mut(index)?.as_mut()
@@ -356,6 +381,11 @@ impl Table {
     fn remove(&mut self, handle: u32) -> Option<Resource> {
         let index = addr(handle.checked_sub(TABLE_BASE)?);
         let resource = self.slots.get_mut(index)?.take();
+        if let Some(Resource::Fields(ref pairs)) = resource {
+            self.live_fields = self.live_fields.saturating_sub(1);
+            self.fields_bytes =
+                self.fields_bytes.saturating_sub(pairs_bytes(pairs));
+        }
         if resource.is_some() {
             self.free.push(index);
         }
@@ -365,6 +395,8 @@ impl Table {
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.free.clear();
+        self.fields_bytes = 0;
+        self.live_fields = 0;
     }
 }
 
@@ -862,19 +894,22 @@ async fn execute_outbound(
         builder = builder.body(body_bytes);
     }
     let remaining = overall_deadline.saturating_duration_since(Instant::now());
-    let head_timeout = match (spec.connect_timeout, spec.first_byte_timeout) {
-        (Some(c), Some(f)) => c.saturating_add(f),
-        (Some(c), None) => c,
-        (None, Some(f)) => f,
-        (None, None) => DEFAULT_OUTBOUND_TIMEOUT,
-    }
-    .min(remaining);
-    let mut response =
-        match tokio::time::timeout(head_timeout, builder.send()).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(error)) => return Err(error_code(&error)),
-            Err(_) => return Err(ERROR_CONNECTION_TIMEOUT),
-        };
+    let first_byte_budget = spec
+        .first_byte_timeout
+        .unwrap_or(DEFAULT_OUTBOUND_TIMEOUT)
+        .min(MAX_OUTBOUND_TIMEOUT)
+        .min(remaining);
+    let first_byte_deadline = Instant::now() + first_byte_budget;
+    let mut response = match tokio::time::timeout_at(
+        first_byte_deadline,
+        builder.send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(error)) => return Err(error_code(&error)),
+        Err(_) => return Err(ERROR_CONNECTION_TIMEOUT),
+    };
     let status = response.status().as_u16();
     let headers: HeaderPairs = response
         .headers()
@@ -890,14 +925,37 @@ async fn execute_outbound(
         .between_bytes_timeout
         .unwrap_or(DEFAULT_OUTBOUND_TIMEOUT)
         .min(MAX_OUTBOUND_TIMEOUT);
+    let body = read_outbound_body(
+        &mut response,
+        first_byte_deadline,
+        overall_deadline,
+        chunk_timeout,
+    )
+    .await?;
+    Ok((status, headers, Bytes::from(body)))
+}
+
+async fn read_outbound_body(
+    response: &mut reqwest::Response,
+    first_byte_deadline: Instant,
+    overall_deadline: Instant,
+    chunk_timeout: Duration,
+) -> std::result::Result<Vec<u8>, u8> {
     let mut body = Vec::new();
+    let mut received_first_byte = false;
     loop {
-        let remaining =
-            overall_deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = overall_deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Err(ERROR_CONNECTION_TIMEOUT);
         }
-        let step_timeout = chunk_timeout.min(remaining);
+        let step_timeout = if received_first_byte {
+            chunk_timeout.min(remaining)
+        } else {
+            first_byte_deadline
+                .saturating_duration_since(now)
+                .min(remaining)
+        };
         let chunk =
             match tokio::time::timeout(step_timeout, response.chunk()).await {
                 Ok(Ok(chunk)) => chunk,
@@ -907,12 +965,15 @@ async fn execute_outbound(
         let Some(chunk) = chunk else {
             break;
         };
+        if !chunk.is_empty() {
+            received_first_byte = true;
+        }
         if body.len().saturating_add(chunk.len()) > MAX_OUTBOUND_RESPONSE_BODY {
             return Err(ERROR_INTERNAL);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok((status, headers, Bytes::from(body)))
+    Ok(body)
 }
 
 fn is_forbidden_outbound_header(name: &str) -> bool {
@@ -1108,9 +1169,10 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 }
                 values.push(slice(&mut cx, vptr, vlen)?.to_vec());
             }
-            if let Some(Resource::Fields(pairs)) =
-                cx.data_mut().table.get_mut(this)
-            {
+            let table = &mut cx.data_mut().table;
+            let total_before = table.fields_bytes;
+            if let Some(Resource::Fields(pairs)) = table.get_mut(this) {
+                let old_bytes = pairs_bytes(pairs);
                 let kept_count = pairs
                     .iter()
                     .filter(|(k, _)| !k.eq_ignore_ascii_case(&name))
@@ -1120,8 +1182,13 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     .filter(|(k, _)| !k.eq_ignore_ascii_case(&name))
                     .map(|(k, v)| k.len() + v.len())
                     .sum();
+                let new_bytes = kept_bytes.saturating_add(added_bytes);
+                let new_total = total_before
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
                 if kept_count + values.len() > MAX_FIELDS_ENTRIES
-                    || kept_bytes.saturating_add(added_bytes) > MAX_FIELDS_BYTES
+                    || new_bytes > MAX_FIELDS_BYTES
+                    || new_total > MAX_TOTAL_FIELDS_BYTES
                 {
                     w8(&mut cx, ret, 1)?;
                     return w8(&mut cx, ret + 1, 2);
@@ -1130,6 +1197,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 for val in values {
                     pairs.push((name.clone(), val));
                 }
+                table.fields_bytes = new_total;
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
@@ -1159,21 +1227,21 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 return w8(&mut cx, ret + 1, 2);
             }
             let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
-            if let Some(Resource::Fields(pairs)) =
-                cx.data_mut().table.get_mut(this)
-            {
-                let cur_bytes: usize =
-                    pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+            let table = &mut cx.data_mut().table;
+            let total_before = table.fields_bytes;
+            if let Some(Resource::Fields(pairs)) = table.get_mut(this) {
+                let cur_bytes = pairs_bytes(pairs);
+                let delta = name.len().saturating_add(val.len());
                 if pairs.len() >= MAX_FIELDS_ENTRIES
-                    || cur_bytes
-                        .saturating_add(name.len())
-                        .saturating_add(val.len())
-                        > MAX_FIELDS_BYTES
+                    || cur_bytes.saturating_add(delta) > MAX_FIELDS_BYTES
+                    || total_before.saturating_add(delta)
+                        > MAX_TOTAL_FIELDS_BYTES
                 {
                     w8(&mut cx, ret, 1)?;
                     return w8(&mut cx, ret + 1, 2);
                 }
                 pairs.push((name, val));
+                table.fields_bytes = total_before.saturating_add(delta);
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
@@ -1191,10 +1259,14 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
          ret: u32|
          -> Result<()> {
             let name = string(&mut cx, name_ptr, name_len)?;
-            if let Some(Resource::Fields(pairs)) =
-                cx.data_mut().table.get_mut(this)
-            {
+            let table = &mut cx.data_mut().table;
+            let total_before = table.fields_bytes;
+            if let Some(Resource::Fields(pairs)) = table.get_mut(this) {
+                let before = pairs_bytes(pairs);
                 pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+                let after = pairs_bytes(pairs);
+                table.fields_bytes =
+                    total_before.saturating_sub(before.saturating_sub(after));
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
@@ -1205,7 +1277,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(
         HTTP,
         "[method]fields.clone",
-        |mut cx: Cx<'_>, this: u32| -> u32 {
+        |mut cx: Cx<'_>, this: u32| -> Result<u32> {
             let pairs = if this == REQUEST_HEADERS {
                 parse_raw_headers(&cx.data().headers)
             } else {
@@ -1214,7 +1286,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     _ => Vec::new(),
                 }
             };
-            cx.data_mut().table.push(Resource::Fields(pairs))
+            cx.data_mut().table.push_fields(pairs)
         },
     )?;
     linker.func_wrap(
@@ -1311,7 +1383,10 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
                 pairs.push((name, val));
             }
-            let handle = cx.data_mut().table.push(Resource::Fields(pairs));
+            let Ok(handle) = cx.data_mut().table.push_fields(pairs) else {
+                w8(&mut cx, ret, 1)?;
+                return w8(&mut cx, ret + 4, 2); // size-exceeded
+            };
             ok_handle(&mut cx, ret, handle)
         },
     )?;
@@ -1499,9 +1574,13 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
             Box::new(async move { poll(&mut cx, list, len, ret).await })
         },
     )?;
-    linker.func_wrap(HTTP, "[constructor]fields", |mut cx: Cx<'_>| -> u32 {
-        cx.data_mut().table.push(Resource::Fields(Vec::new()))
-    })?;
+    linker.func_wrap(
+        HTTP,
+        "[constructor]fields",
+        |mut cx: Cx<'_>| -> Result<u32> {
+            cx.data_mut().table.push_fields(Vec::new())
+        },
+    )?;
     linker.func_wrap(
         HTTP,
         "[constructor]outgoing-request",
@@ -1564,14 +1643,14 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(
         HTTP,
         "[method]outgoing-request.headers",
-        |mut cx: Cx<'_>, this: u32| -> u32 {
+        |mut cx: Cx<'_>, this: u32| -> Result<u32> {
             let pairs = match cx.data_mut().table.get_mut(this) {
                 Some(Resource::OutgoingRequest { headers, .. }) => {
                     headers.clone()
                 }
                 _ => Vec::new(),
             };
-            cx.data_mut().table.push(Resource::Fields(pairs))
+            cx.data_mut().table.push_fields(pairs)
         },
     )?;
     linker.func_wrap(
@@ -1611,13 +1690,13 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(
         HTTP,
         "[method]request-options.set-connect-timeout",
-        |mut cx: Cx<'_>, this: u32, some: u32, nanos: u64| -> u32 {
-            set_request_timeout(
-                &mut cx,
-                this,
-                0,
-                (some != 0).then(|| Duration::from_nanos(nanos)),
-            )
+        |mut cx: Cx<'_>, this: u32, some: u32, _nanos: u64| -> u32 {
+            // The shared reqwest client cannot enforce per-request TCP connect
+            // timeouts; return WASI `Err(())` (unsupported) when set to `Some`.
+            if some != 0 {
+                return 1;
+            }
+            set_request_timeout(&mut cx, this, 0, None)
         },
     )?;
     linker.func_wrap(
@@ -1839,14 +1918,14 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(
         HTTP,
         "[method]incoming-response.headers",
-        |mut cx: Cx<'_>, this: u32| -> u32 {
+        |mut cx: Cx<'_>, this: u32| -> Result<u32> {
             let pairs = match cx.data_mut().table.get_mut(this) {
                 Some(Resource::IncomingResponse { headers, .. }) => {
                     headers.clone()
                 }
                 _ => Vec::new(),
             };
-            cx.data_mut().table.push(Resource::Fields(pairs))
+            cx.data_mut().table.push_fields(pairs)
         },
     )?;
     linker.func_wrap(
@@ -2480,5 +2559,61 @@ mod tests {
         server.await.expect("server join");
         assert_eq!(status, 200);
         assert_eq!(body.as_ref(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn outbound_http_applies_first_byte_timeout_through_first_chunk() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let _server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = vec![0_u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                // Send headers immediately, then stall > first_byte_timeout before first body byte.
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = socket.write_all(b"2\r\nok\r\n0\r\n\r\n").await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let spec = OutboundSpec {
+            method: "GET".to_owned(),
+            url: format!("http://{addr}/slow-first-byte"),
+            headers: Vec::new(),
+            body: OutboundBodyState::from_bytes(Vec::new()),
+            connect_timeout: None,
+            first_byte_timeout: Some(Duration::from_millis(80)),
+            between_bytes_timeout: Some(Duration::from_secs(5)),
+        };
+        let err = execute_outbound(&client, spec)
+            .await
+            .expect_err("slow first body chunk must hit first_byte_timeout");
+        assert_eq!(err, ERROR_CONNECTION_TIMEOUT);
+    }
+
+    #[test]
+    fn table_enforces_aggregate_fields_heap_limit() {
+        let mut table = Table::default();
+        let big_pair = vec![("x-pad".to_owned(), vec![b'a'; 60 * 1024])];
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(
+                table
+                    .push_fields(big_pair.clone())
+                    .expect("within 256 KiB cap"),
+            );
+        }
+        assert!(
+            table.push_fields(big_pair.clone()).is_err(),
+            "5th 60 KiB clone must exceed 256 KiB instance limit"
+        );
+        // Dropping one frees capacity.
+        let _ = table.remove(handles.pop().expect("handle"));
+        assert!(table.push_fields(big_pair).is_ok());
     }
 }

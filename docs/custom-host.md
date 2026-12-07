@@ -227,15 +227,20 @@ production apps need while keeping stateless request paths zero-overhead:
   `GET`/`HEAD`/`POST`/`PUT`/`DELETE`/`CONNECT`/`OPTIONS`/`TRACE`/`PATCH`
   methods, full `fields` operations (`entries`, `get`, `has`, `set`,
   `append`, `delete`, `clone`), request bodies (up to 16 MiB),
-  `request-options` timeouts (default 30 s, capped at 120 s), response body
-  caps (32 MiB), and preserved response headers.
+  `request-options` timeouts (`first-byte-timeout` and `between-bytes-timeout`;
+  default 30 s, capped at 120 s; `connect-timeout` returns WASI unsupported on
+  the shared client), response body caps (32 MiB), and preserved response
+  headers. Automatic HTTP redirects are disabled (`Policy::none()`, matching
+  standard WASI HTTP hosts) so 3xx responses return their status and `Location`
+  header directly to the guest without forwarding custom headers across origins.
 - **Opt-in dynamic response compression (`--compress` / `LEAN_HOST_COMPRESS`):**
   Off by default. When enabled, negotiates `Accept-Encoding` (`br` preferred
   over `gzip` on ties, respecting `q=0`) on buffered HTTP/1.1 and HTTP/2
   responses >= 1 KiB with compressible `Content-Type`s (`text/*`, JSON, JS,
-  XML, SVG, Wasm). Skips `HEAD`, `204`/`304`, already-encoded responses, and
-  incompressible payloads; adds `Content-Encoding` + `Vary: accept-encoding`,
-  updates `Content-Length`, and weakens strong `ETag`s.
+  XML, SVG, Wasm). Skips `HEAD`, `204`/`206`/`304`, already-encoded responses,
+  and incompressible payloads; adds `Vary: accept-encoding` on eligible
+  responses (including identity variants), emits `Content-Encoding`, updates
+  `Content-Length`, and weakens strong `ETag`s.
 - **State and databases:** `wasi:sockets` is intentionally not exposed. Use
   outbound HTTP against HTTP-native databases/caches (Turso/libSQL HTTP,
   Neon serverless HTTP, PostgREST, Upstash Redis/QStash, or an internal

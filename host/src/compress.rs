@@ -158,7 +158,10 @@ pub(crate) fn compress_bytes(
 /// Conditionally compresses a buffered response's `headers` and `body` in place.
 ///
 /// Works for both buffered HTTP/1.1 (`Host::response_headers` / `response_body`)
-/// and buffered HTTP/2 (`H2Reply::Buffered`).
+/// and buffered HTTP/2 (`H2Reply::Buffered`). When a response is eligible for
+/// compression, adds `vary: accept-encoding` even if the client does not accept
+/// a compressed encoding so downstream caches do not serve the identity variant
+/// to clients requesting `br` or `gzip`.
 #[cold]
 #[inline(never)]
 pub(crate) fn maybe_compress_parts(
@@ -177,9 +180,6 @@ pub(crate) fn maybe_compress_parts(
     {
         return false;
     }
-    let Some(encoding) = negotiate(request_headers) else {
-        return false;
-    };
     let (
         has_content_encoding,
         has_vary_accept_encoding,
@@ -189,6 +189,12 @@ pub(crate) fn maybe_compress_parts(
     if has_content_encoding || !compressible {
         return false;
     }
+    if !has_vary_accept_encoding {
+        response_headers.extend_from_slice(b"vary: accept-encoding\r\n");
+    }
+    let Some(encoding) = negotiate(request_headers) else {
+        return false;
+    };
     let Some(compressed) = compress_bytes(response_body, encoding) else {
         return false;
     };
@@ -201,9 +207,6 @@ pub(crate) fn maybe_compress_parts(
     response_headers.extend_from_slice(b"content-encoding: ");
     response_headers.extend_from_slice(encoding.header_value().as_bytes());
     response_headers.extend_from_slice(b"\r\n");
-    if !has_vary_accept_encoding {
-        response_headers.extend_from_slice(b"vary: accept-encoding\r\n");
-    }
     *response_body = compressed;
     true
 }
@@ -239,20 +242,22 @@ pub(crate) fn maybe_compress_http1_buffer(
         return false;
     }
     let raw_headers = &head[first_crlf + 2..];
-    let Some(encoding) = negotiate(request_headers) else {
-        return false;
-    };
     let (has_ce, has_vary_ae, compressible, has_strong_etag) =
         inspect_response_headers(raw_headers);
     if has_ce || !compressible {
         return false;
     }
-    let Some(compressed) = compress_bytes(body, encoding) else {
+    let encoding = negotiate(request_headers);
+    let compressed = encoding
+        .and_then(|enc| compress_bytes(body, enc).map(|buf| (enc, buf)))
+        .filter(|(_, buf)| buf.len() < body.len());
+    let Some((encoding, compressed)) = compressed else {
+        if !has_vary_ae {
+            let vary = b"\r\nvary: accept-encoding";
+            out.splice(sep..sep, vary.iter().copied());
+        }
         return false;
     };
-    if compressed.len() >= body.len() {
-        return false;
-    }
 
     let mut rebuilt = Vec::with_capacity(
         first_crlf + raw_headers.len() + 96 + compressed.len(),
@@ -498,5 +503,49 @@ mod tests {
             .read_to_end(&mut decoded)
             .expect("gunzip");
         assert_eq!(decoded, payload.as_bytes());
+    }
+
+    #[test]
+    fn adds_vary_on_eligible_identity_responses_and_skips_206() {
+        let payload = "Leptos SSR payload ".repeat(100);
+
+        // Eligible identity response in maybe_compress_parts gets Vary.
+        let mut h = b"content-type: text/html\r\n".to_vec();
+        let mut b = payload.as_bytes().to_vec();
+        assert!(!maybe_compress_parts(b"GET", b"", 200, &mut h, &mut b));
+        let h_str = std::str::from_utf8(&h).expect("utf8");
+        assert!(h_str.contains("vary: accept-encoding"));
+        assert!(!h_str.contains("content-encoding:"));
+
+        // Eligible identity response in maybe_compress_http1_buffer gets Vary.
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        )
+        .into_bytes();
+        assert!(!maybe_compress_http1_buffer(b"GET", b"", &mut wire));
+        let sep = wire.windows(4).position(|w| w == b"\r\n\r\n").expect("sep");
+        let head = std::str::from_utf8(&wire[..sep]).expect("utf8");
+        assert!(head.contains("vary: accept-encoding"));
+        assert!(!head.contains("content-encoding:"));
+
+        // 206 Partial Content is never compressed and does not get Vary.
+        let mut h206 =
+            b"content-type: text/html\r\ncontent-range: bytes 0-1899/5000\r\n"
+                .to_vec();
+        let mut b206 = payload.as_bytes().to_vec();
+        assert!(!maybe_compress_parts(
+            b"GET",
+            b"accept-encoding: br, gzip\r\n",
+            206,
+            &mut h206,
+            &mut b206,
+        ));
+        assert!(
+            !std::str::from_utf8(&h206)
+                .expect("utf8")
+                .contains("vary: accept-encoding")
+        );
     }
 }

@@ -62,7 +62,8 @@ pub async fn read_body(response: IncomingResponse) -> Result<Bytes, ErrorCode> {
     Ok(bytes.into())
 }
 
-/// `GET`s a URL and returns its status and body.
+/// `GET`s a URL and returns its status and body directly without following
+/// HTTP redirects (matching standard WASI HTTP behavior).
 ///
 /// # Errors
 /// `HttpRequestUriInvalid` for a URL the host cannot request, or the
