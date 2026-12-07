@@ -1358,8 +1358,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         |mut cx: Cx<'_>, list: u32, len: u32, ret: u32| -> Result<()> {
             let count = addr(len);
             if count > MAX_FIELDS_ENTRIES {
-                w8(&mut cx, ret, 1)?;
-                return w8(&mut cx, ret + 4, 2);
+                wasmtime::bail!("guest header entry count exceeded host limit");
             }
             let mut pairs = Vec::with_capacity(count);
             let mut total_bytes = 0_usize;
@@ -1373,8 +1372,9 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     .saturating_add(addr(name_len))
                     .saturating_add(addr(val_len));
                 if total_bytes > MAX_FIELDS_BYTES {
-                    w8(&mut cx, ret, 1)?;
-                    return w8(&mut cx, ret + 4, 2);
+                    wasmtime::bail!(
+                        "guest header allocation exceeded host limit"
+                    );
                 }
                 let name = string(&mut cx, name_ptr, name_len)?;
                 if !is_valid_header_name(&name) {
@@ -1384,10 +1384,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
                 pairs.push((name, val));
             }
-            let Ok(handle) = cx.data_mut().table.push_fields(pairs) else {
-                w8(&mut cx, ret, 1)?;
-                return w8(&mut cx, ret + 4, 2); // size-exceeded
-            };
+            let handle = cx.data_mut().table.push_fields(pairs)?;
             ok_handle(&mut cx, ret, handle)
         },
     )?;
