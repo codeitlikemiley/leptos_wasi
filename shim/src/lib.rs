@@ -112,7 +112,13 @@ pub fn options_from_oci(envs: &[String], args: &[String]) -> Result<Options> {
         None => Vec::new(),
     };
 
-    Options::parse_from_env_and_args(&base_envs, flag_args)
+    let options = Options::parse_from_env_and_args(&base_envs, flag_args)?;
+    if !options.tenants.is_empty() {
+        bail!(
+            "--tenant / LEAN_HOST_TENANTS is not allowed inside containerd-shim-lean; containerd shims only execute validated container Wasm modules"
+        );
+    }
+    Ok(options)
 }
 
 fn validate_wasm_file(path: &Path) -> Result<()> {
@@ -338,6 +344,31 @@ mod tests {
         .expect("epoch-path");
         validate_precompiled_options(&epoch_path)
             .expect_err("--epoch-path must be rejected for precompiled layer");
+    }
+
+    #[test]
+    fn options_from_oci_rejects_tenant_config() {
+        let env_err = options_from_oci(
+            &["LEAN_HOST_TENANTS=a.local=/evil.cwasm".to_owned()],
+            &["/core.wasm".to_owned()],
+        );
+        assert!(
+            env_err.is_err(),
+            "OCI env LEAN_HOST_TENANTS must be rejected by shim"
+        );
+
+        let arg_err = options_from_oci(
+            &[],
+            &[
+                "/core.wasm".to_owned(),
+                "--tenant".to_owned(),
+                "a.local=/evil.cwasm".to_owned(),
+            ],
+        );
+        assert!(
+            arg_err.is_err(),
+            "OCI arg --tenant must be rejected by shim"
+        );
     }
 
     fn dummy_descriptor() -> oci_spec::image::Descriptor {
