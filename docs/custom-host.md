@@ -216,7 +216,21 @@ production apps need while keeping stateless request paths zero-overhead:
   `aes-256-cbc-encrypt`/`decrypt` (PKCS#7, compatible with Laravel
   `EncryptCookies` + HMAC-SHA256). Enable the root crate's `crypto` feature
   for portable pure-Rust fallback (Spin, Workers, WASIX, `wasmtime serve`) or
-  `host-crypto` on `wasm32` to dispatch to `lean:crypto/v1`.
+  `host-crypto` on `wasm32` to dispatch to `lean:crypto/v1` (build core
+  modules directly with `RUSTFLAGS="-C link-arg=--skip-wit-component"` on
+  `wasm32-wasip2`).
+- **TLS SNI and zero-downtime certificate hot-reload:** In addition to a
+  default certificate (`--tls-cert` / `--tls-key`), multi-tenant specs accept
+  per-tenant `tls-cert=<path>,tls-key=<path>` pairs selected by normalized
+  TLS SNI hostname. Send `SIGHUP` (Unix) or configure `--tls-reload-secs` /
+  `LEAN_HOST_TLS_RELOAD_SECS` to atomically reload certificates from disk
+  (for cert-manager / Let's Encrypt Secret rotations) without dropping active
+  connections; invalid or mismatched files are rejected while keeping the last
+  known-good certificates active. Prometheus `/metrics` exports
+  `lean_host_requests_by_protocol_total{protocol="http1|https1|h2"}`,
+  `lean_host_compressed_responses_total{encoding="br|gzip"}`,
+  `lean_host_tls_cert_reloads_total{result="ok|error"}`, and
+  `lean_host_tls_cert_reload_timestamp_seconds`.
 - **Guest environment variables (`wasi:cli/environment`):** Isolated by
   default (`get-environment` returns 0 vars so host process secrets never
   leak). Pass variables explicitly via repeatable `--env KEY=VALUE`,

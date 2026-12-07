@@ -1983,13 +1983,16 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
             w64(&mut cx, ret + 8, hi)
         },
     )?;
-    linker.func_wrap_async(
-        "wasi:cli/environment@0.2.0",
-        "get-environment",
-        |mut cx: Cx<'_>, (ret,): (u32,)| {
-            Box::new(async move { write_environment(&mut cx, ret).await })
-        },
-    )?;
+    for module in ["wasi:cli/environment@0.2.0", "wasi:cli/environment@0.2.12"]
+    {
+        linker.func_wrap_async(
+            module,
+            "get-environment",
+            |mut cx: Cx<'_>, (ret,): (u32,)| {
+                Box::new(async move { write_environment(&mut cx, ret).await })
+            },
+        )?;
+    }
     // Backed by a lazily OS-seeded per-instance ChaCha20 CSPRNG so guests
     // generating session IDs, CSRF tokens, nonces, or IVs pay zero per-call
     // `getrandom(2)` syscalls and fill directly into cached Wasm memory.

@@ -49,6 +49,14 @@ pub enum MetricsMode {
     Enabled,
 }
 
+/// Transport protocol label for Prometheus protocol counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestProtocol {
+    Http1,
+    Https1,
+    H2,
+}
+
 /// Shared runtime health, graceful-shutdown state, and Prometheus metrics.
 #[derive(Debug)]
 pub struct RuntimeState {
@@ -58,6 +66,14 @@ pub struct RuntimeState {
     in_flight: AtomicUsize,
     streaming_uploads_active: AtomicUsize,
     requests_total: AtomicU64,
+    requests_http1: AtomicU64,
+    requests_https1: AtomicU64,
+    requests_h2: AtomicU64,
+    compressed_br: AtomicU64,
+    compressed_gzip: AtomicU64,
+    tls_reloads_ok: AtomicU64,
+    tls_reloads_err: AtomicU64,
+    tls_last_reload_ts: AtomicU64,
     responses_4xx: AtomicU64,
     responses_5xx: AtomicU64,
     access_logs_dropped: AtomicU64,
@@ -81,6 +97,14 @@ impl RuntimeState {
             in_flight: AtomicUsize::new(0),
             streaming_uploads_active: AtomicUsize::new(0),
             requests_total: AtomicU64::new(0),
+            requests_http1: AtomicU64::new(0),
+            requests_https1: AtomicU64::new(0),
+            requests_h2: AtomicU64::new(0),
+            compressed_br: AtomicU64::new(0),
+            compressed_gzip: AtomicU64::new(0),
+            tls_reloads_ok: AtomicU64::new(0),
+            tls_reloads_err: AtomicU64::new(0),
+            tls_last_reload_ts: AtomicU64::new(0),
             responses_4xx: AtomicU64::new(0),
             responses_5xx: AtomicU64::new(0),
             access_logs_dropped: AtomicU64::new(0),
@@ -197,11 +221,58 @@ impl RuntimeState {
         })
     }
 
-    /// Records one dispatched HTTP request when Prometheus metrics are enabled.
-    pub(crate) fn record_request(&self) {
-        if self.track_metrics {
-            self.requests_total.fetch_add(1, Ordering::Relaxed);
+    /// Records one dispatched HTTP request with its transport protocol when
+    /// Prometheus metrics are enabled.
+    pub(crate) fn record_request_protocol(&self, protocol: RequestProtocol) {
+        if !self.track_metrics {
+            return;
         }
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        match protocol {
+            RequestProtocol::Http1 => {
+                self.requests_http1.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestProtocol::Https1 => {
+                self.requests_https1.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestProtocol::H2 => {
+                self.requests_h2.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records one dynamically compressed response (`br` or `gzip`) when
+    /// Prometheus metrics are enabled.
+    pub(crate) fn record_compression(
+        &self,
+        encoding: crate::compress::Encoding,
+    ) {
+        if !self.track_metrics {
+            return;
+        }
+        match encoding {
+            crate::compress::Encoding::Brotli => {
+                self.compressed_br.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::compress::Encoding::Gzip => {
+                self.compressed_gzip.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records a successful TLS certificate reload and updates the last reload
+    /// Unix timestamp.
+    pub(crate) fn record_tls_reload_ok(&self) {
+        self.tls_reloads_ok.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.tls_last_reload_ts.store(ts, Ordering::Relaxed);
+    }
+
+    /// Records a failed TLS certificate reload attempt.
+    pub(crate) fn record_tls_reload_error(&self) {
+        self.tls_reloads_err.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a 4xx or 5xx response status when Prometheus metrics are enabled.
@@ -255,10 +326,18 @@ impl RuntimeState {
         let streaming_uploads =
             self.streaming_uploads_active.load(Ordering::Relaxed);
         let requests = self.requests_total.load(Ordering::Relaxed);
+        let plain_h1 = self.requests_http1.load(Ordering::Relaxed);
+        let tls_h1 = self.requests_https1.load(Ordering::Relaxed);
+        let tls_h2 = self.requests_h2.load(Ordering::Relaxed);
+        let comp_br = self.compressed_br.load(Ordering::Relaxed);
+        let comp_gzip = self.compressed_gzip.load(Ordering::Relaxed);
+        let tls_ok = self.tls_reloads_ok.load(Ordering::Relaxed);
+        let tls_err = self.tls_reloads_err.load(Ordering::Relaxed);
+        let tls_ts = self.tls_last_reload_ts.load(Ordering::Relaxed);
         let errors_4xx = self.responses_4xx.load(Ordering::Relaxed);
         let errors_5xx = self.responses_5xx.load(Ordering::Relaxed);
         let logs_dropped = self.access_logs_dropped.load(Ordering::Relaxed);
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(2048);
         let _ = writeln!(
             out,
             "# HELP lean_host_ready Whether the host is ready to serve traffic (1 = ready, 0 = not ready).\n\
@@ -276,6 +355,22 @@ impl RuntimeState {
              # HELP lean_host_requests_total Total HTTP requests handled since startup.\n\
              # TYPE lean_host_requests_total counter\n\
              lean_host_requests_total {requests}\n\
+             # HELP lean_host_requests_by_protocol_total Total HTTP requests handled by transport protocol.\n\
+             # TYPE lean_host_requests_by_protocol_total counter\n\
+             lean_host_requests_by_protocol_total{{protocol=\"http1\"}} {plain_h1}\n\
+             lean_host_requests_by_protocol_total{{protocol=\"https1\"}} {tls_h1}\n\
+             lean_host_requests_by_protocol_total{{protocol=\"h2\"}} {tls_h2}\n\
+             # HELP lean_host_compressed_responses_total Total responses dynamically compressed by encoding.\n\
+             # TYPE lean_host_compressed_responses_total counter\n\
+             lean_host_compressed_responses_total{{encoding=\"br\"}} {comp_br}\n\
+             lean_host_compressed_responses_total{{encoding=\"gzip\"}} {comp_gzip}\n\
+             # HELP lean_host_tls_cert_reloads_total Total TLS certificate hot-reload attempts by result.\n\
+             # TYPE lean_host_tls_cert_reloads_total counter\n\
+             lean_host_tls_cert_reloads_total{{result=\"ok\"}} {tls_ok}\n\
+             lean_host_tls_cert_reloads_total{{result=\"error\"}} {tls_err}\n\
+             # HELP lean_host_tls_cert_reload_timestamp_seconds Unix timestamp of the last successful TLS certificate reload.\n\
+             # TYPE lean_host_tls_cert_reload_timestamp_seconds gauge\n\
+             lean_host_tls_cert_reload_timestamp_seconds {tls_ts}\n\
              # HELP lean_host_responses_4xx_total Total 4xx responses returned by the host.\n\
              # TYPE lean_host_responses_4xx_total counter\n\
              lean_host_responses_4xx_total {errors_4xx}\n\
@@ -856,12 +951,34 @@ mod tests {
 
         let guard = state.track_in_flight();
         let upload_guard = state.track_streaming_upload();
-        state.record_request();
+        state.record_request_protocol(RequestProtocol::H2);
+        state.record_compression(crate::compress::Encoding::Brotli);
+        state.record_tls_reload_ok();
+        state.record_tls_reload_error();
         state.record_status(404);
         state.record_5xx();
         state.record_duration(Duration::from_micros(750));
         state.record_duration(Duration::from_millis(12));
         let text = state.render_prometheus();
+        assert!(
+            text.contains(
+                "lean_host_requests_by_protocol_total{protocol=\"h2\"} 1"
+            ),
+            "missing h2 protocol counter: {text}"
+        );
+        assert!(
+            text.contains(
+                "lean_host_compressed_responses_total{encoding=\"br\"} 1"
+            ),
+            "missing br compression counter: {text}"
+        );
+        assert!(
+            text.contains("lean_host_tls_cert_reloads_total{result=\"ok\"} 1")
+                && text.contains(
+                    "lean_host_tls_cert_reloads_total{result=\"error\"} 1"
+                ),
+            "missing tls reload counters: {text}"
+        );
         assert!(
             text.contains("lean_host_ready 1"),
             "missing ready gauge: {text}"

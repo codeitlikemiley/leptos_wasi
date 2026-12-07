@@ -6,11 +6,16 @@
 //! `http/1.1`, running HTTP/2 via [`ConnWriter::H2`] or falling back to the
 //! HTTP/1.1 connection loop over [`ConnWriter::Tls`].
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncWriteExt, WriteHalf};
@@ -34,6 +39,14 @@ pub(crate) enum ConnWriter {
 impl ConnWriter {
     pub(crate) const fn is_h2(&self) -> bool {
         matches!(self, Self::H2(_))
+    }
+
+    pub(crate) const fn protocol(&self) -> crate::k8s::RequestProtocol {
+        match self {
+            Self::Tcp(_) => crate::k8s::RequestProtocol::Http1,
+            Self::Tls(_) => crate::k8s::RequestProtocol::Https1,
+            Self::H2(_) => crate::k8s::RequestProtocol::H2,
+        }
     }
 
     /// Writes all of `buf` to the underlying transport.
@@ -117,71 +130,304 @@ impl ConnWriter {
     }
 }
 
-/// Loads a PEM certificate chain and private key from disk and constructs a
-/// [`TlsAcceptor`] configured for HTTP/2 with HTTP/1.1 fallback (ALPN `h2`,
-/// `http/1.1`).
-pub(crate) fn load_acceptor(
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<TlsAcceptor> {
+/// Disk paths for one PEM certificate chain and private key pair.
+#[derive(Debug, Clone)]
+pub(crate) struct CertSource {
+    pub(crate) cert_path: PathBuf,
+    pub(crate) key_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn load_certified_key(
+    source: &CertSource,
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
     let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(cert_path)
+        CertificateDer::pem_file_iter(&source.cert_path)
             .with_context(|| {
                 format!(
                     "failed to open TLS certificate {}",
-                    cert_path.display()
+                    source.cert_path.display()
                 )
             })?
             .collect::<std::result::Result<Vec<_>, _>>()
             .with_context(|| {
                 format!(
                     "failed to parse TLS certificate {}",
-                    cert_path.display()
+                    source.cert_path.display()
                 )
             })?;
     if certs.is_empty() {
         bail!(
             "TLS certificate file {} contained no certificates",
-            cert_path.display()
+            source.cert_path.display()
         );
     }
 
-    let key = PrivateKeyDer::from_pem_file(key_path).with_context(|| {
-        format!("failed to load TLS private key {}", key_path.display())
-    })?;
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("failed to configure TLS protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .with_context(|| {
+    let key =
+        PrivateKeyDer::from_pem_file(&source.key_path).with_context(|| {
             format!(
-                "TLS certificate {} and private key {} do not match or are invalid",
-                cert_path.display(),
-                key_path.display()
+                "failed to load TLS private key {}",
+                source.key_path.display()
             )
         })?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    let ck = CertifiedKey::from_der(certs, key, provider).with_context(|| {
+        format!(
+            "TLS certificate {} and private key {} do not match or are invalid",
+            source.cert_path.display(),
+            source.key_path.display()
+        )
+    })?;
+    ck.keys_match().with_context(|| {
+        format!(
+            "TLS certificate {} and private key {} do not match",
+            source.cert_path.display(),
+            source.key_path.display()
+        )
+    })?;
+    Ok(Arc::new(ck))
 }
 
-/// Builds an optional [`TlsAcceptor`] from `(tls_cert, tls_key)`.
-pub(crate) fn from_paths(
+#[derive(Debug)]
+struct CertStore {
+    default: Option<Arc<CertifiedKey>>,
+    sni: HashMap<String, Arc<CertifiedKey>>,
+    fingerprint: Vec<Option<FileStamp>>,
+}
+
+/// Dynamic TLS certificate resolver supporting per-tenant SNI selection and
+/// atomic zero-downtime hot-reload from disk.
+#[derive(Debug)]
+pub(crate) struct DynamicCertResolver {
+    provider: Arc<CryptoProvider>,
+    default_source: Option<CertSource>,
+    sni_sources: Vec<(String, CertSource)>,
+    store: RwLock<CertStore>,
+}
+
+impl DynamicCertResolver {
+    fn new(
+        provider: Arc<CryptoProvider>,
+        default_source: Option<CertSource>,
+        sni_sources: Vec<(String, CertSource)>,
+    ) -> Result<Self> {
+        let initial =
+            Self::load_store(&provider, default_source.as_ref(), &sni_sources)?;
+        Ok(Self {
+            provider,
+            default_source,
+            sni_sources,
+            store: RwLock::new(initial),
+        })
+    }
+
+    fn collect_fingerprint(
+        default_source: Option<&CertSource>,
+        sni_sources: &[(String, CertSource)],
+    ) -> Vec<Option<FileStamp>> {
+        let mut out = Vec::with_capacity((1 + sni_sources.len()) * 2);
+        if let Some(src) = default_source {
+            out.push(file_stamp(&src.cert_path));
+            out.push(file_stamp(&src.key_path));
+        }
+        for (_, src) in sni_sources {
+            out.push(file_stamp(&src.cert_path));
+            out.push(file_stamp(&src.key_path));
+        }
+        out
+    }
+
+    fn load_store(
+        provider: &CryptoProvider,
+        default_source: Option<&CertSource>,
+        sni_sources: &[(String, CertSource)],
+    ) -> Result<CertStore> {
+        let fingerprint =
+            Self::collect_fingerprint(default_source, sni_sources);
+        let default = match default_source {
+            Some(src) => Some(load_certified_key(src, provider)?),
+            None => None,
+        };
+        let mut sni = HashMap::with_capacity(sni_sources.len());
+        for (host, src) in sni_sources {
+            let ck = load_certified_key(src, provider)?;
+            sni.insert(host.clone(), ck);
+        }
+        Ok(CertStore {
+            default,
+            sni,
+            fingerprint,
+        })
+    }
+
+    /// Atomically reloads all configured certificate/key pairs from disk.
+    ///
+    /// If any file fails to read, parse, or validate, the previous known-good
+    /// certificates remain active and an error is returned.
+    pub(crate) fn reload(&self) -> Result<()> {
+        let next = Self::load_store(
+            &self.provider,
+            self.default_source.as_ref(),
+            &self.sni_sources,
+        )?;
+        let mut guard = self
+            .store
+            .write()
+            .map_err(|_| anyhow::anyhow!("TLS cert store lock poisoned"))?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// Checks file metadata fingerprints and reloads only when at least one
+    /// certificate or key file changed on disk.
+    pub(crate) fn reload_if_changed(&self) -> Option<Result<()>> {
+        let current = Self::collect_fingerprint(
+            self.default_source.as_ref(),
+            &self.sni_sources,
+        );
+        let unchanged = self
+            .store
+            .read()
+            .is_ok_and(|guard| guard.fingerprint == current);
+        if unchanged {
+            return None;
+        }
+        Some(self.reload())
+    }
+
+    #[cfg(test)]
+    fn resolve_for_host(
+        &self,
+        host: Option<&str>,
+    ) -> Option<Arc<CertifiedKey>> {
+        let guard = self.store.read().ok()?;
+        if let Some(name) = host {
+            let normalized = name.trim_end_matches('.');
+            if let Some(ck) = guard.sni.get(normalized) {
+                return Some(Arc::clone(ck));
+            }
+            let lower = normalized.to_ascii_lowercase();
+            if let Some(ck) = guard.sni.get(&lower) {
+                return Some(Arc::clone(ck));
+            }
+        }
+        guard.default.as_ref().map(Arc::clone)
+    }
+}
+
+impl ResolvesServerCert for DynamicCertResolver {
+    fn resolve(
+        &self,
+        client_hello: ClientHello<'_>,
+    ) -> Option<Arc<CertifiedKey>> {
+        let guard = self.store.read().ok()?;
+        if let Some(name) = client_hello.server_name() {
+            let normalized = name.trim_end_matches('.');
+            if let Some(ck) = guard.sni.get(normalized) {
+                return Some(Arc::clone(ck));
+            }
+            if normalized.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = normalized.to_ascii_lowercase();
+                if let Some(ck) = guard.sni.get(&lower) {
+                    return Some(Arc::clone(ck));
+                }
+            }
+        }
+        guard.default.as_ref().map(Arc::clone)
+    }
+}
+
+/// Active TLS acceptor and its dynamic certificate reload handle.
+#[derive(Clone)]
+pub(crate) struct TlsBundle {
+    pub(crate) acceptor: TlsAcceptor,
+    pub(crate) reloader: Arc<DynamicCertResolver>,
+}
+
+/// Builds an optional [`TlsBundle`] from optional global `(tls_cert, tls_key)`
+/// and optional per-tenant SNI `(host, cert_path, key_path)` pairs.
+pub(crate) fn from_config(
     cert: Option<&Path>,
     key: Option<&Path>,
-) -> Result<Option<TlsAcceptor>> {
-    match (cert, key) {
-        (None, None) => Ok(None),
-        (Some(cert), Some(key)) => load_acceptor(cert, key).map(Some),
+    tenant_certs: &[(String, PathBuf, PathBuf)],
+) -> Result<Option<TlsBundle>> {
+    let default_source = match (cert, key) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => Some(CertSource {
+            cert_path: cert.to_path_buf(),
+            key_path: key.to_path_buf(),
+        }),
         (Some(_), None) => {
             bail!("--tls-cert requires --tls-key (or LEAN_HOST_TLS_KEY)")
         }
         (None, Some(_)) => {
             bail!("--tls-key requires --tls-cert (or LEAN_HOST_TLS_CERT)")
         }
+    };
+    if default_source.is_none() && tenant_certs.is_empty() {
+        return Ok(None);
     }
+    let sni_sources: Vec<(String, CertSource)> = tenant_certs
+        .iter()
+        .map(|(host, c, k)| {
+            (
+                host.to_ascii_lowercase(),
+                CertSource {
+                    cert_path: c.clone(),
+                    key_path: k.clone(),
+                },
+            )
+        })
+        .collect();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let resolver = Arc::new(DynamicCertResolver::new(
+        Arc::clone(&provider),
+        default_source,
+        sni_sources,
+    )?);
+    let cloned = Arc::clone(&resolver);
+    let cert_resolver: Arc<dyn ResolvesServerCert> = cloned;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to configure TLS protocol versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(cert_resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Some(TlsBundle {
+        acceptor: TlsAcceptor::from(Arc::new(config)),
+        reloader: resolver,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn load_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<TlsAcceptor> {
+    from_config(Some(cert_path), Some(key_path), &[])?
+        .map(|bundle| bundle.acceptor)
+        .ok_or_else(|| anyhow::anyhow!("expected TLS bundle"))
+}
+
+#[cfg(test)]
+pub(crate) fn from_paths(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+) -> Result<Option<TlsAcceptor>> {
+    Ok(from_config(cert, key, &[])?.map(|bundle| bundle.acceptor))
 }
 
 #[cfg(test)]
@@ -307,5 +553,72 @@ pub(crate) mod tests {
             .err()
             .expect("mismatched cert/key must fail");
         assert!(err.to_string().contains("do not match"), "got: {err}");
+    }
+
+    #[test]
+    fn dynamic_resolver_selects_sni_reloads_atomically_and_rolls_back_on_error()
+    {
+        let default_cert = generate_ephemeral_cert("default-sni");
+        let tenant_a_v1 = generate_ephemeral_cert("tenant-a-v1");
+        let tenant_a_v2 = generate_ephemeral_cert("tenant-a-v2");
+
+        let bundle = from_config(
+            Some(&default_cert.cert_path),
+            Some(&default_cert.key_path),
+            &[(
+                "app-a.example.com".to_owned(),
+                tenant_a_v1.cert_path.clone(),
+                tenant_a_v1.key_path.clone(),
+            )],
+        )
+        .expect("load bundle")
+        .expect("bundle present");
+
+        let default_ck = bundle
+            .reloader
+            .resolve_for_host(Some("other.example.com"))
+            .expect("fallback to default");
+        let tenant_ck_v1 = bundle
+            .reloader
+            .resolve_for_host(Some("APP-A.EXAMPLE.COM."))
+            .expect("case-insensitive FQDN SNI match");
+        assert_ne!(
+            default_ck.cert.first().map(AsRef::as_ref),
+            tenant_ck_v1.cert.first().map(AsRef::as_ref),
+            "tenant SNI must return its own certificate"
+        );
+
+        // No change yet -> reload_if_changed is a no-op.
+        assert!(bundle.reloader.reload_if_changed().is_none());
+
+        // Overwrite tenant_a_v1 files with tenant_a_v2 and reload.
+        std::fs::copy(&tenant_a_v2.cert_path, &tenant_a_v1.cert_path)
+            .expect("rotate cert");
+        std::fs::copy(&tenant_a_v2.key_path, &tenant_a_v1.key_path)
+            .expect("rotate key");
+        bundle.reloader.reload().expect("atomic reload succeeds");
+        let tenant_ck_v2 = bundle
+            .reloader
+            .resolve_for_host(Some("app-a.example.com"))
+            .expect("reloaded cert");
+        assert_ne!(
+            tenant_ck_v1.cert.first().map(AsRef::as_ref),
+            tenant_ck_v2.cert.first().map(AsRef::as_ref),
+            "reloaded certificate must replace previous cert"
+        );
+
+        // Corrupt key on disk -> reload fails and keeps v2 active!
+        std::fs::write(&tenant_a_v1.key_path, b"corrupted pem")
+            .expect("corrupt key");
+        assert!(bundle.reloader.reload().is_err());
+        let after_failed_reload = bundle
+            .reloader
+            .resolve_for_host(Some("app-a.example.com"))
+            .expect("rollback keeps v2");
+        assert_eq!(
+            tenant_ck_v2.cert.first().map(AsRef::as_ref),
+            after_failed_reload.cert.first().map(AsRef::as_ref),
+            "failed reload must preserve last known-good certificate"
+        );
     }
 }
