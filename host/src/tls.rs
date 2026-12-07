@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rustls::ServerConfig;
@@ -17,7 +18,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -171,18 +172,162 @@ fn read_raw_pair(source: &CertSource) -> Result<RawCertPair> {
     Ok(RawCertPair { cert_pem, key_pem })
 }
 
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("truncated DER element"))?;
+    let (&len_byte, rest) = rest
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("truncated DER length"))?;
+    let (len, rest) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), rest)
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > std::mem::size_of::<usize>() {
+            bail!("unsupported DER length encoding");
+        }
+        if rest.len() < count {
+            bail!("truncated DER long length");
+        }
+        let mut len = 0usize;
+        for &b in &rest[..count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        bail!("truncated DER value");
+    }
+    Ok((tag, &rest[..len], &rest[len..]))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Result<i64> {
+    let s = std::str::from_utf8(bytes)
+        .context("non-UTF8 bytes in X.509 certificate timestamp")?;
+    s.parse::<i64>()
+        .context("invalid numeric field in X.509 certificate timestamp")
+}
+
+fn parse_x509_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280 section 4.1.2.5.1)
+        0x17 => {
+            if bytes.len() != 13 || bytes[12] != b'Z' {
+                bail!("unsupported X.509 UTCTime format");
+            }
+            let yy = parse_ascii_digits(&bytes[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &bytes[2..12])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (RFC 5280 section 4.1.2.5.2)
+        0x18 => {
+            if bytes.len() != 15 || bytes[14] != b'Z' {
+                bail!("unsupported X.509 GeneralizedTime format");
+            }
+            let year = parse_ascii_digits(&bytes[0..4])?;
+            (year, &bytes[4..14])
+        }
+        _ => bail!("unexpected ASN.1 tag 0x{tag:02x} for X.509 Time"),
+    };
+    let month = parse_ascii_digits(&rest[0..2])?;
+    let day = parse_ascii_digits(&rest[2..4])?;
+    let hour = parse_ascii_digits(&rest[4..6])?;
+    let min = parse_ascii_digits(&rest[6..8])?;
+    let sec = parse_ascii_digits(&rest[8..10])?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        bail!("out-of-range X.509 timestamp");
+    }
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn verify_leaf_validity_window(
+    leaf: &CertificateDer<'_>,
+    cert_path: &Path,
+) -> Result<()> {
+    let (cert_tag, cert_body, _) =
+        read_der_tlv(leaf.as_ref()).with_context(|| {
+            format!("invalid DER certificate {}", cert_path.display())
+        })?;
+    if cert_tag != 0x30 {
+        bail!("certificate {} is not a DER SEQUENCE", cert_path.display());
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body).with_context(|| {
+        format!("invalid TBSCertificate in {}", cert_path.display())
+    })?;
+    if tbs_tag != 0x30 {
+        bail!(
+            "TBSCertificate in {} is not a DER SEQUENCE",
+            cert_path.display()
+        );
+    }
+    // Optional explicit [0] version.
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip serialNumber, signature, issuer.
+    for _ in 0..3 {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    let (val_tag, validity, _) = read_der_tlv(tbs).with_context(|| {
+        format!("missing Validity in {}", cert_path.display())
+    })?;
+    if val_tag != 0x30 {
+        bail!("Validity in {} is not a DER SEQUENCE", cert_path.display());
+    }
+    let (start_tag, start_bytes, rest) = read_der_tlv(validity)?;
+    let (end_tag, end_bytes, _) = read_der_tlv(rest)?;
+    let not_before = parse_x509_time_unix(start_tag, start_bytes)?;
+    let not_after = parse_x509_time_unix(end_tag, end_bytes)?;
+
+    let now_u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let now = i64::try_from(now_u64).unwrap_or(i64::MAX);
+    if now < not_before {
+        bail!(
+            "TLS certificate {} is not yet valid (notBefore={not_before}, now={now})",
+            cert_path.display()
+        );
+    }
+    if now > not_after {
+        bail!(
+            "TLS certificate {} has expired (notAfter={not_after}, now={now})",
+            cert_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn verify_leaf_matches_host(
     leaf: &CertificateDer<'_>,
     host: &str,
     cert_path: &Path,
 ) -> Result<()> {
-    let server_name =
-        ServerName::try_from(host.to_owned()).with_context(|| {
-            format!(
-                "invalid TLS SNI hostname {host:?} for {}",
-                cert_path.display()
-            )
-        })?;
+    let dns = DnsName::try_from(host.to_owned()).with_context(|| {
+        format!(
+            "tenant TLS hostname {host:?} must be a DNS name (SNI does not carry IP literals; use --tls-cert/--tls-key for IP endpoints)"
+        )
+    })?;
+    let server_name = ServerName::DnsName(dns);
     let parsed = ParsedCertificate::try_from(leaf).with_context(|| {
         format!(
             "failed to parse leaf TLS certificate {} for tenant {host:?}",
@@ -220,6 +365,7 @@ fn load_certified_key_from_pem(
         );
     }
 
+    verify_leaf_validity_window(&certs[0], &source.cert_path)?;
     if let Some(host) = expected_host {
         verify_leaf_matches_host(&certs[0], host, &source.cert_path)?;
     }
@@ -481,6 +627,11 @@ pub(crate) fn from_config(
         let canonical = host.trim_end_matches('.').to_ascii_lowercase();
         if canonical.is_empty() {
             bail!("tenant TLS hostname must not be empty");
+        }
+        if DnsName::try_from(canonical.clone()).is_err() {
+            bail!(
+                "tenant TLS hostname {canonical:?} must be a DNS name (SNI does not carry IP literals; use --tls-cert/--tls-key for IP endpoints)"
+            );
         }
         if !seen_hosts.insert(canonical.clone()) {
             bail!("duplicate tenant TLS hostname {canonical:?}");
@@ -827,6 +978,183 @@ pub(crate) mod tests {
         assert_eq!(
             ck_v2.cert.first().map(AsRef::as_ref),
             after_wrong.cert.first().map(AsRef::as_ref)
+        );
+    }
+
+    fn generate_dated_cert(
+        label: &str,
+        dns_name: &str,
+        startdate: &str,
+        enddate: &str,
+    ) -> EphemeralCert {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lean-host-tls-dated-{label}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp cert dir");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let csr_path = dir.join("req.csr");
+        let conf_path = dir.join("ca.cnf");
+        let index_path = dir.join("index.txt");
+        let serial_path = dir.join("serial");
+        std::fs::write(&index_path, b"").expect("write index");
+        std::fs::write(&serial_path, b"01\n").expect("write serial");
+        let conf = format!(
+            "[ca]\ndefault_ca = CA_default\n[CA_default]\ndir = {dir}\ndatabase = {index}\nnew_certs_dir = {dir}\nserial = {serial}\ndefault_md = sha256\npolicy = policy_any\ncopy_extensions = copy\n[policy_any]\ncommonName = supplied\n[req]\ndistinguished_name = dn\n[dn]\n",
+            dir = dir.display(),
+            index = index_path.display(),
+            serial = serial_path.display(),
+        );
+        std::fs::write(&conf_path, conf).expect("write ca.cnf");
+        let subj = format!("/CN={dns_name}");
+        let san = format!("subjectAltName=DNS:{dns_name}");
+        let req_out = Command::new("openssl")
+            .args([
+                "req",
+                "-new",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&csr_path)
+            .args(["-subj", &subj, "-addext", &san])
+            .output()
+            .expect("openssl req");
+        assert!(
+            req_out.status.success(),
+            "openssl req failed: {}",
+            String::from_utf8_lossy(&req_out.stderr)
+        );
+        let ca_out = Command::new("openssl")
+            .args(["ca", "-batch", "-selfsign", "-config"])
+            .arg(&conf_path)
+            .arg("-keyfile")
+            .arg(&key_path)
+            .arg("-in")
+            .arg(&csr_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .args(["-startdate", startdate, "-enddate", enddate])
+            .output()
+            .expect("openssl ca");
+        assert!(
+            ca_out.status.success(),
+            "openssl ca failed: {}",
+            String::from_utf8_lossy(&ca_out.stderr)
+        );
+        EphemeralCert {
+            dir,
+            cert_path,
+            key_path,
+        }
+    }
+
+    #[test]
+    fn dynamic_resolver_rejects_expired_future_and_ip_literal_certs() {
+        let valid = generate_ephemeral_cert_for_host(
+            "validity-ok",
+            "app-c.example.com",
+        );
+        let expired = generate_dated_cert(
+            "validity-expired",
+            "app-c.example.com",
+            "20200101000000Z",
+            "20200102000000Z",
+        );
+        let future = generate_dated_cert(
+            "validity-future",
+            "app-c.example.com",
+            "20990101000000Z",
+            "20990102000000Z",
+        );
+
+        let bundle = from_config(
+            None,
+            None,
+            &[(
+                "app-c.example.com".to_owned(),
+                valid.cert_path.clone(),
+                valid.key_path.clone(),
+            )],
+        )
+        .expect("valid cert loads")
+        .expect("bundle present");
+        let active = bundle
+            .reloader
+            .resolve_for_host(Some("app-c.example.com"))
+            .expect("active cert");
+
+        // Expired replacement must be rejected and keep active cert.
+        std::fs::copy(&expired.cert_path, &valid.cert_path)
+            .expect("copy expired cert");
+        std::fs::copy(&expired.key_path, &valid.key_path)
+            .expect("copy expired key");
+        let exp_err = bundle
+            .reloader
+            .reload()
+            .expect_err("expired cert must be rejected");
+        assert!(
+            exp_err.to_string().contains("has expired"),
+            "got: {exp_err:#}"
+        );
+        assert_eq!(
+            active.cert.first().map(AsRef::as_ref),
+            bundle
+                .reloader
+                .resolve_for_host(Some("app-c.example.com"))
+                .expect("still active")
+                .cert
+                .first()
+                .map(AsRef::as_ref)
+        );
+
+        // Not-yet-valid replacement must be rejected and keep active cert.
+        std::fs::copy(&future.cert_path, &valid.cert_path)
+            .expect("copy future cert");
+        std::fs::copy(&future.key_path, &valid.key_path)
+            .expect("copy future key");
+        let fut_err = bundle
+            .reloader
+            .reload()
+            .expect_err("future cert must be rejected");
+        assert!(
+            fut_err.to_string().contains("not yet valid"),
+            "got: {fut_err:#}"
+        );
+        assert_eq!(
+            active.cert.first().map(AsRef::as_ref),
+            bundle
+                .reloader
+                .resolve_for_host(Some("app-c.example.com"))
+                .expect("still active")
+                .cert
+                .first()
+                .map(AsRef::as_ref)
+        );
+
+        // IPv4 literal per-tenant SNI cert must be rejected.
+        let ip_cert = generate_ephemeral_cert("ip-literal");
+        let ip_err = from_config(
+            None,
+            None,
+            &[(
+                "127.0.0.1".to_owned(),
+                ip_cert.cert_path.clone(),
+                ip_cert.key_path.clone(),
+            )],
+        )
+        .err()
+        .expect("IPv4 literal tenant TLS cert must be rejected");
+        assert!(
+            ip_err.to_string().contains("must be a DNS name"),
+            "got: {ip_err:#}"
         );
     }
 }

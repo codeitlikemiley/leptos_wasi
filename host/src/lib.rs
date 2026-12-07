@@ -778,7 +778,15 @@ impl Pool {
         match &self.routing {
             Routing::Single(tenant) => Ok(tenant),
             Routing::Multi(map) => match tenant::extract_host(headers) {
-                Ok(host) => map.get(&host).ok_or((404, "unknown tenant")),
+                Ok(host) => map
+                    .get(&host)
+                    .or_else(|| {
+                        let alt = host
+                            .strip_suffix('.')
+                            .map_or_else(|| format!("{host}."), str::to_owned);
+                        map.get(&alt)
+                    })
+                    .ok_or((404, "unknown tenant")),
                 Err(tenant::HostError::Missing) => {
                     Err((400, "missing Host header"))
                 }
@@ -3873,6 +3881,30 @@ mod tests {
         .to_vec()
     }
 
+    fn https_get_with_sni(addr: SocketAddr, sni: &str) -> String {
+        let resolve = format!("{sni}:{}:127.0.0.1", addr.port());
+        let url = format!("https://{sni}:{}/", addr.port());
+        let out = std::process::Command::new("curl")
+            .args([
+                "-sSk",
+                "--http1.1",
+                "-i",
+                "--max-time",
+                "5",
+                "--resolve",
+                &resolve,
+                &url,
+            ])
+            .output()
+            .expect("invoke curl for HTTPS SNI request");
+        assert!(
+            out.status.success(),
+            "curl failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
     fn tls_sni_selects_per_tenant_cert_and_auto_reloads_on_rotation() {
         let default_cert = tls::tests::generate_ephemeral_cert("live-default");
@@ -3946,6 +3978,14 @@ mod tests {
 
         assert_eq!(peer_cert_for_sni(addr, "alpha.example"), alpha_v1_der);
         assert_eq!(peer_cert_for_sni(addr, "beta.example"), beta_der);
+
+        // Verify HTTPS HTTP/1.1 request to dotless `alpha.example` routes to
+        // the `alpha.example.` tenant (200 OK, not 404 unknown tenant).
+        let resp_str = https_get_with_sni(addr, "alpha.example");
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK for alpha.example over TLS, got: {resp_str:?}"
+        );
 
         // Rotate alpha's cert+key on disk and wait for the 100ms auto-reloader.
         std::fs::copy(&alpha_v2.cert_path, &alpha_v1.cert_path)
