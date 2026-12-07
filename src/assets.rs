@@ -363,8 +363,12 @@ impl Assets {
     #[cfg_attr(
         not(any(
             feature = "wasi",
-            feature = "workers",
             feature = "wasip3",
+            all(
+                feature = "workers",
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ),
             test
         )),
         expect(
@@ -404,12 +408,16 @@ impl Assets {
                 Some(file) => {
                     let has_compressed = file.br.is_some() || file.gz.is_some();
                     let encoding = if has_compressed {
-                        match req_headers {
+                        let negotiated = match req_headers {
                             Some(h) => negotiate_from_map(h, file),
                             None => {
                                 with_headers(|h| negotiate_from_map(h, file))
                             }
-                        }
+                        };
+                        let Some(encoding) = negotiated else {
+                            return not_acceptable();
+                        };
+                        encoding
                     } else {
                         Encoding::Identity
                     };
@@ -498,6 +506,14 @@ fn plain(status: StatusCode, message: &'static str) -> Reply {
     Reply::text(message).with_status(status)
 }
 
+fn not_acceptable() -> Reply {
+    let mut reply = plain(StatusCode::NOT_ACCEPTABLE, "Not acceptable");
+    reply
+        .headers
+        .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    reply
+}
+
 fn header_map_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     headers
         .get_all(header::IF_NONE_MATCH)
@@ -505,7 +521,10 @@ fn header_map_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
         .any(|value| none_match(value, etag))
 }
 
-fn negotiate_from_map(headers: &HeaderMap, file: &Embedded) -> Encoding {
+fn negotiate_from_map(
+    headers: &HeaderMap,
+    file: &Embedded,
+) -> Option<Encoding> {
     let mut br_q: Option<u16> = None;
     let mut gz_q: Option<u16> = None;
     let mut id_q: Option<u16> = None;
@@ -546,13 +565,20 @@ fn negotiate_from_map(headers: &HeaderMap, file: &Embedded) -> Encoding {
     } else {
         0
     };
+    let id_acceptable = match (id_q, star_q) {
+        (Some(q), _) => q > 0,
+        (None, Some(0)) => false,
+        (None, _) => true,
+    };
     let id = id_q.unwrap_or(0);
     if br > 0 && br >= gz && br >= id {
-        Encoding::Brotli
+        Some(Encoding::Brotli)
     } else if gz > 0 && gz >= id {
-        Encoding::Gzip
+        Some(Encoding::Gzip)
+    } else if id_acceptable {
+        Some(Encoding::Identity)
     } else {
-        Encoding::Identity
+        None
     }
 }
 
@@ -870,5 +896,18 @@ mod tests {
         assert_eq!(not_mod.status, StatusCode::NOT_MODIFIED);
         assert_eq!(not_mod.headers[header::CONTENT_ENCODING], "br");
         assert_eq!(not_mod.headers[header::VARY], "accept-encoding");
+
+        // Explicit identity refusal returns 406 Not Acceptable with Vary.
+        let br_only =
+            Assets::embedded(&[("only.js", b"raw"), ("only.js.br", b"BR")])
+                .revalidate();
+        let mut refuse_id = HeaderMap::new();
+        refuse_id.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, identity;q=0"),
+        );
+        let refused = br_only.serve_with_headers("only.js", &refuse_id);
+        assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(refused.headers[header::VARY], "accept-encoding");
     }
 }

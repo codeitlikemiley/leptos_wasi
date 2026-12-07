@@ -124,7 +124,11 @@ impl Assets {
         };
         let has_compressed = file.br.is_some() || file.gz.is_some();
         let encoding = if has_compressed {
-            negotiate_encoding(headers, file)
+            let Some(encoding) = negotiate_encoding(headers, file) else {
+                not_acceptable(out);
+                return true;
+            };
+            encoding
         } else {
             Encoding::Identity
         };
@@ -261,6 +265,15 @@ fn simple(out: &mut Vec<u8>, status: u16, message: &str) {
     );
 }
 
+fn not_acceptable(out: &mut Vec<u8>) {
+    const MSG: &str = "Not acceptable";
+    let _ = write!(
+        out,
+        "HTTP/1.1 406 Not Acceptable\r\ncontent-type: text/plain; charset=utf-8\r\nvary: accept-encoding\r\ncontent-length: {}\r\n\r\n{MSG}",
+        MSG.len()
+    );
+}
+
 fn header_values<'a>(
     headers: &'a [u8],
     name: &'a str,
@@ -274,7 +287,7 @@ fn header_values<'a>(
         })
 }
 
-fn negotiate_encoding(headers: &[u8], file: &File) -> Encoding {
+fn negotiate_encoding(headers: &[u8], file: &File) -> Option<Encoding> {
     let mut br_q: Option<u16> = None;
     let mut gz_q: Option<u16> = None;
     let mut id_q: Option<u16> = None;
@@ -312,15 +325,22 @@ fn negotiate_encoding(headers: &[u8], file: &File) -> Encoding {
     } else {
         0
     };
+    let id_acceptable = match (id_q, star_q) {
+        (Some(q), _) => q > 0,
+        (None, Some(0)) => false,
+        (None, _) => true,
+    };
     let id = id_q.unwrap_or(0);
-    // Prefer br > gzip > identity by highest positive quality; fall back to
-    // identity when no compressed encoding is acceptable or identity has higher q.
+    // Prefer br > gzip > identity by highest positive quality; return None when
+    // no available encoding is acceptable (e.g. identity;q=0 or *;q=0).
     if br > 0 && br >= gz && br >= id {
-        Encoding::Brotli
+        Some(Encoding::Brotli)
     } else if gz > 0 && gz >= id {
-        Encoding::Gzip
+        Some(Encoding::Gzip)
+    } else if id_acceptable {
+        Some(Encoding::Identity)
     } else {
-        Encoding::Identity
+        None
     }
 }
 
@@ -666,5 +686,46 @@ mod tests {
         assert!(hit.starts_with("HTTP/1.1 304 Not Modified"), "{hit}");
         assert!(hit.contains("content-encoding: br\r\n"), "{hit}");
         assert!(hit.contains("vary: accept-encoding\r\n"), "{hit}");
+    }
+
+    #[test]
+    fn explicit_identity_refusal_returns_406_with_vary() {
+        let mut br_only = HashMap::new();
+        br_only.insert("only.js".to_owned(), b"raw".to_vec());
+        br_only.insert("only.js.br".to_owned(), b"BR".to_vec());
+        let br_only_assets = Assets {
+            mounts: Arc::from(vec![Mount {
+                prefix: "/pkg".to_owned(),
+                files: pair_compressed(br_only),
+            }]),
+            cache_control: None,
+        };
+        let refused = get(
+            &br_only_assets,
+            "GET",
+            "/pkg/only.js",
+            "Accept-Encoding: gzip, identity;q=0\r\n",
+        )
+        .unwrap();
+        assert!(
+            refused.starts_with("HTTP/1.1 406 Not Acceptable"),
+            "{refused}"
+        );
+        assert!(refused.contains("vary: accept-encoding\r\n"), "{refused}");
+        let refused_star = get(
+            &br_only_assets,
+            "GET",
+            "/pkg/only.js",
+            "Accept-Encoding: *;q=0\r\n",
+        )
+        .unwrap();
+        assert!(
+            refused_star.starts_with("HTTP/1.1 406 Not Acceptable"),
+            "{refused_star}"
+        );
+        assert!(
+            refused_star.contains("vary: accept-encoding\r\n"),
+            "{refused_star}"
+        );
     }
 }
