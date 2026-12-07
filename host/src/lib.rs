@@ -77,6 +77,8 @@ pub struct Options {
     /// Optional Kubernetes admin address serving `/healthz`, `/readyz`,
     /// and Prometheus `/metrics`.
     pub admin_addr: Option<SocketAddr>,
+    /// Optional per-request access log format (default: [`k8s::LogFormat::Off`]).
+    pub log_format: k8s::LogFormat,
     /// Number of `SO_REUSEPORT` worker threads (or cgroup-aware `auto`).
     pub threads: usize,
     /// Max concurrent Wasm instances per worker thread.
@@ -124,6 +126,7 @@ impl Default for Options {
                 .parse()
                 .expect("hardcoded default SocketAddr is valid"),
             admin_addr: None,
+            log_format: k8s::LogFormat::Off,
             threads: 4,
             instances_per_thread: 64,
             max_reuse: 20_000,
@@ -213,6 +216,12 @@ impl Options {
             self.admin_addr =
                 Some(val.parse().context("LEAN_HOST_ADMIN_ADDR")?);
         }
+        if let Some(val) = get("LEAN_HOST_LOG_FORMAT")
+            && !val.is_empty()
+        {
+            self.log_format =
+                parse_log_format(&val).context("LEAN_HOST_LOG_FORMAT")?;
+        }
         if let Some(val) = get("LEAN_HOST_THREADS") {
             self.threads = parse_threads(&val).context("LEAN_HOST_THREADS")?;
         }
@@ -282,6 +291,9 @@ impl Options {
             match arg.as_str() {
                 "--addr" => self.addr = value()?.parse()?,
                 "--admin-addr" => self.admin_addr = Some(value()?.parse()?),
+                "--log-format" => {
+                    self.log_format = parse_log_format(&value()?)?;
+                }
                 "--threads" => self.threads = parse_threads(&value()?)?,
                 "--instances-per-thread" => {
                     self.instances_per_thread = value()?.parse()?;
@@ -367,6 +379,16 @@ impl Options {
                 && matches!(path.get(prefix.len()), None | Some(b'/'))
         })
     }
+}
+
+fn parse_log_format(raw: &str) -> Result<k8s::LogFormat> {
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return Ok(k8s::LogFormat::Off);
+    }
+    if raw.eq_ignore_ascii_case("json") {
+        return Ok(k8s::LogFormat::Json);
+    }
+    bail!("unsupported log format {raw:?}; expected \"off\" or \"json\"")
 }
 
 fn parse_threads(raw: &str) -> Result<usize> {
@@ -503,6 +525,31 @@ impl Pool {
         self.serve_with_body(request, None, writer, out).await
     }
 
+    fn finish_observation(
+        &self,
+        request: &Request<'_>,
+        status: u16,
+        obs_start: Option<std::time::Instant>,
+    ) {
+        let Some(started) = obs_start else {
+            return;
+        };
+        let elapsed = started.elapsed();
+        self.state.record_status(status);
+        self.state.record_duration(elapsed);
+        if self.options.log_format == k8s::LogFormat::Json {
+            let traceparent = k8s::extract_traceparent(request.headers);
+            let line = k8s::format_json_access_log(
+                request.method,
+                request.target,
+                status,
+                elapsed,
+                traceparent,
+            );
+            eprintln!("{line}");
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one request's lifecycle: checkout, call, timeout, recycle"
@@ -514,6 +561,9 @@ impl Pool {
         mut writer: OwnedWriteHalf,
         out: &mut Vec<u8>,
     ) -> Option<OwnedWriteHalf> {
+        let obs_start = (self.state.tracks_metrics()
+            || self.options.log_format != k8s::LogFormat::Off)
+            .then(std::time::Instant::now);
         self.state.record_request();
         out.clear();
         if !self.assets.is_empty()
@@ -524,6 +574,8 @@ impl Pool {
                 out,
             )
         {
+            let status = parse_reply_status(out).unwrap_or(200);
+            self.finish_observation(request, status, obs_start);
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         }
@@ -532,6 +584,7 @@ impl Pool {
             out.extend_from_slice(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!",
             );
+            self.finish_observation(request, 200, obs_start);
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         };
@@ -543,7 +596,7 @@ impl Pool {
                 Ok(guest) => guest,
                 Err(error) => {
                     eprintln!("instantiation failed: {error:?}");
-                    self.state.record_5xx();
+                    self.finish_observation(request, 503, obs_start);
                     let next =
                         simple(writer, out, 503, "instance unavailable").await;
                     return stream.is_none().then_some(next).flatten();
@@ -736,11 +789,12 @@ impl Pool {
                     lane.idle.borrow_mut().push(guest);
                 }
             }
+            self.finish_observation(request, status, obs_start);
             let _ = simple(writer, out, status, imports::reason(status)).await;
             return None;
         }
         if let Some((status, message)) = failure {
-            self.state.record_5xx();
+            self.finish_observation(request, status, obs_start);
             // The instance may be mid-call or corrupt: never reuse it.
             let streaming = host.streaming;
             drop(guest);
@@ -749,10 +803,8 @@ impl Pool {
             }
             return simple(writer, out, status, message).await;
         }
+        self.finish_observation(request, effective_status, obs_start);
         if !direct_reply {
-            if host.status >= 500 {
-                self.state.record_5xx();
-            }
             if host.streaming {
                 // A `HEAD` head was sent without `transfer-encoding`.
                 if host.method != b"HEAD" {
@@ -1089,6 +1141,7 @@ async fn serve_streaming_request(
         let _ = simple(writer, out, 503, "streaming capacity reached").await;
         return None;
     };
+    let _upload_guard = pool.state.track_streaming_upload();
     if req.expect_continue
         && writer
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -1842,6 +1895,7 @@ mod tests {
         let envs = vec![
             "LEAN_HOST_ADDR=0.0.0.0:8080".to_owned(),
             "LEAN_HOST_ADMIN_ADDR=0.0.0.0:9090".to_owned(),
+            "LEAN_HOST_LOG_FORMAT=json".to_owned(),
             "LEAN_HOST_THREADS=2".to_owned(),
             "LEAN_HOST_ASSETS=/pkg=/site/pkg".to_owned(),
         ];
@@ -1852,6 +1906,7 @@ mod tests {
         .expect("env + args should parse");
         assert_eq!(options.addr.port(), 8080);
         assert_eq!(options.admin_addr.map(|a| a.port()), Some(9090));
+        assert_eq!(options.log_format, k8s::LogFormat::Json);
         assert_eq!(options.threads, 3, "CLI args should override env");
         assert_eq!(options.assets, vec!["/pkg=/site/pkg"]);
         assert_eq!(options.module.as_deref(), Some("/core.wasm"));

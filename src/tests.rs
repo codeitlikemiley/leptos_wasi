@@ -1883,3 +1883,241 @@ fn chunked_upload_above_axum_2mib_default_enforces_adapter_max_body() {
     let _ = request::end();
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[test]
+fn sse_streaming_server_fn_emits_events_incrementally() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SSE_TX: RefCell<Option<futures::channel::mpsc::UnboundedSender<Bytes>>> =
+            const { RefCell::new(None) };
+    }
+
+    fn sse_handler(
+        _req: http::Request<axum::body::Body>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = http::Response<axum::body::Body>>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(async move {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<Bytes>();
+            let _ = tx.unbounded_send(Bytes::from_static(b"data: tick-1\n\n"));
+            SSE_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+            let stream = rx.map(Ok::<Bytes, std::io::Error>);
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(axum::body::Body::from_stream(stream))
+                .expect("valid sse response")
+        })
+    }
+
+    exec::init();
+    let mut app = App::new();
+    app.server_fns
+        .insert(("/api/events", Method::GET), sse_handler);
+    let src: Rc<dyn request::Source> = Fake::new("");
+    request::begin(request::Held::Fake(src));
+    let (reply, scope) = app.respond("/api/events", Method::GET).expect("sse");
+    let _ = request::end();
+
+    let mut remaining = std::collections::VecDeque::from([
+        Bytes::from_static(b"data: tick-2\n\n"),
+        Bytes::from_static(b"data: tick-3\n\n"),
+    ]);
+    struct SseOut<'a>(Recorded, &'a mut dyn FnMut());
+    impl Output for SseOut<'_> {
+        fn started(&self) -> bool {
+            self.0.started()
+        }
+        fn start(&mut self, status: StatusCode, headers: &HeaderMap) {
+            self.0.start(status, headers);
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes);
+            (self.1)();
+        }
+        fn end(&mut self) {
+            self.0.end();
+        }
+    }
+    let mut on_write = || {
+        let next = remaining.pop_front();
+        SSE_TX.with(|slot| {
+            if let Some(chunk) = next {
+                if let Some(tx) = slot.borrow().as_ref() {
+                    let tx = tx.clone();
+                    any_spawner::Executor::spawn_local(async move {
+                        let _ = tx.unbounded_send(chunk);
+                    });
+                }
+            } else {
+                // Close channel after last event so the stream ends cleanly.
+                let _ = slot.borrow_mut().take();
+            }
+        });
+    };
+    let mut out = SseOut(Recorded::default(), &mut on_write);
+    deliver(reply, scope.as_ref(), &mut out);
+    assert_eq!(out.0.status(), StatusCode::OK);
+    assert_eq!(
+        out.0.header(header::CONTENT_TYPE),
+        vec!["text/event-stream"]
+    );
+    assert_eq!(out.0.header(header::CACHE_CONTROL), vec!["no-cache"]);
+    let writes: Vec<_> = out
+        .0
+        .writes
+        .iter()
+        .filter(|w| !w.is_empty())
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+        .collect();
+    assert_eq!(
+        writes,
+        ["data: tick-1\n\n", "data: tick-2\n\n", "data: tick-3\n\n"]
+    );
+    assert!(out.0.ended);
+}
+
+struct MultipartChunks {
+    headers: HeaderMap,
+    chunks: Vec<Bytes>,
+}
+
+impl crate::request::Source for MultipartChunks {
+    fn headers(&self) -> HeaderMap {
+        self.headers.clone()
+    }
+
+    fn body(
+        &self,
+        _policy: crate::request::BodyPolicy,
+    ) -> Result<Bytes, crate::request::Refused> {
+        Err(crate::request::Refused::Failed)
+    }
+
+    fn body_stream(
+        &self,
+        _policy: crate::request::BodyPolicy,
+    ) -> Option<Result<crate::request::BodyChunkStream, crate::request::Refused>>
+    {
+        let chunks = self.chunks.clone();
+        Some(Ok(Box::pin(futures::stream::iter(
+            chunks.into_iter().map(Ok),
+        ))))
+    }
+}
+
+fn multipart_handler(
+    req: http::Request<axum::body::Body>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = http::Response<axum::body::Body>>
+            + Send
+            + 'static,
+    >,
+> {
+    use http_body_util::BodyExt as _;
+    Box::pin(async move {
+        let boundary = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ct| ct.split("boundary=").nth(1))
+            .unwrap_or("")
+            .to_owned();
+        let mut body = req.into_body();
+        let mut buf = Vec::new();
+        let mut frames = 0usize;
+        while let Some(frame) = body.frame().await {
+            if let Ok(frame) = frame
+                && let Ok(data) = frame.into_data()
+            {
+                frames += 1;
+                buf.extend_from_slice(&data);
+            }
+        }
+        let payload = String::from_utf8_lossy(&buf);
+        let delim = format!("--{boundary}");
+        let mut title = String::new();
+        let mut file_body = String::new();
+        for part in payload.split(&delim) {
+            if let Some((hdrs, content)) = part.split_once("\r\n\r\n") {
+                let trimmed = content.trim_end_matches("\r\n");
+                if hdrs.contains("name=\"title\"") {
+                    trimmed.clone_into(&mut title);
+                } else if hdrs.contains("filename=\"hello.txt\"") {
+                    trimmed.clone_into(&mut file_body);
+                }
+            }
+        }
+        let summary = format!(
+            "frames={frames};title={title};file={file_body};len={}",
+            file_body.len()
+        );
+        http::Response::builder()
+            .status(StatusCode::OK)
+            .body(axum::body::Body::from(summary))
+            .expect("valid multipart summary response")
+    })
+}
+
+#[test]
+fn multipart_chunked_streaming_upload_parses_fields_and_file_bytes() {
+    use crate::request::{Held, Source};
+
+    let boundary = "----LeptosWasiBoundary";
+    let full = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+         demo-upload\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"hello.txt\"\r\n\
+         Content-Type: text/plain\r\n\r\n\
+         hello-world\r\n\
+         --{boundary}--\r\n"
+    );
+    let raw = full.as_bytes();
+    // Split mid-boundary and mid-payload across 4 chunks.
+    let chunks = vec![
+        Bytes::copy_from_slice(&raw[..27]),
+        Bytes::copy_from_slice(&raw[27..95]),
+        Bytes::copy_from_slice(&raw[95..170]),
+        Bytes::copy_from_slice(&raw[170..]),
+    ];
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&format!(
+            "multipart/form-data; boundary={boundary}"
+        ))
+        .unwrap(),
+    );
+    headers.insert(
+        header::TRANSFER_ENCODING,
+        HeaderValue::from_static("chunked"),
+    );
+
+    let mut app = App::new();
+    app.server_fns
+        .insert(("/api/multipart", Method::POST), multipart_handler);
+
+    let src: Rc<dyn Source> = Rc::new(MultipartChunks { headers, chunks });
+    request::begin(Held::Fake(src));
+    let (reply, _) =
+        app.respond("/api/multipart", Method::POST).expect("reply");
+    let _ = request::end();
+    assert_eq!(reply.status, StatusCode::OK);
+    let Body::Full(bytes) = reply.body else {
+        panic!("expected full reply");
+    };
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        "frames=4;title=demo-upload;file=hello-world;len=11"
+    );
+}
