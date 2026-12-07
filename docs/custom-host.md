@@ -29,18 +29,21 @@ host/target/release/lean-wasmtime-host --threads 4 \
 | Option | Default | Meaning |
 |---|---|---|
 | `--addr` (`LEAN_HOST_ADDR`) | `127.0.0.1:8080` | Listen address |
-| `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) |
+| `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) and per-request metrics |
+| `--log-format` (`LEAN_HOST_LOG_FORMAT`) | `off` | `json` writes bounded non-blocking structured access logs to `stderr` |
 | `--threads` (`LEAN_HOST_THREADS`) | 4 | Worker threads (`auto` detects Linux cgroup v2/v1 CPU quota) |
-| `--instances-per-thread` | 64 | Concurrent guest instances per worker |
-| `--max-instance-reuse-count` | 20000 | Requests per instance before it is replaced |
-| `--max-memory-mib` | 256 | Linear memory limit per instance |
-| `--max-body-mib` | 16 | Request body limit (413 above it) |
-| `--timeout-ms` | 30000 | Wall-clock limit per request (504) |
-| `--read-timeout-ms` | 10000 | A started request must arrive in full within this (408, then close) |
-| `--idle-timeout-ms` | 60000 | Close a keep-alive connection idle this long; 0 keeps it open |
+| `--instances-per-thread` (`LEAN_HOST_INSTANCES_PER_THREAD`) | 64 | Concurrent guest instances per worker |
+| `--max-instance-reuse-count` (`LEAN_HOST_MAX_REUSE`) | 20000 | Requests per instance before it is replaced |
+| `--max-memory-mib` (`LEAN_HOST_MAX_MEMORY_MIB`) | 256 | Linear memory limit per instance |
+| `--max-body-mib` (`LEAN_HOST_MAX_BODY_MIB`) | 16 | Request body limit (413 above it) |
+| `--timeout-ms` (`LEAN_HOST_TIMEOUT_MS`) | 30000 | Wall-clock limit per request (504) |
+| `--read-timeout-ms` (`LEAN_HOST_READ_TIMEOUT_MS`) | 10000 | A started request must arrive in full within this (408, then close) |
+| `--idle-timeout-ms` (`LEAN_HOST_IDLE_TIMEOUT_MS`) | 60000 | Close a keep-alive connection idle this long; 0 keeps it open |
 | `--shutdown-timeout-ms` (`LEAN_HOST_SHUTDOWN_TIMEOUT_MS`) | 15000 | Graceful drain deadline on `SIGTERM`/`SIGINT` |
 | `--assets /prefix=dir` (`LEAN_HOST_ASSETS`) | none | Repeatable; serve files under `prefix` from `dir` before the guest runs |
 | `--assets-cache-control` (`LEAN_HOST_ASSETS_CACHE_CONTROL`) | none | `Cache-Control` value for `--assets` files |
+| positional `core.wasm` / `core.cwasm` (`LEAN_HOST_MODULE`) | none | Single-tenant module path |
+| `--tenant <host>=<module>[,options]` (`LEAN_HOST_TENANTS`, `;`-separated) | none | Repeatable; route a validated `Host` to an isolated tenant pool. Options: `assets=<prefix>=<dir>`, `max-memory-mib=<N>`, `instances=<N>` |
 | `--epoch-path /prefix` | none | Repeatable; epoch interruption only for paths under this prefix |
 | `--no-epoch` | off | No epoch interruption: faster SSR, but CPU loops can't be stopped |
 | `--no-pooling` | off | On-demand allocation instead of the pooling allocator |
@@ -50,8 +53,8 @@ host/target/release/lean-wasmtime-host --threads 4 \
 
 ## Kubernetes & AOT `.cwasm`
 
-`lean-wasmtime-host` is Kubernetes-ready out of the box (and exposes `host/src/lib.rs`
-as an embeddable library for a future `containerd-shim-wasm` wrapper):
+`lean-wasmtime-host` is Kubernetes-ready out of the box, and exposes
+`host/src/lib.rs` as the embeddable library used by `containerd-shim-lean-v1`:
 
 - **AOT `.cwasm` precompilation**: `--precompile` compiles `core.wasm` at image
   build time (`--target` selects a portable baseline ISA), and `.cwasm` files
@@ -61,9 +64,13 @@ as an embeddable library for a future `containerd-shim-wasm` wrapper):
 - **Probes & Prometheus metrics**: `--admin-addr` serves `/healthz` & `/livez`,
   `/readyz` (200 only after all workers bind; 503 immediately on drain), and
   `/metrics` (`lean_host_ready`, `lean_host_draining`,
-  `lean_host_in_flight_requests`, `lean_host_requests_total`,
-  `lean_host_responses_5xx_total`, `lean_host_worker_threads`) with bounded
-  global + per-IP concurrency so metrics callers cannot starve kubelet probes.
+  `lean_host_in_flight_requests`, `lean_host_streaming_uploads_active`,
+  `lean_host_requests_total`, `lean_host_responses_4xx_total`,
+  `lean_host_responses_5xx_total`, `lean_host_access_logs_dropped_total`,
+  `lean_host_worker_threads`, and `lean_host_request_duration_seconds`) with
+  bounded global + per-IP concurrency so metrics callers cannot starve kubelet
+  probes. `--log-format json` emits structured access logs to `stderr`,
+  including the incoming W3C `traceparent` header when present.
 - **Graceful shutdown & cgroup sizing**: `SIGTERM`/`SIGINT` flips `/readyz` to
   503, drains in-flight requests (including partially received bodies) up to
   `--shutdown-timeout-ms`, and exits `0`. `--threads auto` sizes workers from
@@ -74,9 +81,11 @@ See [`deploy/k8s/README.md`](../deploy/k8s/README.md) for the distroless OCI
 
 ## Requests
 
-- HTTP/1.1 with keep-alive and `content-length` request bodies.
-- Request heads over 64 KiB get 431, chunked request bodies 411 and
-  conflicting `Content-Length` 400.
+- HTTP/1.1 with keep-alive. Fixed-length request bodies up to 64 KiB are
+  buffered on the fast path; `Transfer-Encoding: chunked` and larger bodies
+  stream on demand while `--max-body-mib` and `--read-timeout-ms` remain
+  enforced mid-stream.
+- Request heads over 64 KiB get 431 and conflicting `Content-Length` 400.
 - If the guest polls after writing part of its body, the response switches
   to `transfer-encoding: chunked` and the written part is sent before
   waiting. Streamed `HEAD` responses keep the connection open.
@@ -96,6 +105,25 @@ See [`deploy/k8s/README.md`](../deploy/k8s/README.md) for the distroless OCI
   `wasi:http` imports. Without the export, or for a target over 4096 bytes,
   the target is copied into guest memory before `handle` instead of through
   a nested `cabi_realloc` call inside the import.
+
+## Multi-tenant routing
+
+`--tenant` is repeatable, and `LEAN_HOST_TENANTS` separates entries with
+semicolons:
+
+```sh
+lean-wasmtime-host \
+  --tenant 'app-a.example.com=/srv/a/app.cwasm,assets=/pkg=/srv/a/pkg,max-memory-mib=128,instances=32' \
+  --tenant 'app-b.example.com=/srv/b/app.cwasm,assets=/pkg=/srv/b/pkg'
+```
+
+Each tenant is compiled and pooled independently, including its instance and
+streaming slots, memory limit, and asset mounts. `max-memory-mib` and
+`instances` override the global defaults for that tenant. Hosts are normalized
+(lowercase, valid port stripped, IPv6 canonicalized). Requests with a missing,
+duplicate, or invalid `Host` header receive 400; an unknown host receives 404.
+`--tenant` cannot be combined with a positional module, `--precompile`, or
+`--static`.
 
 ## Timeouts and epoch interruption
 
@@ -133,7 +161,16 @@ without calling the guest. The directory is read into memory at startup;
 symlinks that lead outside it are skipped, and symlink loops are walked once.
 Request paths get the adapter's checks (encoded traversal, backslashes,
 control characters, dot segments), and responses carry `Content-Type`,
-`Content-Length` and `nosniff`. On the comparison app it serves `counter.js` at 297,796 req/s
+`Content-Length` and `nosniff`.
+
+A base file can have `.br` and/or `.gz` siblings (`app.js`, `app.js.br`,
+`app.js.gz`). The base URL negotiates `Accept-Encoding` quality values,
+prefers Brotli over gzip over identity on ties, and returns
+`Vary: accept-encoding`, encoding-specific strong ETags, correct `HEAD`
+headers, `304` for matching `If-None-Match`, or `406` when no available
+variant is acceptable. Paired sibling URLs are not exposed directly.
+
+On the comparison app it serves `counter.js` at 297,796 req/s
 on 4 CPUs, against 50,456 for embedded assets under `wasmtime serve`.
 
 ## Runtime imports
@@ -150,6 +187,5 @@ The host answers a few imports the Rust standard library and Leptos call:
 
 - Only modules built with this adapter. Unknown imports trap when called.
 - No TLS or HTTP/2 on the server side; put it behind a proxy.
-- No chunked request bodies.
 - The core module is not portable: it runs only on this host. Keep the
   component for `wasmtime serve`, Spin or other hosts.

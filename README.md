@@ -97,6 +97,125 @@ comparison app is on
 | **Cloudflare Workers** (`wasm32-unknown-unknown`, direct Web API, Durable Objects) | `workers` | [examples/cf-counter](examples/cf-counter), [benchmarks/compare/workers](benchmarks/compare/workers) |
 | **WASIX / Wasmer Edge** (`wasm32-wasmer-wasi`, direct TCP HTTP/1.1 + sharded `talc` allocator, **28.6k–113.1k req/s** on 4 CPUs) | `wasix` | [benchmarks/compare/wasix](benchmarks/compare/wasix) |
 
+## Custom host operations
+
+### Multi-tenant host routing
+
+`lean-wasmtime-host` can serve multiple isolated apps in one process. Repeat
+`--tenant` once per hostname, or use semicolon-separated `LEAN_HOST_TENANTS`:
+
+```sh
+lean-wasmtime-host --addr 0.0.0.0:8080 \
+  --tenant 'app-a.example.com=/tenants/a/app.cwasm,assets=/pkg=/tenants/a/pkg,max-memory-mib=128,instances=32' \
+  --tenant 'app-b.example.com=/tenants/b/app.cwasm,assets=/pkg=/tenants/b/pkg'
+
+# Equivalent environment-variable form:
+LEAN_HOST_TENANTS='app-a.example.com=/tenants/a/app.cwasm,assets=/pkg=/tenants/a/pkg,max-memory-mib=128,instances=32;app-b.example.com=/tenants/b/app.cwasm,assets=/pkg=/tenants/b/pkg'
+```
+
+Tenant syntax is
+`<host>=<module>[,assets=<prefix>=<dir>][,max-memory-mib=<N>][,instances=<N>]`.
+Each tenant gets its own Wasm instance pool, streaming slots, memory limit,
+and asset mounts. `max-memory-mib` and `instances` override the global
+`--max-memory-mib` and `--instances-per-thread` defaults for that tenant.
+Hostnames are normalized (lowercase, valid port stripped, IPv6 canonicalized);
+requests must carry exactly one valid `Host` header. Missing, duplicate, or
+invalid hosts return `400`, and an unknown host returns `404`. `--tenant`
+cannot be combined with a positional module, `--precompile`, or `--static`.
+
+### Precompressed static assets
+
+Static assets support optional Brotli and gzip siblings for embedded adapter
+assets and for the custom host's native `--assets` mounts (including per-tenant
+asset mounts). When Cloudflare Workers assets use `Assets::embedded`, the same
+negotiation applies there too. Place compressed files next to the identity file
+before startup or embedding:
+
+```text
+pkg/app.js      # required identity bytes
+pkg/app.js.br   # optional Brotli variant
+pkg/app.js.gz   # optional gzip variant
+```
+
+For paired files, the base URL (for example `/pkg/app.js`) negotiates
+`Accept-Encoding` quality values and prefers `br`, then `gzip`, then identity
+on ties. Responses include `Vary: accept-encoding`, `Content-Encoding` when
+compressed, and encoding-specific `ETag` values; `If-None-Match` can return
+`304`, `HEAD` returns the selected variant's headers without a body, and a
+request that accepts none of the available variants returns `406`. Paired
+`.br`/`.gz` sibling URLs themselves are not exposed. Generate siblings before
+building the image, for example:
+
+```sh
+gzip -9 -k -f pkg/app.js
+brotli -q 11 -f pkg/app.js
+```
+
+On Cloudflare Workers the adapter uses `request.cf.clientAcceptEncoding` when
+present (Cloudflare rewrites the wire `Accept-Encoding`) and sets
+`encodeBody: "manual"` for precompressed responses so Workers does not compress
+them again.
+
+### Prometheus metrics and JSON access logs
+
+Set `--admin-addr` (or `LEAN_HOST_ADMIN_ADDR`) to enable the separate admin
+listener and per-request metrics:
+
+```sh
+lean-wasmtime-host --admin-addr 0.0.0.0:9090 --log-format json \
+  --addr 0.0.0.0:8080 /app/app.cwasm
+```
+
+- `GET /healthz` and `GET /livez` — liveness.
+- `GET /readyz` — readiness; returns `503` as soon as graceful drain starts.
+- `GET /metrics` — Prometheus text format with `lean_host_ready`,
+  `lean_host_draining`, `lean_host_in_flight_requests`,
+  `lean_host_streaming_uploads_active`, `lean_host_requests_total`,
+  `lean_host_responses_4xx_total`, `lean_host_responses_5xx_total`,
+  `lean_host_access_logs_dropped_total`, `lean_host_worker_threads`, and the
+  `lean_host_request_duration_seconds` histogram.
+
+`--log-format json` (`LEAN_HOST_LOG_FORMAT=json`) writes one non-blocking,
+bounded-queue JSON access-log line per completed request to `stderr`:
+
+```json
+{"method":"POST","target":"/api/upload","status":201,"duration_ms":1.250,"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
+```
+
+`traceparent` is included only when the incoming request carries a non-empty
+W3C `traceparent` header. If the bounded queue fills, lines are dropped rather
+than blocking requests and `lean_host_access_logs_dropped_total` increases.
+
+### Streaming requests and responses
+
+Small fixed-length request bodies (`Content-Length <= 64 KiB`) use the buffered
+fast path. `Transfer-Encoding: chunked` and larger fixed-length bodies stream
+on demand across the custom host, WASIp2, WASIp3, WASIX, and Cloudflare Workers;
+the host enforces `--max-body-mib` and `--read-timeout-ms` mid-stream and maps
+failures to `413` or `408` where the protocol still allows it.
+
+Streaming responses work for `<Suspense>` SSR and application bodies: once a
+response cannot complete synchronously, the host emits the bytes already
+written with `Transfer-Encoding: chunked` and continues polling the body.
+This supports server-sent events (`text/event-stream`), multipart responses,
+large downloads, and incremental HTML without buffering the whole response in
+the guest or host. Cloudflare Workers uses its direct Web API fast path for
+synchronous responses and falls back to a JS `ReadableStream` only when a body
+actually streams.
+
+Operational caveats:
+
+- `lean-wasmtime-host` speaks cleartext HTTP/1.1 only; terminate TLS and
+  HTTP/2 at an ingress, load balancer, or edge proxy.
+- Native `--assets` and per-tenant assets are read into memory at startup.
+  Changing files requires a restart or rolling deployment, and very large
+  asset trees increase pod memory use.
+- Per-request Prometheus counters/histograms are enabled only when the admin
+  listener is enabled; the admin port should not be exposed publicly.
+- The containerd shim intentionally rejects `--tenant` and
+  `LEAN_HOST_TENANTS`: a shim must execute only the validated OCI module, not
+  tenant-supplied paths.
+
 ## Get started
 
 You need Rust (the version in `rust-toolchain.toml`) with the `wasm32-wasip2`
@@ -189,9 +308,17 @@ include complete apps for islands, hydration, and Cloudflare Workers.
   the islands router.
 - `leptos_meta`, per-page CSP nonces and `tracing`.
 - Static assets: embedded, from a callback, from a directory, or served
-  natively by the custom host (`--assets`), with path traversal checks.
+  natively by the custom host (`--assets`), with path traversal checks and
+  optional `.br`/`.gz` precompressed variants.
+- Streamed `<Suspense>` responses, server-sent events, multipart or large
+  response bodies, and streamed chunked/large request uploads.
 - Outbound HTTP/HTTPS, timers and streamed responses.
 - Request limits: body size, `Content-Length` checks and timeouts.
+- Multi-tenant host routing by validated `Host` header, with isolated
+  per-tenant instance pools, memory limits, streaming slots, and static assets.
+- Kubernetes observability: Prometheus metrics, latency histograms, structured
+  JSON access logs with the incoming W3C `traceparent`, and graceful-drain
+  probes.
 - Multi-runtime targets: WASIp2 (`wasi`), WASIp3 (`wasip3`), WASIX (`wasix`),
   Cloudflare Workers (`workers`), and Kubernetes-native custom Wasmtime host.
 
