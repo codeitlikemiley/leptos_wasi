@@ -1450,6 +1450,40 @@ async fn tls_connection(
     connection(pool, reader, ConnWriter::Tls(writer)).await;
 }
 
+async fn accept_tls_loop(
+    listener: tokio::net::TcpListener,
+    pool: Rc<Pool>,
+    acceptor: TlsAcceptor,
+    max_handshakes: usize,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(max_handshakes));
+    loop {
+        let permit = tokio::select! {
+            biased;
+            permit = Arc::clone(&slots).acquire_owned() => {
+                let Ok(permit) = permit else {
+                    break;
+                };
+                permit
+            }
+            () = pool.state.notified_shutdown() => break,
+        };
+        let stream = tokio::select! {
+            biased;
+            accepted = listener.accept() => accepted?.0,
+            () = pool.state.notified_shutdown() => break,
+        };
+        tokio::task::spawn_local(tls_connection(
+            Rc::clone(&pool),
+            acceptor.clone(),
+            stream,
+            permit,
+        ));
+    }
+    drop(listener);
+    Ok(())
+}
+
 async fn connection<R: AsyncRead + Unpin + 'static>(
     pool: Rc<Pool>,
     reader: R,
@@ -1629,37 +1663,30 @@ fn worker(
             state: Arc::clone(&state),
             access_logger,
         });
-        let tls_handshake_slots = tls_acceptor.as_ref().map(|_| {
-            Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES_PER_WORKER))
-        });
-        loop {
-            tokio::select! {
-                biased;
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    if let (Some(acceptor), Some(slots)) =
-                        (&tls_acceptor, &tls_handshake_slots)
-                    {
-                        if let Ok(permit) = Arc::clone(slots).try_acquire_owned()
-                        {
-                            tokio::task::spawn_local(tls_connection(
-                                Rc::clone(&pool),
-                                acceptor.clone(),
-                                stream,
-                                permit,
-                            ));
-                        }
-                    } else {
+        if let Some(acceptor) = tls_acceptor {
+            accept_tls_loop(
+                listener,
+                Rc::clone(&pool),
+                acceptor,
+                MAX_CONCURRENT_TLS_HANDSHAKES_PER_WORKER,
+            )
+            .await?;
+        } else {
+            loop {
+                tokio::select! {
+                    biased;
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted?;
                         tokio::task::spawn_local(cleartext_connection(
                             Rc::clone(&pool),
                             stream,
                         ));
                     }
+                    () = pool.state.notified_shutdown() => break,
                 }
-                () = pool.state.notified_shutdown() => break,
             }
+            drop(listener);
         }
-        drop(listener);
         let _ = pool.state.wait_drained(shutdown_timeout).await;
         Ok(())
     })
@@ -2853,5 +2880,103 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("clean TLS drain exit");
+    }
+
+    #[tokio::test]
+    async fn tls_queued_connection_completes_after_handshake_saturation() {
+        use rustls_pki_types::ServerName;
+
+        let cert = tls::tests::generate_ephemeral_cert("saturation");
+        let acceptor = tls::load_acceptor(&cert.cert_path, &cert.key_path)
+            .expect("load test acceptor");
+        let addr = reserve_loopback_port();
+        let listener = tokio::net::TcpListener::from_std(
+            listener(addr).expect("bind listener"),
+        )
+        .expect("tokio listener");
+        let state = RuntimeState::new(1, k8s::MetricsMode::Disabled);
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            read_timeout: Duration::from_secs(2),
+            ..Options::default()
+        };
+        let pool = Rc::new(Pool {
+            routing: Routing::Single(TenantPool {
+                lanes: vec![Lane {
+                    engine: Engine::default(),
+                    pre: None,
+                    epoch: false,
+                    idle: RefCell::new(Vec::new()),
+                }],
+                assets: Assets::default(),
+                slots: Semaphore::new(1),
+                stream_slots: Semaphore::new(1),
+                max_memory: 0,
+            }),
+            options,
+            client: reqwest::Client::new(),
+            state: Arc::clone(&state),
+            access_logger: None,
+        });
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let server = tokio::task::spawn_local(accept_tls_loop(
+                    listener,
+                    Rc::clone(&pool),
+                    acceptor,
+                    1,
+                ));
+
+                // Occupy the single TLS handshake slot with a stalled TCP peer.
+                let stalled =
+                    TcpStream::connect(addr).await.expect("stalled connect");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+
+                // Start a second HTTPS client while saturated; it must wait in
+                // the kernel listen backlog rather than being accepted & dropped.
+                let connector = tls_test_connector(&cert.cert_path);
+                let queued = tokio::spawn(async move {
+                    let tcp =
+                        TcpStream::connect(addr).await.expect("queued connect");
+                    let mut tls_stream = connector
+                        .connect(
+                            ServerName::try_from("localhost").expect("sni"),
+                            tcp,
+                        )
+                        .await
+                        .expect("queued TLS handshake should succeed");
+                    tls_roundtrip(
+                        &mut tls_stream,
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    )
+                    .await
+                });
+                tokio::time::sleep(Duration::from_millis(25)).await;
+
+                // Free the handshake slot; the queued client must complete.
+                drop(stalled);
+                let response =
+                    tokio::time::timeout(Duration::from_secs(2), queued)
+                        .await
+                        .expect("queued client should not hang")
+                        .expect("queued task join");
+                assert!(
+                    response.starts_with("HTTP/1.1 200 OK")
+                        && response.ends_with("Hello, World!"),
+                    "unexpected response: {response}"
+                );
+
+                state.begin_drain();
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("accept loop should exit on shutdown")
+                    .expect("server join")
+                    .expect("accept loop ok");
+            })
+            .await;
     }
 }
