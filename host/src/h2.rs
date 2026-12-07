@@ -213,7 +213,9 @@ fn h2_to_io(error: h2::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, error)
 }
 
-fn parse_http1_response(raw: &[u8]) -> std::io::Result<(u16, &[u8], &[u8])> {
+pub(crate) fn parse_http1_response(
+    raw: &[u8],
+) -> std::io::Result<(u16, &[u8], &[u8])> {
     let head_end =
         raw.windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -244,7 +246,7 @@ fn parse_http1_response(raw: &[u8]) -> std::io::Result<(u16, &[u8], &[u8])> {
     Ok((status, headers_raw, body))
 }
 
-fn parse_status_code(line: &[u8]) -> Option<u16> {
+pub(crate) fn parse_status_code(line: &[u8]) -> Option<u16> {
     let sp = line.iter().position(|b| *b == b' ')?;
     let rest = line.get(sp + 1..)?;
     if rest.len() < 3 {
@@ -265,7 +267,7 @@ fn is_h2_forbidden_response_header(name: &[u8], value: &[u8]) -> bool {
             && !value.eq_ignore_ascii_case(b"trailers"))
 }
 
-fn build_response(
+pub(crate) fn build_response(
     status: u16,
     headers_raw: &[u8],
     extra_content_length: Option<u64>,
@@ -577,15 +579,15 @@ async fn drain_connection(
     .await;
 }
 
-struct ConvertedRequest<'a> {
-    method: &'a [u8],
-    target: &'a [u8],
-    headers: Vec<u8>,
-    content_length: Option<usize>,
-    expect_continue: bool,
+pub(crate) struct ConvertedRequest<'a> {
+    pub(crate) method: &'a [u8],
+    pub(crate) target: &'a [u8],
+    pub(crate) headers: Vec<u8>,
+    pub(crate) content_length: Option<usize>,
+    pub(crate) expect_continue: bool,
 }
 
-fn convert_request(
+pub(crate) fn convert_request(
     parts: &http::request::Parts,
     max_body: usize,
 ) -> std::result::Result<ConvertedRequest<'_>, u16> {

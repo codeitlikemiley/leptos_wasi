@@ -55,6 +55,7 @@ pub(crate) enum RequestProtocol {
     Http1,
     Https1,
     H2,
+    H3,
 }
 
 /// Shared runtime health, graceful-shutdown state, and Prometheus metrics.
@@ -69,6 +70,7 @@ pub struct RuntimeState {
     requests_http1: AtomicU64,
     requests_https1: AtomicU64,
     requests_h2: AtomicU64,
+    requests_h3: AtomicU64,
     compressed_br: AtomicU64,
     compressed_gzip: AtomicU64,
     tls_reloads_ok: AtomicU64,
@@ -100,6 +102,7 @@ impl RuntimeState {
             requests_http1: AtomicU64::new(0),
             requests_https1: AtomicU64::new(0),
             requests_h2: AtomicU64::new(0),
+            requests_h3: AtomicU64::new(0),
             compressed_br: AtomicU64::new(0),
             compressed_gzip: AtomicU64::new(0),
             tls_reloads_ok: AtomicU64::new(0),
@@ -238,6 +241,9 @@ impl RuntimeState {
             RequestProtocol::H2 => {
                 self.requests_h2.fetch_add(1, Ordering::Relaxed);
             }
+            RequestProtocol::H3 => {
+                self.requests_h3.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -329,6 +335,7 @@ impl RuntimeState {
         let plain_h1 = self.requests_http1.load(Ordering::Relaxed);
         let tls_h1 = self.requests_https1.load(Ordering::Relaxed);
         let tls_h2 = self.requests_h2.load(Ordering::Relaxed);
+        let tls_h3 = self.requests_h3.load(Ordering::Relaxed);
         let comp_br = self.compressed_br.load(Ordering::Relaxed);
         let comp_gzip = self.compressed_gzip.load(Ordering::Relaxed);
         let tls_ok = self.tls_reloads_ok.load(Ordering::Relaxed);
@@ -360,6 +367,7 @@ impl RuntimeState {
              lean_host_requests_by_protocol_total{{protocol=\"http1\"}} {plain_h1}\n\
              lean_host_requests_by_protocol_total{{protocol=\"https1\"}} {tls_h1}\n\
              lean_host_requests_by_protocol_total{{protocol=\"h2\"}} {tls_h2}\n\
+             lean_host_requests_by_protocol_total{{protocol=\"h3\"}} {tls_h3}\n\
              # HELP lean_host_compressed_responses_total Total responses dynamically compressed by encoding.\n\
              # TYPE lean_host_compressed_responses_total counter\n\
              lean_host_compressed_responses_total{{encoding=\"br\"}} {comp_br}\n\

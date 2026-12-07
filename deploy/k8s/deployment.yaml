@@ -38,6 +38,10 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            # Optional: uncomment when LEAN_HOST_HTTP3=true is enabled alongside TLS.
+            # - name: http3
+            #   containerPort: 8080
+            #   protocol: UDP
             - name: admin
               containerPort: 9090
               protocol: TCP
@@ -73,6 +77,9 @@ spec:
             #   value: "/etc/tls/tls.key"
             # - name: LEAN_HOST_TLS_RELOAD_SECS
             #   value: "30"
+            # Optional: enable HTTP/3 (QUIC) over UDP on the same port as TLS.
+            # - name: LEAN_HOST_HTTP3
+            #   value: "true"
           # volumeMounts:
           #   - name: tls-cert
           #     mountPath: /etc/tls

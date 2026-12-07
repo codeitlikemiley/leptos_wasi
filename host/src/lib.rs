@@ -15,6 +15,7 @@ mod assets;
 mod compress;
 mod crypto;
 mod h2;
+mod h3;
 mod imports;
 pub mod k8s;
 mod mailbox;
@@ -153,6 +154,9 @@ pub struct Options {
     /// Enable opt-in dynamic `br`/`gzip` compression for buffered text/HTML/JSON
     /// responses above 1 KiB (`--compress` / `LEAN_HOST_COMPRESS`). Off by default.
     pub compress: bool,
+    /// Enable opt-in HTTP/3 (QUIC) over UDP alongside TCP TLS (`--http3` /
+    /// `LEAN_HOST_HTTP3`). Requires TLS to be configured. Off by default.
+    pub http3: bool,
 }
 
 impl Default for Options {
@@ -187,6 +191,7 @@ impl Default for Options {
             tls_reload_interval: None,
             env: Vec::new(),
             compress: false,
+            http3: false,
         }
     }
 }
@@ -372,6 +377,11 @@ impl Options {
         {
             self.compress = parse_bool(&val).context("LEAN_HOST_COMPRESS")?;
         }
+        if let Some(val) = get("LEAN_HOST_HTTP3")
+            && !val.is_empty()
+        {
+            self.http3 = parse_bool(&val).context("LEAN_HOST_HTTP3")?;
+        }
         Ok(())
     }
 
@@ -463,6 +473,7 @@ impl Options {
                     pass_env_key(&mut self.env, key.trim(), &get_env)?;
                 }
                 "--compress" => self.compress = true,
+                "--http3" => self.http3 = true,
                 path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
                     module_from_arg = true;
@@ -721,6 +732,7 @@ struct Pool {
     client: reqwest::Client,
     state: Arc<RuntimeState>,
     access_logger: Option<k8s::AccessLogger>,
+    alt_svc: Option<Arc<str>>,
 }
 
 struct StreamContext {
@@ -927,6 +939,11 @@ impl Pool {
         {
             let status = parse_reply_status(out).unwrap_or(200);
             self.finish_observation(request, status, obs_start);
+            if let Some(alt_svc) = self.alt_svc.as_deref()
+                && matches!(writer, ConnWriter::Tls(_) | ConnWriter::H2(_))
+            {
+                maybe_insert_alt_svc_http1(out, alt_svc);
+            }
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         }
@@ -939,6 +956,11 @@ impl Pool {
                 out.extend_from_slice(b"Hello, World!");
             }
             self.finish_observation(request, 200, obs_start);
+            if let Some(alt_svc) = self.alt_svc.as_deref()
+                && matches!(writer, ConnWriter::Tls(_) | ConnWriter::H2(_))
+            {
+                maybe_insert_alt_svc_http1(out, alt_svc);
+            }
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         };
@@ -991,6 +1013,9 @@ impl Pool {
         host.response_headers.clear();
         host.declared_length = None;
         host.response_body.clear();
+        host.alt_svc = matches!(writer, ConnWriter::Tls(_) | ConnWriter::H2(_))
+            .then(|| self.alt_svc.clone())
+            .flatten();
         host.writer = Some(writer);
         host.target_at = None;
         #[cfg(feature = "count-calls")]
@@ -1166,7 +1191,7 @@ impl Pool {
             let streaming = host.streaming;
             drop(guest);
             if streaming {
-                writer.h2_reset(::h2::Reason::INTERNAL_ERROR);
+                writer.framed_reset(::h2::Reason::INTERNAL_ERROR);
                 return None;
             }
             return simple(writer, out, status, message).await;
@@ -1194,7 +1219,19 @@ impl Pool {
                 self.state.record_compression(enc);
             }
         }
-        let h2_reply = if !direct_reply && writer.is_h2() {
+        if let Some(alt_svc) = self.alt_svc.as_deref()
+            && matches!(writer, ConnWriter::Tls(_) | ConnWriter::H2(_))
+        {
+            if direct_reply {
+                maybe_insert_alt_svc_http1(out, alt_svc);
+            } else if !host.streaming {
+                maybe_append_alt_svc_headers(
+                    &mut host.response_headers,
+                    alt_svc,
+                );
+            }
+        }
+        let h2_reply = if !direct_reply && writer.is_framed() {
             if host.streaming {
                 H2Reply::StreamTail(std::mem::take(&mut host.response_body))
             } else {
@@ -1235,7 +1272,7 @@ impl Pool {
             }
             H2Reply::StreamTail(tail) => {
                 writer
-                    .h2_send_chunk(&tail, h2::StreamEnd::Final)
+                    .framed_send_chunk(&tail, h2::StreamEnd::Final)
                     .await
                     .ok()?;
             }
@@ -1246,7 +1283,7 @@ impl Pool {
                 body,
             } => {
                 writer
-                    .h2_send_buffered(
+                    .framed_send_buffered(
                         status,
                         &headers,
                         declared_length,
@@ -1910,6 +1947,59 @@ fn listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
+fn udp_listener(addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+pub(crate) fn maybe_append_alt_svc_headers(
+    headers_raw: &mut Vec<u8>,
+    alt_svc: &str,
+) {
+    for line in headers_raw.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && line[..colon].trim_ascii().eq_ignore_ascii_case(b"alt-svc")
+        {
+            return;
+        }
+    }
+    headers_raw.extend_from_slice(b"alt-svc: ");
+    headers_raw.extend_from_slice(alt_svc.as_bytes());
+    headers_raw.extend_from_slice(b"\r\n");
+}
+
+fn maybe_insert_alt_svc_http1(out: &mut Vec<u8>, alt_svc: &str) {
+    let Some(head_end) = out.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return;
+    };
+    let head = &out[..head_end];
+    if let Some(first_eol) = head.windows(2).position(|w| w == b"\r\n") {
+        let headers = &head[first_eol + 2..];
+        for line in headers.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(colon) = line.iter().position(|&b| b == b':')
+                && line[..colon].trim_ascii().eq_ignore_ascii_case(b"alt-svc")
+            {
+                return;
+            }
+        }
+    }
+    let header = format!("\r\nalt-svc: {alt_svc}");
+    let insert_at = head_end;
+    let tail = out.split_off(insert_at);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&tail);
+}
+
 fn worker(
     routing: RoutingBlueprint,
     options: Options,
@@ -1917,14 +2007,35 @@ fn worker(
     bound_workers: Arc<AtomicUsize>,
     access_logger: Option<k8s::AccessLogger>,
     tls_acceptor: Option<TlsAcceptor>,
+    quic_config: Option<quinn::ServerConfig>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
-        let listener =
-            tokio::net::TcpListener::from_std(listener(options.addr)?)?;
+        let std_tcp = listener(options.addr)?;
+        let bound_addr = std_tcp.local_addr()?;
+        let listener = tokio::net::TcpListener::from_std(std_tcp)?;
+        let (h3_endpoint, alt_svc) = if let Some(quic_cfg) = quic_config {
+            let std_udp = udp_listener(bound_addr).with_context(|| {
+                format!("failed to bind HTTP/3 UDP listener on {bound_addr}")
+            })?;
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(quic_cfg),
+                std_udp,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .context("failed to initialize QUIC endpoint")?;
+            let alt = Arc::<str>::from(format!(
+                "h3=\":{}\"; ma=86400",
+                bound_addr.port()
+            ));
+            (Some(endpoint), Some(alt))
+        } else {
+            (None, None)
+        };
         if bound_workers.fetch_add(1, Ordering::AcqRel) + 1 == options.threads {
             state.set_ready();
         }
@@ -1939,9 +2050,18 @@ fn worker(
             client,
             state: Arc::clone(&state),
             access_logger,
+            alt_svc,
         });
         if let Some(acceptor) = tls_acceptor {
             let h2_conns = Rc::new(h2::ConnTracker::new());
+            let h3_conns = Rc::new(h2::ConnTracker::new());
+            let h3_task = h3_endpoint.as_ref().map(|endpoint| {
+                tokio::task::spawn_local(h3::accept_loop(
+                    endpoint.clone(),
+                    Rc::clone(&pool),
+                    Rc::clone(&h3_conns),
+                ))
+            });
             accept_tls_loop(
                 listener,
                 Rc::clone(&pool),
@@ -1950,9 +2070,20 @@ fn worker(
                 Rc::clone(&h2_conns),
             )
             .await?;
+            if let Some(task) = h3_task {
+                let _ = task.await;
+            }
             let drain_deadline = tokio::time::Instant::now() + shutdown_timeout;
             let _ = pool.state.wait_drained(shutdown_timeout).await;
             h2_conns.wait_closed(drain_deadline).await;
+            h3_conns.wait_closed(drain_deadline).await;
+            if let Some(endpoint) = h3_endpoint {
+                let _ = tokio::time::timeout_at(
+                    drain_deadline,
+                    endpoint.wait_idle(),
+                )
+                .await;
+            }
         } else {
             loop {
                 tokio::select! {
@@ -2443,7 +2574,7 @@ pub fn run_with_source(
     for &epoch in epochs {
         engines.push((engine(&options, epoch)?, epoch));
     }
-    let (tls_acceptor, tls_reloader) = load_tls_bundle(&options)?;
+    let (tls_acceptor, quic_config, tls_reloader) = load_tls_bundle(&options)?;
     let routing = build_routing_blueprint(&options, source, &engines)?;
     let admin_listener = match options.admin_addr {
         Some(addr) => {
@@ -2482,6 +2613,7 @@ pub fn run_with_source(
                 bound_workers,
                 access_logger,
                 tls_acceptor,
+                quic_config,
             ) = (
                 routing.clone(),
                 (*options).clone(),
@@ -2489,6 +2621,7 @@ pub fn run_with_source(
                 Arc::clone(&bound_workers),
                 access_logger.clone(),
                 tls_acceptor.clone(),
+                quic_config.clone(),
             );
             std::thread::spawn(move || {
                 let result = worker(
@@ -2498,6 +2631,7 @@ pub fn run_with_source(
                     bound_workers,
                     access_logger,
                     tls_acceptor,
+                    quic_config,
                 );
                 if result.is_err() {
                     state.begin_drain();
@@ -2524,9 +2658,13 @@ pub fn run_with_source(
 
 type TlsReloaderConfig = (Arc<tls::DynamicCertResolver>, Option<Duration>);
 
-fn load_tls_bundle(
-    options: &Options,
-) -> Result<(Option<TlsAcceptor>, Option<TlsReloaderConfig>)> {
+type LoadedTls = (
+    Option<TlsAcceptor>,
+    Option<quinn::ServerConfig>,
+    Option<TlsReloaderConfig>,
+);
+
+fn load_tls_bundle(options: &Options) -> Result<LoadedTls> {
     let tenant_certs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> =
         options
             .tenants
@@ -2540,12 +2678,28 @@ fn load_tls_bundle(
         options.tls_key.as_deref(),
         &tenant_certs,
     )?;
+    if options.http3 && tls_bundle.is_none() {
+        bail!(
+            "--http3 requires TLS (--tls-cert/--tls-key or per-tenant tls-cert/tls-key)"
+        );
+    }
     Ok(match tls_bundle {
-        Some(bundle) => (
-            Some(bundle.acceptor),
-            Some((bundle.reloader, options.tls_reload_interval)),
-        ),
-        None => (None, None),
+        Some(bundle) => {
+            let quic = if options.http3 {
+                Some(bundle.build_quic_server_config(
+                    options.threads,
+                    options.read_timeout,
+                )?)
+            } else {
+                None
+            };
+            (
+                Some(bundle.acceptor),
+                quic,
+                Some((bundle.reloader, options.tls_reload_interval)),
+            )
+        }
+        None => (None, None, None),
     })
 }
 
@@ -3357,6 +3511,7 @@ mod tests {
             client: reqwest::Client::new(),
             state: Arc::clone(&state),
             access_logger: None,
+            alt_svc: None,
         });
 
         let local = tokio::task::LocalSet::new();
@@ -4013,5 +4168,254 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("clean TLS SNI exit");
+    }
+
+    #[test]
+    fn http3_cli_and_env_parsing_and_tls_requirement() {
+        let env_opts = Options::parse_from_env_and_args(
+            &["LEAN_HOST_HTTP3=true".to_owned()],
+            vec!["--static".to_owned()],
+        )
+        .expect("parse LEAN_HOST_HTTP3");
+        assert!(env_opts.http3);
+
+        let cli_opts = Options::parse_from(vec![
+            "--static".to_owned(),
+            "--http3".to_owned(),
+        ])
+        .expect("parse --http3");
+        assert!(cli_opts.http3);
+
+        let Err(err) = load_tls_bundle(&cli_opts) else {
+            panic!("--http3 without TLS must fail");
+        };
+        assert!(
+            err.to_string().contains("--http3 requires TLS"),
+            "unexpected error: {err}"
+        );
+    }
+
+    async fn h3_connect(
+        addr: SocketAddr,
+        server_name: &str,
+        cert_path: &Path,
+    ) -> (
+        quinn::Endpoint,
+        ::h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    ) {
+        use rustls_pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pki_types::CertificateDer::pem_file_iter(cert_path)
+            .expect("read cert")
+        {
+            roots.add(cert.expect("parse cert")).expect("add root cert");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+                .expect("quic client crypto");
+        let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        let mut endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().expect("loopback"))
+                .expect("client udp endpoint");
+        endpoint.set_default_client_config(client_cfg);
+        let conn = endpoint
+            .connect(addr, server_name)
+            .expect("start quic connect")
+            .await
+            .expect("quic handshake");
+        let (mut driver, send_req) =
+            ::h3::client::new(h3_quinn::Connection::new(conn))
+                .await
+                .expect("h3 client");
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        (endpoint, send_req)
+    }
+
+    async fn h3_request(
+        send_req: &mut ::h3::client::SendRequest<
+            h3_quinn::OpenStreams,
+            bytes::Bytes,
+        >,
+        method: http::Method,
+        uri: &str,
+        body: Option<&[u8]>,
+    ) -> (http::StatusCode, http::HeaderMap, Vec<u8>) {
+        use bytes::Buf;
+        let mut builder = http::Request::builder().method(method).uri(uri);
+        if let Some(payload) = body {
+            builder = builder.header(
+                http::header::CONTENT_LENGTH,
+                payload.len().to_string(),
+            );
+        }
+        let req = builder.body(()).expect("build h3 request");
+        let mut stream =
+            send_req.send_request(req).await.expect("send h3 request");
+        if let Some(payload) = body {
+            stream
+                .send_data(bytes::Bytes::copy_from_slice(payload))
+                .await
+                .expect("send h3 body");
+        }
+        stream.finish().await.expect("finish h3 request");
+        let resp = stream.recv_response().await.expect("recv h3 response");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let mut out = Vec::new();
+        while let Some(mut chunk) =
+            stream.recv_data().await.expect("recv h3 data")
+        {
+            let bytes = chunk.copy_to_bytes(chunk.remaining());
+            out.extend_from_slice(&bytes);
+        }
+        (status, headers, out)
+    }
+
+    async fn assert_h3_roundtrips(
+        addr: SocketAddr,
+        server_name: &str,
+        cert_path: &Path,
+    ) {
+        let (_ep, mut client) = h3_connect(addr, server_name, cert_path).await;
+
+        let (status, headers, body) = h3_request(
+            &mut client,
+            http::Method::GET,
+            &format!("https://{server_name}/"),
+            None,
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(body, b"Hello, World!");
+        assert!(
+            !headers.contains_key("alt-svc"),
+            "HTTP/3 responses must not advertise Alt-Svc"
+        );
+
+        let (status, headers, body) = h3_request(
+            &mut client,
+            http::Method::HEAD,
+            &format!("https://{server_name}/"),
+            None,
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(body, b"");
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("13")
+        );
+
+        let (status, _headers, body) = h3_request(
+            &mut client,
+            http::Method::POST,
+            &format!("https://{server_name}/submit"),
+            Some(b"hello-h3"),
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(body, b"Hello, World!");
+
+        let mut c1 = client.clone();
+        let mut c2 = client.clone();
+        let u1 = format!("https://{server_name}/one");
+        let u2 = format!("https://{server_name}/two");
+        let (r1, r2) = tokio::join!(
+            h3_request(&mut c1, http::Method::GET, &u1, None),
+            h3_request(&mut c2, http::Method::GET, &u2, None),
+        );
+        assert_eq!(r1.0, http::StatusCode::OK);
+        assert_eq!(r2.0, http::StatusCode::OK);
+    }
+
+    #[test]
+    fn http3_serves_multiplexed_get_head_post_alt_svc_sni_and_drains() {
+        let cert = tls::tests::generate_ephemeral_cert("h3-default");
+        let tenant_cert = tls::tests::generate_ephemeral_cert_for_host(
+            "h3-alpha",
+            "alpha.example",
+        );
+        let probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            http3: true,
+            tenants: vec![TenantConfig {
+                host: "alpha.example".into(),
+                module: "static".into(),
+                assets: Vec::new(),
+                instances_per_thread: None,
+                max_memory: None,
+                env: Vec::new(),
+                tls_cert: Some(tenant_cert.cert_path.clone()),
+                tls_key: Some(tenant_cert.key_path.clone()),
+            }],
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.is_ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "HTTP/3 server did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // TCP HTTPS response advertises Alt-Svc for HTTP/3 on the same port.
+        let tcp_resp = https_get_with_sni(addr, "alpha.example");
+        let expected_alt =
+            format!("alt-svc: h3=\":{}\"; ma=86400", addr.port());
+        assert!(
+            tcp_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                && tcp_resp.to_ascii_lowercase().contains(&expected_alt),
+            "expected 200 OK with {expected_alt:?} on TCP HTTPS, got: {tcp_resp:?}"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test rt");
+        rt.block_on(assert_h3_roundtrips(
+            addr,
+            "alpha.example",
+            &tenant_cert.cert_path,
+        ));
+
+        let metrics = state.render_prometheus();
+        assert!(
+            metrics.contains(
+                "lean_host_requests_by_protocol_total{protocol=\"h3\"} 5"
+            ),
+            "expected 5 h3 requests in metrics, got:\n{metrics}"
+        );
+
+        state.begin_drain();
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean HTTP/3 exit");
     }
 }

@@ -13,6 +13,11 @@ spec:
       port: 80
       targetPort: http
       protocol: TCP
+    # Optional: uncomment when LEAN_HOST_HTTP3=true is enabled alongside TLS.
+    # - name: http3
+    #   port: 443
+    #   targetPort: http3
+    #   protocol: UDP
     - name: metrics
       port: 9090
       targetPort: admin

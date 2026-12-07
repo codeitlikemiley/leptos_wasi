@@ -511,6 +511,9 @@ pub(crate) struct Host {
     /// The connection, lent to the store for the duration of one request so
     /// a response can be streamed while the guest waits on host I/O.
     pub writer: Option<ConnWriter>,
+    /// Optional `Alt-Svc` header value advertised on TCP HTTPS responses when
+    /// HTTP/3 is active.
+    pub alt_svc: Option<Arc<str>>,
     /// Explicitly configured guest environment variables (`wasi:cli/environment`).
     pub env: Arc<[(String, String)]>,
     /// Lazily OS-seeded per-instance `ChaCha20` CSPRNG for `wasi:random`.
@@ -547,6 +550,7 @@ impl Host {
             response_body: Vec::new(),
             streaming: false,
             writer: None,
+            alt_svc: None,
             env,
             rng: None,
             #[cfg(feature = "count-calls")]
@@ -802,13 +806,21 @@ async fn flush_streamed(cx: &mut Cx<'_>) -> Result<()> {
     let Some(mut writer) = host.writer.take() else {
         return Ok(());
     };
-    let written = if writer.is_h2() {
+    let written = if writer.is_framed() {
         let mut res = Ok(());
         if !host.streaming {
+            if let Some(alt_svc) = host.alt_svc.clone() {
+                crate::maybe_append_alt_svc_headers(
+                    &mut host.response_headers,
+                    &alt_svc,
+                );
+            }
             let status = host.status;
             let declared_length = host.declared_length;
             let headers = std::mem::take(&mut host.response_headers);
-            res = writer.h2_send_head(status, &headers, declared_length);
+            res = writer
+                .framed_send_head(status, &headers, declared_length)
+                .await;
             cx.data_mut().response_headers = headers;
             cx.data_mut().streaming = true;
         }
@@ -816,13 +828,19 @@ async fn flush_streamed(cx: &mut Cx<'_>) -> Result<()> {
         let body = std::mem::take(&mut cx.data_mut().response_body);
         if res.is_ok() && !is_head && !body.is_empty() {
             res = writer
-                .h2_send_chunk(&body, crate::h2::StreamEnd::More)
+                .framed_send_chunk(&body, crate::h2::StreamEnd::More)
                 .await;
         }
         res
     } else {
         let mut out = Vec::new();
         if !host.streaming {
+            if let Some(alt_svc) = host.alt_svc.clone() {
+                crate::maybe_append_alt_svc_headers(
+                    &mut host.response_headers,
+                    &alt_svc,
+                );
+            }
             host.write_head(&mut out, Framing::Chunked);
             host.streaming = true;
         }
