@@ -265,6 +265,8 @@ noted; raw CSVs in [`benchmarks/host/results`](../benchmarks/host/results).
 | 8: tracing, hardening | App code within 1.6% (`/cached` −3.1%, rerun +4.8%); host timeouts within 2% on `/json` (`/cached` −4.8%, rerun +1.8%) |
 | Mailbox ABI ([PR #59](https://github.com/codeitlikemiley/leptos_wasi/pull/59)) | 1 CPU: `/json` +9.7%, `/users/12345` +13.8%, SSR `/` +7.3%, `/cached` +14.7%; compare `get_count` +8.6% (4 CPUs) |
 | One-scan `<head>` ([PR #60](https://github.com/codeitlikemiley/leptos_wasi/pull/60)) | Compare custom host (1 CPU / 4 CPUs): counter +24.1% / +20.5%, about +31.9% / +33.3%, nav +32.9% / +34.5%; `wasmtime serve` counter +7.6% (1 CPU) |
+| Direct TLS HTTP/1.1 ([PR #83](https://github.com/codeitlikemiley/leptos_wasi/pull/83)) | Cleartext `ab1.sh` (1 CPU): `/json` −0.05%, `/users/12345` +0.01%, `/` −1.83%, `/cached` −0.86% |
+| Direct TLS HTTP/2 + ALPN fallback ([PR #84](https://github.com/codeitlikemiley/leptos_wasi/pull/84)) | Cleartext `ab1.sh` (1 CPU): `/json` −2.33%, `/users/12345` +0.54%, `/` +0.43%, `/cached` +0.37%; compare 1-CPU POSTs: `get_count` −0.88%, `increment_count` −1.79% |
 
 ### Wasmtime `Config` sweep (`wasmtime serve`)
 
@@ -292,6 +294,22 @@ No setting gives a gain outside the ±5% spread.
 | `GET /api/hello` (JSON) | 102,488 / 1.45 ms | 104,208 / 1.40 ms (+1.7%) | 1.03× |
 
 See [`benchmarks/compare/wasix/README.md`](../benchmarks/compare/wasix/README.md) for full 7-endpoint numbers and root-cause details.
+
+### Direct TLS (HTTP/1.1 and HTTP/2)
+
+All 7 `benchmarks/compare` endpoints on `lean-wasmtime-host` (`2bacb75`, 4 server CPUs `0-3`, 4 client CPUs `4-7`, 100% HTTP 200, 0 errors). Cleartext HTTP/1.1 uses 5 rotated interleaved rounds (`-c 64`); HTTPS HTTP/1.1 (`-c 64`) and multiplexed HTTPS HTTP/2 (`-c 4 -p 16`, 64 concurrent streams) use 3 interleaved rounds:
+
+| Endpoint | Cleartext HTTP/1.1 (req/s / p99) | HTTPS HTTP/1.1 (req/s / p99) | HTTPS HTTP/2 (req/s / p99) |
+|---|---:|---:|---:|
+| counter page (`GET /`) | 60,352 / 1.77 ms | 53,000 / 2.27 ms | 30,714 / 3.09 ms |
+| about page (`GET /about`) | 112,208 / 0.91 ms | 93,124 / 1.25 ms | 84,094 / 1.42 ms |
+| islands-router nav (`GET /about`) | 111,992 / 0.91 ms | 96,169 / 1.26 ms | 79,132 / 2.08 ms |
+| `POST /api/get_count` | 281,446 / 0.43 ms | 241,215 / 0.52 ms | 201,781 / 0.54 ms |
+| `POST /api/increment_count` | 238,147 / 0.51 ms | 205,149 / 0.62 ms | 161,749 / 0.66 ms |
+| `GET /api/hello` (JSON) | 360,064 / 0.41 ms | 296,481 / 1.23 ms | 254,354 / 0.44 ms |
+| static `counter.js` | 315,705 / 1.59 ms | 96,612 / 3.85 ms | 109,545 / 1.11 ms |
+
+On the `benchmarks/host` parity app (`lean-core.wasm`, 4 CPUs, 64 concurrent requests, 3 rounds), multiplexed HTTPS HTTP/2 (`-c 4 -p 16`) reached 326k req/s (0.40 ms p99) on `/json` and 357k req/s (0.37 ms p99) on `/users/12345`.
 
 ## Reproduce
 
