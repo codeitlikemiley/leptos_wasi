@@ -6,12 +6,17 @@ with islands, split browser wasm and embedded assets.
 
 ## Requirements
 
+Run [`scripts/setup-dev.sh`](../scripts/setup-dev.sh) on a fresh Linux machine
+or Devin session to install these pinned tools, or install them manually:
+
 - Rust, the version pinned in [`rust-toolchain.toml`](../rust-toolchain.toml),
   with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 - [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) 1.243 or
   later, to extract the core module the custom host runs.
 - [`cargo-leptos`](https://github.com/leptos-rs/cargo-leptos) 0.3.13, only if
   the app has a browser build (hydration or islands).
+- [`tailwindcss`](https://github.com/tailwindlabs/tailwindcss) 4, only for
+  the styled examples and comparison app.
 - Wasmtime 50, only to run the component on `wasmtime serve`.
 
 ## 1. Create the crate

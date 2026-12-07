@@ -225,6 +225,27 @@ Operational caveats:
 You need Rust (the version in `rust-toolchain.toml`) with the `wasm32-wasip2`
 target, and [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools).
 
+On a fresh Linux machine or Devin session, install the pinned toolchain and
+warm the Rust dependency cache with:
+
+```sh
+./scripts/setup-dev.sh
+# Load the new Rust installation into this shell if Cargo was not already on PATH.
+if ! command -v cargo >/dev/null 2>&1; then
+  . "${CARGO_HOME:-$HOME/.cargo}/env"
+fi
+```
+
+Then build and open the styled counter demo on the custom host:
+
+```sh
+./scripts/run-counter-demo.sh
+```
+
+It serves `http://127.0.0.1:8090` by default; set `PORT` to change the port.
+The counter, hydrate, and islands demos use Tailwind through `cargo-leptos`;
+`examples/cf-counter` uses a hand-written static stylesheet.
+
 **1. Write the app.** Add the adapter, and patch the router so routed pages
 render faster:
 

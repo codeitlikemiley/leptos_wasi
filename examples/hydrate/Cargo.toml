@@ -42,6 +42,7 @@ hydrate = [
 [package.metadata.leptos]
 output-name = "hydrate"
 site-root = "target/site"
+tailwind-input-file = "input.css"
 site-pkg-dir = "pkg"
 lib-features = ["hydrate"]
 lib-default-features = false

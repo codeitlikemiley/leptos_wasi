@@ -103,7 +103,13 @@ pub fn App() -> impl IntoView {
 
 #[component]
 fn Home() -> impl IntoView {
-    view! { <main><h1>"Leptos HTTP parity"</h1><p id="ssr-marker">"simple SSR page"</p></main> }
+    view! {
+        <main class="card">
+            <p class="eyebrow">"Lean adapter"</p>
+            <h1>"Leptos HTTP parity"</h1>
+            <p id="ssr-marker">"simple SSR page"</p>
+        </main>
+    }
 }
 
 /// The shell is flushed first; the suspended part follows 50 ms later.
@@ -117,10 +123,13 @@ fn Slow() -> impl IntoView {
         },
     );
     view! {
-        <p id="early">"early content"</p>
-        <Suspense fallback=|| "loading">
-            {move || Suspend::new(async move { view! { <p id="late">{late.await}</p> } })}
-        </Suspense>
+        <main class="card">
+            <p class="eyebrow">"Streaming SSR"</p>
+            <p id="early">"early content"</p>
+            <Suspense fallback=|| "loading">
+                {move || Suspend::new(async move { view! { <p id="late">{late.await}</p> } })}
+            </Suspense>
+        </main>
     }
 }
 
@@ -137,14 +146,52 @@ fn Teapot() -> impl IntoView {
     for cookie in ["a=1", "b=2"] {
         response.append_header(SET_COOKIE, HeaderValue::from_static(cookie));
     }
-    view! { <p>"teapot"</p> }
+    view! { <main class="card"><p>"teapot"</p></main> }
 }
+
+const APP_CSS: &[u8] = br#"
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: #1a2332;
+  color: #e2e8f0;
+}
+.card {
+  width: min(28rem, 100%);
+  padding: 2rem;
+  text-align: center;
+  background: #263343;
+  border: 1px solid #3a4a5c;
+  border-radius: 1rem;
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.35);
+}
+.eyebrow {
+  margin: 0 0 0.5rem;
+  color: #00d4aa;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+h1 { margin: 0 0 0.75rem; color: white; font-size: 2rem; font-weight: 500; }
+p { color: #8b9cb8; }
+"#;
 
 fn shell() -> impl IntoView {
     view! {
         <!DOCTYPE html>
         <html lang="en">
-            <head><meta charset="utf-8" /><title>"Leptos HTTP parity"</title></head>
+            <head>
+                <meta charset="utf-8" />
+                <meta name="viewport" content="width=device-width, initial-scale=1" />
+                <link rel="stylesheet" href="/pkg/app.css" />
+                <title>"Leptos HTTP parity"</title>
+            </head>
             <body>{if option_env!("NO_ROUTER").is_some() { leptos::either::Either::Left(view!{<Home />}) } else { leptos::either::Either::Right(view!{<App />}) }}</body>
         </html>
     }
@@ -163,10 +210,10 @@ thread_local! {
         })
         .assets(
             "/pkg",
-            Assets::embedded(&[(
-                "app.js",
-                b"console.log(\"Hello, World!\");\n",
-            )]),
+            Assets::embedded(&[
+                ("app.js", b"console.log(\"Hello, World!\");\n" as &[u8]),
+                ("app.css", APP_CSS),
+            ]),
         )
         .cache_ssr(&["/cached"])
         .ssr(shell);
