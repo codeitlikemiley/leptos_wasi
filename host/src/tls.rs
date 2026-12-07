@@ -2,8 +2,9 @@
 //!
 //! Cleartext HTTP/1.1 connections stay on [`ConnWriter::Tcp`] with no TLS state
 //! or trait-object dispatch. When `--tls-cert` and `--tls-key` are configured,
-//! accepted sockets complete a bounded TLS handshake (ALPN `http/1.1`) and run
-//! the same HTTP/1.1 connection loop over [`ConnWriter::Tls`].
+//! accepted sockets complete a bounded TLS handshake negotiating ALPN `h2` or
+//! `http/1.1`, running HTTP/2 via [`ConnWriter::H2`] or falling back to the
+//! HTTP/1.1 connection loop over [`ConnWriter::Tls`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,17 +19,23 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-/// Write half of either a cleartext TCP socket or a TLS-wrapped TCP socket.
+/// Write half of a cleartext TCP socket, a TLS HTTP/1.1 socket, or an HTTP/2
+/// stream responder.
 ///
-/// Using a concrete two-variant enum keeps `wasmtime::Store<Host>` non-generic
-/// (so guest instances remain reusable across connections) without boxing or
-/// vtable dispatch on the cleartext fast path.
+/// Using a concrete enum keeps `wasmtime::Store<Host>` non-generic (so guest
+/// instances remain reusable across connections) without trait-object dispatch
+/// on the cleartext fast path.
 pub(crate) enum ConnWriter {
     Tcp(OwnedWriteHalf),
     Tls(WriteHalf<TlsStream<TcpStream>>),
+    H2(Box<crate::h2::H2Responder>),
 }
 
 impl ConnWriter {
+    pub(crate) const fn is_h2(&self) -> bool {
+        matches!(self, Self::H2(_))
+    }
+
     /// Writes all of `buf` to the underlying transport.
     pub(crate) async fn write_all(
         &mut self,
@@ -40,13 +47,47 @@ impl ConnWriter {
                 writer.write_all(buf).await?;
                 writer.flush().await
             }
+            Self::H2(responder) => responder.send_http1(buf).await,
+        }
+    }
+
+    /// Sends HTTP/2 streaming response headers without HTTP/1.1 chunked framing.
+    pub(crate) fn h2_send_head(
+        &mut self,
+        status: u16,
+        headers_raw: &[u8],
+        declared_length: Option<u64>,
+    ) -> std::io::Result<()> {
+        if let Self::H2(responder) = self {
+            return responder.send_head(status, headers_raw, declared_length);
+        }
+        Ok(())
+    }
+
+    /// Sends one HTTP/2 streaming body chunk (or finishes the stream).
+    pub(crate) async fn h2_send_chunk(
+        &mut self,
+        data: &[u8],
+        end: crate::h2::StreamEnd,
+    ) -> std::io::Result<()> {
+        if let Self::H2(responder) = self {
+            return responder.send_chunk(data, end).await;
+        }
+        Ok(())
+    }
+
+    /// Resets an open HTTP/2 stream (no-op for HTTP/1.1 transports).
+    pub(crate) fn h2_reset(&mut self, reason: h2::Reason) {
+        if let Self::H2(responder) = self {
+            responder.reset(reason);
         }
     }
 
     /// Sends a bounded TLS `close_notify` alert before dropping the writer so
     /// peers observe a clean TLS EOF rather than unexpected truncation.
     ///
-    /// Cleartext TCP connections return immediately with no extra syscall.
+    /// Cleartext TCP and HTTP/2 connections return immediately (HTTP/2 closes
+    /// at the connection level via `GOAWAY` + `poll_closed`).
     pub(crate) async fn shutdown(&mut self, timeout: std::time::Duration) {
         if let Self::Tls(writer) = self {
             let bound = timeout.min(std::time::Duration::from_secs(2));
@@ -56,7 +97,8 @@ impl ConnWriter {
 }
 
 /// Loads a PEM certificate chain and private key from disk and constructs a
-/// [`TlsAcceptor`] configured for HTTP/1.1 (ALPN `http/1.1`).
+/// [`TlsAcceptor`] configured for HTTP/2 with HTTP/1.1 fallback (ALPN `h2`,
+/// `http/1.1`).
 pub(crate) fn load_acceptor(
     cert_path: &Path,
     key_path: &Path,
@@ -100,7 +142,7 @@ pub(crate) fn load_acceptor(
                 key_path.display()
             )
         })?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 

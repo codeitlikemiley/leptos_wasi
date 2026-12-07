@@ -648,16 +648,36 @@ async fn flush_streamed(cx: &mut Cx<'_>) -> Result<()> {
     let Some(mut writer) = host.writer.take() else {
         return Ok(());
     };
-    let mut out = Vec::new();
-    if !host.streaming {
-        host.write_head(&mut out, Framing::Chunked);
-        host.streaming = true;
-    }
-    if host.method != b"HEAD" {
-        write_chunk(&mut out, &host.response_body);
-    }
-    host.response_body.clear();
-    let written = writer.write_all(&out).await;
+    let written = if writer.is_h2() {
+        let mut res = Ok(());
+        if !host.streaming {
+            let status = host.status;
+            let declared_length = host.declared_length;
+            let headers = std::mem::take(&mut host.response_headers);
+            res = writer.h2_send_head(status, &headers, declared_length);
+            cx.data_mut().response_headers = headers;
+            cx.data_mut().streaming = true;
+        }
+        let is_head = cx.data().method == b"HEAD";
+        let body = std::mem::take(&mut cx.data_mut().response_body);
+        if res.is_ok() && !is_head && !body.is_empty() {
+            res = writer
+                .h2_send_chunk(&body, crate::h2::StreamEnd::More)
+                .await;
+        }
+        res
+    } else {
+        let mut out = Vec::new();
+        if !host.streaming {
+            host.write_head(&mut out, Framing::Chunked);
+            host.streaming = true;
+        }
+        if host.method != b"HEAD" {
+            write_chunk(&mut out, &host.response_body);
+        }
+        host.response_body.clear();
+        writer.write_all(&out).await
+    };
     cx.data_mut().writer = Some(writer);
     // A closed client is reported when the response is finished.
     let _ = written;

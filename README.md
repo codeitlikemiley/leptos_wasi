@@ -99,13 +99,13 @@ comparison app is on
 
 ## Custom host operations
 
-### Direct TLS (HTTPS/1.1)
+### Direct TLS (HTTP/2 and HTTP/1.1)
 
 TLS is disabled by default so the cleartext HTTP/1.1 fast path has zero
 overhead. Pass `--tls-cert` and `--tls-key` (or `LEAN_HOST_TLS_CERT` and
 `LEAN_HOST_TLS_KEY`) to terminate TLS directly on `--addr` using `rustls`
-(ALPN `http/1.1`), while `--admin-addr` stays cleartext HTTP/1.1 for probes and
-Prometheus scrapes:
+(ALPN `h2` with automatic `http/1.1` fallback), while `--admin-addr` stays
+cleartext HTTP/1.1 for probes and Prometheus scrapes:
 
 ```sh
 lean-wasmtime-host --addr 0.0.0.0:8443 --admin-addr 127.0.0.1:9090 \
@@ -223,8 +223,10 @@ actually streams.
 
 Operational caveats:
 
-- `lean-wasmtime-host` speaks cleartext HTTP/1.1 only; terminate TLS and
-  HTTP/2 at an ingress, load balancer, or edge proxy.
+- `lean-wasmtime-host` defaults to cleartext HTTP/1.1 for zero-overhead
+  proxying behind an ingress or load balancer; pass `--tls-cert` and
+  `--tls-key` to serve direct HTTPS (`h2` + `http/1.1` fallback) without a
+  proxy.
 - Native `--assets` and per-tenant assets are read into memory at startup.
   Changing files requires a restart or rolling deployment, and very large
   asset trees increase pod memory use.
