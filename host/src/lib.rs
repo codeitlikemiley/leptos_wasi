@@ -12,10 +12,13 @@
 //! and future `containerd-shim-wasm` shims can share the exact same runtime.
 
 mod assets;
+mod compress;
+mod crypto;
 mod h2;
 mod imports;
 pub mod k8s;
 mod mailbox;
+mod rng;
 mod stream_body;
 mod tenant;
 mod tls;
@@ -79,6 +82,10 @@ pub enum ModuleSource {
 /// Configuration for [`run`], [`run_with_state`], [`run_with_source`], and
 /// [`precompile`].
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flag options naturally carry independent boolean toggles"
+)]
 pub struct Options {
     /// Listen address for HTTP traffic (default: `127.0.0.1:8080`).
     pub addr: SocketAddr,
@@ -136,6 +143,12 @@ pub struct Options {
     pub tls_cert: Option<std::path::PathBuf>,
     /// Optional PEM-encoded TLS private key paired with [`Self::tls_cert`].
     pub tls_key: Option<std::path::PathBuf>,
+    /// Explicit guest environment variables (`wasi:cli/environment`). Empty by
+    /// default so host process secrets are never leaked to guests.
+    pub env: Vec<(String, String)>,
+    /// Enable opt-in dynamic `br`/`gzip` compression for buffered text/HTML/JSON
+    /// responses above 1 KiB (`--compress` / `LEAN_HOST_COMPRESS`). Off by default.
+    pub compress: bool,
 }
 
 impl Default for Options {
@@ -167,6 +180,8 @@ impl Default for Options {
             precompile_out: None,
             tls_cert: None,
             tls_key: None,
+            env: Vec::new(),
+            compress: false,
         }
     }
 }
@@ -181,8 +196,9 @@ impl Options {
     /// mutually exclusive.
     pub fn parse() -> Result<Self> {
         let mut options = Self::default();
-        options.apply_env()?;
-        options.apply_args(std::env::args().skip(1).collect())?;
+        let lookup = |key: &str| std::env::var(key).ok();
+        options.apply_env_lookup(lookup)?;
+        options.apply_args(std::env::args().skip(1).collect(), lookup)?;
         Ok(options)
     }
 
@@ -194,7 +210,8 @@ impl Options {
     /// Returns an error if any argument is malformed or mutually exclusive.
     pub fn parse_from(args: Vec<String>) -> Result<Self> {
         let mut options = Self::default();
-        options.apply_args(args)?;
+        let lookup = |key: &str| std::env::var(key).ok();
+        options.apply_args(args, lookup)?;
         Ok(options)
     }
 
@@ -211,20 +228,21 @@ impl Options {
         args: Vec<String>,
     ) -> Result<Self> {
         let mut options = Self::default();
-        options.apply_env_lookup(|key| {
+        let lookup = |key: &str| {
             envs.iter()
                 .rev()
                 .find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
                 .map(str::to_owned)
-        })?;
-        options.apply_args(args)?;
+        };
+        options.apply_env_lookup(lookup)?;
+        options.apply_args(args, lookup)?;
         Ok(options)
     }
 
-    fn apply_env(&mut self) -> Result<()> {
-        self.apply_env_lookup(|key| std::env::var(key).ok())
-    }
-
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat table of LEAN_HOST_* environment variables reads best in one place"
+    )]
     fn apply_env_lookup(
         &mut self,
         get: impl Fn(&str) -> Option<String>,
@@ -320,10 +338,35 @@ impl Options {
         {
             self.tls_key = Some(std::path::PathBuf::from(val));
         }
+        if let Some(val) = get("LEAN_HOST_ENV") {
+            for item in val
+                .split(['\n', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (k, v) = parse_env_pair(item).context("LEAN_HOST_ENV")?;
+                upsert_env(&mut self.env, k, v);
+            }
+        }
+        if let Some(val) = get("LEAN_HOST_ENV_PASS") {
+            for key in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                pass_env_key(&mut self.env, key, &get)
+                    .context("LEAN_HOST_ENV_PASS")?;
+            }
+        }
+        if let Some(val) = get("LEAN_HOST_COMPRESS")
+            && !val.is_empty()
+        {
+            self.compress = parse_bool(&val).context("LEAN_HOST_COMPRESS")?;
+        }
         Ok(())
     }
 
-    fn apply_args(&mut self, args: Vec<String>) -> Result<()> {
+    fn apply_args(
+        &mut self,
+        args: Vec<String>,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
         let mut args = args.into_iter();
         let mut module_from_arg = false;
         while let Some(arg) = args.next() {
@@ -393,6 +436,15 @@ impl Options {
                 "--tls-key" => {
                     self.tls_key = Some(std::path::PathBuf::from(value()?));
                 }
+                "--env" => {
+                    let (k, v) = parse_env_pair(&value()?)?;
+                    upsert_env(&mut self.env, k, v);
+                }
+                "--env-pass" => {
+                    let key = value()?;
+                    pass_env_key(&mut self.env, key.trim(), &get_env)?;
+                }
+                "--compress" => self.compress = true,
                 path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
                     module_from_arg = true;
@@ -469,6 +521,24 @@ fn parse_log_format(raw: &str) -> Result<k8s::LogFormat> {
     bail!("unsupported log format {raw:?}; expected \"off\" or \"json\"")
 }
 
+fn parse_bool(raw: &str) -> Result<bool> {
+    if raw.eq_ignore_ascii_case("1")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        return Ok(true);
+    }
+    if raw.eq_ignore_ascii_case("0")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return Ok(false);
+    }
+    bail!("invalid boolean value {raw:?}; expected true/false or 1/0")
+}
+
 fn parse_threads(raw: &str) -> Result<usize> {
     if raw.eq_ignore_ascii_case("auto") {
         return Ok(k8s::detect_threads());
@@ -478,6 +548,55 @@ fn parse_threads(raw: &str) -> Result<usize> {
         bail!("threads must be at least 1");
     }
     Ok(parsed)
+}
+
+fn parse_env_pair(raw: &str) -> Result<(String, String)> {
+    let (key, val) = raw.split_once('=').with_context(|| {
+        format!("invalid env entry {raw:?}; expected KEY=VALUE")
+    })?;
+    if key.is_empty() || key.contains('\0') {
+        bail!("invalid env key in {raw:?}");
+    }
+    Ok((key.to_owned(), val.to_owned()))
+}
+
+fn upsert_env(env: &mut Vec<(String, String)>, key: String, val: String) {
+    if let Some((_, existing)) = env.iter_mut().find(|(k, _)| *k == key) {
+        *existing = val;
+    } else {
+        env.push((key, val));
+    }
+}
+
+fn pass_env_key(
+    env: &mut Vec<(String, String)>,
+    key: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        bail!("invalid env key {key:?}");
+    }
+    if key.starts_with("LEAN_HOST_") {
+        bail!("refusing to forward host control variable {key:?} to guest");
+    }
+    if let Some(val) = get(key) {
+        upsert_env(env, key.to_owned(), val);
+    }
+    Ok(())
+}
+
+fn merge_tenant_env(
+    global: &[(String, String)],
+    overrides: &[(String, String)],
+) -> Arc<[(String, String)]> {
+    if overrides.is_empty() {
+        return Arc::from(global);
+    }
+    let mut merged = global.to_vec();
+    for (k, v) in overrides {
+        upsert_env(&mut merged, k.clone(), v.clone());
+    }
+    Arc::from(merged)
 }
 
 struct Guest {
@@ -504,6 +623,7 @@ struct TenantBlueprint {
     assets: Assets,
     instances_per_thread: usize,
     max_memory: usize,
+    env: Arc<[(String, String)]>,
 }
 
 impl TenantBlueprint {
@@ -525,6 +645,7 @@ impl TenantBlueprint {
             slots: Semaphore::new(self.instances_per_thread),
             stream_slots: Semaphore::new(stream_limit),
             max_memory: self.max_memory,
+            env: self.env,
         }
     }
 }
@@ -536,6 +657,7 @@ struct TenantPool {
     slots: Semaphore,
     stream_slots: Semaphore,
     max_memory: usize,
+    env: Arc<[(String, String)]>,
 }
 
 impl TenantPool {
@@ -657,10 +779,13 @@ impl Pool {
         lane: &Lane,
         pre: &InstancePre<Host>,
         max_memory: usize,
+        env: &Arc<[(String, String)]>,
     ) -> Result<Guest> {
         let limits = StoreLimitsBuilder::new().memory_size(max_memory).build();
-        let mut store =
-            Store::new(&lane.engine, Host::new(limits, self.client.clone()));
+        let mut store = Store::new(
+            &lane.engine,
+            Host::new(limits, self.client.clone(), Arc::clone(env)),
+        );
         store.limiter(|host| &mut host.limits);
         #[cfg(feature = "count-calls")]
         store.call_hook(|mut cx, hook| {
@@ -796,7 +921,10 @@ impl Pool {
         let mut guest = match idle {
             Some(guest) => guest,
             None => {
-                match self.instantiate(lane, pre, tenant.max_memory).await {
+                match self
+                    .instantiate(lane, pre, tenant.max_memory, &tenant.env)
+                    .await
+                {
                     Ok(guest) => guest,
                     Err(error) => {
                         eprintln!("instantiation failed: {error:?}");
@@ -1018,6 +1146,23 @@ impl Pool {
             return simple(writer, out, status, message).await;
         }
         self.finish_observation(request, effective_status, obs_start);
+        if self.options.compress {
+            if direct_reply {
+                compress::maybe_compress_http1_buffer(
+                    request.method,
+                    request.headers,
+                    out,
+                );
+            } else if !host.streaming {
+                compress::maybe_compress_parts(
+                    request.method,
+                    request.headers,
+                    host.status,
+                    &mut host.response_headers,
+                    &mut host.response_body,
+                );
+            }
+        }
         let h2_reply = if !direct_reply && writer.is_h2() {
             if host.streaming {
                 H2Reply::StreamTail(std::mem::take(&mut host.response_body))
@@ -2081,6 +2226,7 @@ fn build_routing_blueprint(
             assets,
             instances_per_thread: options.instances_per_thread,
             max_memory: options.max_memory,
+            env: Arc::from(options.env.as_slice()),
         }));
     }
     if source.is_some() {
@@ -2115,6 +2261,7 @@ fn build_routing_blueprint(
         if max_memory == 0 {
             bail!("tenant {host:?} max_memory must be at least 1");
         }
+        let env = merge_tenant_env(&options.env, &cfg.env);
         map.insert(
             host,
             TenantBlueprint {
@@ -2122,6 +2269,7 @@ fn build_routing_blueprint(
                 assets,
                 instances_per_thread,
                 max_memory,
+                env,
             },
         );
     }
@@ -2293,17 +2441,22 @@ mod tests {
             ..Options::default()
         };
         options
-            .apply_args(vec![
-                "--target".into(),
-                "x86_64-unknown-linux-gnu".into(),
-                "/tmp/override.wasm".into(),
-            ])
+            .apply_args(
+                vec![
+                    "--target".into(),
+                    "x86_64-unknown-linux-gnu".into(),
+                    "/tmp/override.wasm".into(),
+                ],
+                |_| None,
+            )
             .expect("positional module should override env default");
         assert_eq!(options.module.as_deref(), Some("/tmp/override.wasm"));
         assert_eq!(options.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
 
         let err = options
-            .apply_args(vec!["first.wasm".into(), "second.wasm".into()])
+            .apply_args(vec!["first.wasm".into(), "second.wasm".into()], |_| {
+                None
+            })
             .expect_err("two positional modules must fail");
         assert!(
             err.to_string().contains("second.wasm"),
@@ -2480,6 +2633,7 @@ mod tests {
                     assets: vec![format!("/pkg={}", dir_a.display())],
                     max_memory: Some(64 << 20),
                     instances_per_thread: Some(4),
+                    env: Vec::new(),
                 },
                 TenantConfig {
                     host: "app-b.local".into(),
@@ -2487,6 +2641,7 @@ mod tests {
                     assets: vec![format!("/pkg={}", dir_b.display())],
                     max_memory: Some(128 << 20),
                     instances_per_thread: Some(4),
+                    env: Vec::new(),
                 },
                 TenantConfig {
                     host: "[0:0:0:0:0:0:0:1]".into(),
@@ -2494,6 +2649,7 @@ mod tests {
                     assets: Vec::new(),
                     max_memory: Some(64 << 20),
                     instances_per_thread: Some(2),
+                    env: Vec::new(),
                 },
             ],
             ..Options::default()
@@ -3023,6 +3179,7 @@ mod tests {
                 slots: Semaphore::new(1),
                 stream_slots: Semaphore::new(1),
                 max_memory: 0,
+                env: Arc::from([]),
             }),
             options,
             client: reqwest::Client::new(),
@@ -3243,6 +3400,7 @@ mod tests {
                     assets: vec![format!("/pkg={}", alpha_dir.display())],
                     instances_per_thread: None,
                     max_memory: None,
+                    env: Vec::new(),
                 },
                 TenantConfig {
                     host: "beta.example".into(),
@@ -3250,6 +3408,7 @@ mod tests {
                     assets: vec![format!("/pkg={}", beta_dir.display())],
                     instances_per_thread: None,
                     max_memory: None,
+                    env: Vec::new(),
                 },
             ],
             shutdown_timeout: Duration::from_secs(5),
@@ -3447,5 +3606,62 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("clean H2 drain exit");
+    }
+
+    #[test]
+    fn parses_env_compress_and_rejects_host_control_env_pass() {
+        let envs = vec![
+            "LEAN_HOST_ENV=APP_ENV=prod;DATABASE_URL=https://db.example"
+                .to_owned(),
+            "LEAN_HOST_ENV_PASS=API_KEY".to_owned(),
+            "API_KEY=secret-123".to_owned(),
+            "UNLISTED_SECRET=must-not-leak".to_owned(),
+            "LEAN_HOST_COMPRESS=true".to_owned(),
+        ];
+        let options = Options::parse_from_env_and_args(
+            &envs,
+            vec![
+                "--env".into(),
+                "APP_ENV=staging".into(),
+                "--env".into(),
+                "EXTRA=ok".into(),
+                "--static".into(),
+            ],
+        )
+        .expect("valid env + compress options");
+        assert!(options.compress);
+        assert_eq!(
+            options.env,
+            vec![
+                ("APP_ENV".to_owned(), "staging".to_owned()),
+                ("DATABASE_URL".to_owned(), "https://db.example".to_owned()),
+                ("API_KEY".to_owned(), "secret-123".to_owned()),
+                ("EXTRA".to_owned(), "ok".to_owned()),
+            ]
+        );
+        assert!(
+            !options.env.iter().any(|(k, _)| k == "UNLISTED_SECRET"),
+            "host env vars not in allowlist must never leak"
+        );
+
+        let err = Options::parse_from_env_and_args(
+            &["LEAN_HOST_THREADS=2".to_owned()],
+            vec!["--env-pass".into(), "LEAN_HOST_THREADS".into()],
+        )
+        .expect_err("passing LEAN_HOST_* control var to guest must fail");
+        assert!(err.to_string().contains("LEAN_HOST_THREADS"));
+
+        let tenant = tenant::parse_tenant_spec(
+            "app.local=app.wasm,env=TENANT_ID=alpha,env=APP_ENV=tenant-a",
+        )
+        .expect("tenant env");
+        let merged = merge_tenant_env(&options.env, &tenant.env);
+        assert!(merged.contains(&("TENANT_ID".to_owned(), "alpha".to_owned())));
+        assert!(
+            merged.contains(&("APP_ENV".to_owned(), "tenant-a".to_owned()))
+        );
+        assert!(
+            merged.contains(&("API_KEY".to_owned(), "secret-123".to_owned()))
+        );
     }
 }

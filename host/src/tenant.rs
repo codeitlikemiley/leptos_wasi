@@ -18,6 +18,9 @@ pub struct TenantConfig {
     /// Optional per-tenant override for max concurrent instances per worker
     /// thread.
     pub instances_per_thread: Option<usize>,
+    /// Optional per-tenant guest environment variables (`KEY=VAL`), merged on
+    /// top of global [`crate::Options::env`].
+    pub env: Vec<(String, String)>,
 }
 
 /// Errors returned when validating an incoming HTTP/1.1 `Host` header in
@@ -55,6 +58,7 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
         assets: Vec::new(),
         max_memory: None,
         instances_per_thread: None,
+        env: Vec::new(),
     };
     for opt in parts {
         let opt = opt.trim();
@@ -90,6 +94,16 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
                     bail!("tenant instances must be at least 1");
                 }
                 config.instances_per_thread = Some(n);
+            }
+            "env" => {
+                let (env_key, env_val) =
+                    val.split_once('=').with_context(|| {
+                        format!("tenant env option {val:?} must be KEY=VALUE")
+                    })?;
+                if env_key.is_empty() {
+                    bail!("tenant env option {val:?} has empty key");
+                }
+                config.env.push((env_key.to_owned(), env_val.to_owned()));
             }
             other => bail!("unknown tenant option {other:?} in {raw:?}"),
         }

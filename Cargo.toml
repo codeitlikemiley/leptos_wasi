@@ -9,10 +9,14 @@ description = "Minimal-host-call Leptos adapter for wasi:http (Preview 2)"
 workspace = true
 
 [dependencies]
+aes = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", optional = true }
 any_spawner = "0.3"
 axum = { version = "0.8", default-features = false }
 bytes = "1"
+cbc = { version = "0.1", features = ["std"], optional = true }
 futures = { version = "0.3", default-features = false, features = ["std"] }
+hmac = { version = "0.12", optional = true }
 http = "1"
 http-body = { version = "1", optional = true }
 hydration_context = { version = "0.3", optional = true }
@@ -22,6 +26,7 @@ leptos_router = { version = "=0.8.17", features = ["ssr"] }
 leptos_meta = { version = "=0.8.7", features = ["ssr"], optional = true }
 memchr = "2"
 server_fn = { version = "=0.8.13", default-features = false, features = ["axum-no-default"] }
+sha2 = { version = "0.10", optional = true }
 leptos_macro = { version = "=0.8.19", default-features = false, features = ["generic"] }
 reactive_graph = { version = "=0.2.16", default-features = false, features = ["sandboxed-arenas"], optional = true }
 wasi = { version = "=0.14.7", optional = true }
@@ -65,6 +70,11 @@ islands-router = ["islands", "leptos/islands-router"]
 # `request`, `server_fn` and `render` spans and a `response` event with the
 # status, for the app's own `tracing` subscriber.
 tracing = ["dep:tracing"]
+# Portable cryptography helpers (SHA-256, HMAC-SHA256, AES-256-GCM, AES-256-CBC).
+# Uses pure-Rust implementations so the same guest runs on Spin, Workers, WASIX, and Wasmtime.
+crypto = ["dep:aes", "dep:aes-gcm", "dep:cbc", "dep:hmac", "dep:sha2"]
+# Offloads `crypto` calls on wasm32 to `lean-wasmtime-host`'s native `lean:crypto/v1` imports.
+host-crypto = ["crypto"]
 
 
 # Lints from https://github.com/morganlinton/BeautifulRust (lints/lints.toml).
