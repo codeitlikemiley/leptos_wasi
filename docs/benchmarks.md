@@ -351,6 +351,22 @@ Interleaved 3-round A/B check across all 7 `benchmarks/compare` endpoints (100% 
 | `GET /api/hello` (JSON) | 371,832 (+1.16%) | 308,710 (+3.76%) | 111,949 (+0.75%) |
 | static `counter.js` | 323,643 (−1.58%) | 95,540 (−0.20%) | 55,967 (+0.23%) |
 
+### Direct HTTP/3 (QUIC) over TLS
+
+All 7 `benchmarks/compare` endpoints on `lean-wasmtime-host --http3` (100% HTTP 200, 0 errors, median of 3 rounds with a native Rust `quinn` + `h3` client pinned to CPUs `4-7`). Four-CPU runs pin the server to CPUs `0-3` using 16 distinct client UDP sockets × 4 streams (64 concurrent streams distributed across the 4 `SO_REUSEPORT` workers); 1-CPU runs pin the server to CPU `0` using 4 sockets × 4 streams (16 concurrent streams):
+
+| Endpoint | 4-CPU HTTPS HTTP/3 (req/s / p99) | 1-CPU HTTPS HTTP/3 (req/s / p99) | 1-CPU HTTP/1.1 regression (`ultra` `f4d9813` vs candidate) |
+|---|---:|---:|---:|
+| counter page (`GET /`) | 40,978 / 4.16 ms | 14,665 / 1.65 ms | 16,760 (−0.73%) |
+| about page (`GET /about`) | 69,262 / 1.89 ms | 25,620 / 0.75 ms | 31,109 (+9.27%) |
+| islands-router nav (`GET /about`) | 66,417 / 1.94 ms | 23,618 / 0.88 ms | 31,049 (+1.61%) |
+| `POST /api/get_count` | 147,669 / 0.97 ms | 57,790 / 0.37 ms | 74,057 (+0.54%) |
+| `POST /api/increment_count` | 121,870 / 0.99 ms | 48,713 / 0.48 ms | 66,249 (+1.31%) |
+| `GET /api/hello` (JSON) | 162,363 / 0.82 ms | 62,406 / 0.43 ms | 80,722 (−0.53%) |
+| static `counter.js` | 63,256 / 2.19 ms | 22,964 / 0.95 ms | 72,967 (−0.87%) |
+
+The 1-CPU HTTP/1.1 regression column is the median of 5 rotated interleaved rounds (`-c 16`, `--http3` off), confirming zero hot-path regression across all 7 endpoints (within −0.87% to +9.27%).
+
 ## Reproduce
 
 - Same-app comparison: [`benchmarks/compare/README.md`](../benchmarks/compare/README.md)

@@ -35,11 +35,12 @@ pub(crate) enum ConnWriter {
     Tcp(OwnedWriteHalf),
     Tls(WriteHalf<TlsStream<TcpStream>>),
     H2(Box<crate::h2::H2Responder>),
+    H3(Box<crate::h3::H3Responder>),
 }
 
 impl ConnWriter {
-    pub(crate) const fn is_h2(&self) -> bool {
-        matches!(self, Self::H2(_))
+    pub(crate) const fn is_framed(&self) -> bool {
+        matches!(self, Self::H2(_) | Self::H3(_))
     }
 
     pub(crate) const fn protocol(&self) -> crate::k8s::RequestProtocol {
@@ -47,6 +48,7 @@ impl ConnWriter {
             Self::Tcp(_) => crate::k8s::RequestProtocol::Http1,
             Self::Tls(_) => crate::k8s::RequestProtocol::Https1,
             Self::H2(_) => crate::k8s::RequestProtocol::H2,
+            Self::H3(_) => crate::k8s::RequestProtocol::H3,
         }
     }
 
@@ -62,59 +64,90 @@ impl ConnWriter {
                 writer.flush().await
             }
             Self::H2(responder) => Box::pin(responder.send_http1(buf)).await,
+            Self::H3(responder) => Box::pin(responder.send_http1(buf)).await,
         }
     }
 
-    /// Sends a buffered guest response directly over HTTP/2 without formatting
-    /// or re-parsing an HTTP/1.1 wire buffer.
-    pub(crate) async fn h2_send_buffered(
+    /// Sends a buffered guest response directly over HTTP/2 or HTTP/3 without
+    /// formatting or re-parsing an HTTP/1.1 wire buffer.
+    pub(crate) async fn framed_send_buffered(
         &mut self,
         status: u16,
         headers_raw: &[u8],
         declared_length: Option<u64>,
         body: bytes::Bytes,
     ) -> std::io::Result<()> {
-        if let Self::H2(responder) = self {
-            return Box::pin(responder.send_buffered(
-                status,
-                headers_raw,
-                declared_length,
-                body,
-            ))
-            .await;
+        match self {
+            Self::H2(responder) => {
+                Box::pin(responder.send_buffered(
+                    status,
+                    headers_raw,
+                    declared_length,
+                    body,
+                ))
+                .await
+            }
+            Self::H3(responder) => {
+                Box::pin(responder.send_buffered(
+                    status,
+                    headers_raw,
+                    declared_length,
+                    body,
+                ))
+                .await
+            }
+            Self::Tcp(_) | Self::Tls(_) => Ok(()),
         }
-        Ok(())
     }
 
-    /// Sends HTTP/2 streaming response headers without HTTP/1.1 chunked framing.
-    pub(crate) fn h2_send_head(
+    /// Sends HTTP/2 or HTTP/3 streaming response headers without HTTP/1.1
+    /// chunked framing.
+    pub(crate) async fn framed_send_head(
         &mut self,
         status: u16,
         headers_raw: &[u8],
         declared_length: Option<u64>,
     ) -> std::io::Result<()> {
-        if let Self::H2(responder) = self {
-            return responder.send_head(status, headers_raw, declared_length);
+        match self {
+            Self::H2(responder) => {
+                responder.send_head(status, headers_raw, declared_length)
+            }
+            Self::H3(responder) => {
+                Box::pin(responder.send_head(
+                    status,
+                    headers_raw,
+                    declared_length,
+                ))
+                .await
+            }
+            Self::Tcp(_) | Self::Tls(_) => Ok(()),
         }
-        Ok(())
     }
 
-    /// Sends one HTTP/2 streaming body chunk (or finishes the stream).
-    pub(crate) async fn h2_send_chunk(
+    /// Sends one HTTP/2 or HTTP/3 streaming body chunk (or finishes the
+    /// stream).
+    pub(crate) async fn framed_send_chunk(
         &mut self,
         data: &[u8],
         end: crate::h2::StreamEnd,
     ) -> std::io::Result<()> {
-        if let Self::H2(responder) = self {
-            return Box::pin(responder.send_chunk(data, end)).await;
+        match self {
+            Self::H2(responder) => {
+                Box::pin(responder.send_chunk(data, end)).await
+            }
+            Self::H3(responder) => {
+                Box::pin(responder.send_chunk(data, end)).await
+            }
+            Self::Tcp(_) | Self::Tls(_) => Ok(()),
         }
-        Ok(())
     }
 
-    /// Resets an open HTTP/2 stream (no-op for HTTP/1.1 transports).
-    pub(crate) fn h2_reset(&mut self, reason: h2::Reason) {
-        if let Self::H2(responder) = self {
-            responder.reset(reason);
+    /// Resets an open HTTP/2 or HTTP/3 stream (no-op for HTTP/1.1 transports).
+    pub(crate) fn framed_reset(&mut self, reason: h2::Reason) {
+        match self {
+            Self::H2(responder) => responder.reset(reason),
+            Self::H3(responder) => responder.reset(),
+            Self::Tcp(_) | Self::Tls(_) => {}
         }
     }
 
@@ -629,6 +662,48 @@ impl ResolvesServerCert for DynamicCertResolver {
 pub(crate) struct TlsBundle {
     pub(crate) acceptor: TlsAcceptor,
     pub(crate) reloader: Arc<DynamicCertResolver>,
+}
+
+impl TlsBundle {
+    /// Builds a QUIC/HTTP/3 [`quinn::ServerConfig`] sharing the exact same
+    /// [`DynamicCertResolver`] (per-tenant SNI + `SIGHUP`/polling hot-reload)
+    /// as the TCP TLS acceptor.
+    pub(crate) fn build_quic_server_config(
+        &self,
+        threads: usize,
+        idle_timeout: std::time::Duration,
+    ) -> Result<quinn::ServerConfig> {
+        let cloned = Arc::clone(&self.reloader);
+        let cert_resolver: Arc<dyn ResolvesServerCert> = cloned;
+        let mut tls_config = ServerConfig::builder_with_provider(Arc::clone(
+            &self.reloader.provider,
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("failed to configure TLS 1.3 for QUIC/HTTP/3")?
+        .with_no_client_auth()
+        .with_cert_resolver(cert_resolver);
+        tls_config.max_early_data_size = 0;
+        tls_config.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+                .context("failed to build QUIC TLS server config")?;
+        let mut server_config =
+            quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(128u32.into());
+        let idle = idle_timeout.max(std::time::Duration::from_secs(30));
+        if let Ok(timeout) = quinn::IdleTimeout::try_from(idle) {
+            transport.max_idle_timeout(Some(timeout));
+        }
+        server_config.transport_config(Arc::new(transport));
+        if threads > 1 {
+            // Per-worker SO_REUSEPORT UDP sockets hash by 4-tuple; advertise
+            // disable_active_migration (RFC 9000) so clients reconnect cleanly
+            // instead of hitting another worker after a NAT rebind.
+            server_config.migration(false);
+        }
+        Ok(server_config)
+    }
 }
 
 /// Builds an optional [`TlsBundle`] from optional global `(tls_cert, tls_key)`

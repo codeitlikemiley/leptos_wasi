@@ -194,7 +194,7 @@ kubectl apply -f deploy/k8s/hpa.yaml
 
 ## Production Caveats
 
-- By default `lean-wasmtime-host` serves cleartext HTTP/1.1 for zero-overhead proxying behind a cluster ingress/load balancer. Pass `--tls-cert`/`--tls-key` (`LEAN_HOST_TLS_CERT`/`LEAN_HOST_TLS_KEY`) when you need direct HTTPS (`h2` + `http/1.1` fallback) on `--addr`; `--admin-addr` remains cleartext HTTP/1.1 for kubelet probes and Prometheus scrapes.
+- By default `lean-wasmtime-host` serves cleartext HTTP/1.1 for zero-overhead proxying behind a cluster ingress/load balancer. Pass `--tls-cert`/`--tls-key` (`LEAN_HOST_TLS_CERT`/`LEAN_HOST_TLS_KEY`) when you need direct HTTPS (`h2` + `http/1.1` fallback) on `--addr`, and add `--http3` (`LEAN_HOST_HTTP3=true`) plus a UDP port on `Deployment`/`Service` to enable HTTP/3 (QUIC) sharing the same certificate resolver and advertising `Alt-Svc: h3=":<port>"; ma=86400` on TCP HTTPS responses; `--admin-addr` remains cleartext HTTP/1.1 for kubelet probes and Prometheus scrapes.
 - Keep the admin listener cluster-internal. It is lightweight and concurrency-capped, but it is not a public authenticated endpoint.
 - Native assets are read into memory at startup. Changing them requires a restart or rollout, and both identity and compressed variants consume pod memory.
 - Set container memory limits with both Wasm guest memory and in-memory assets in mind. A conservative single-tenant upper bound is `threads × instances-per-thread × max-memory-mib`; in multi-tenant mode use `threads × Σ(instances × max-memory-mib)` across tenants. Actual resident memory is normally far below that theoretical maximum, but the sum is the safe upper bound.

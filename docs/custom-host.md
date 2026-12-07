@@ -32,6 +32,7 @@ host/target/release/lean-wasmtime-host --threads 4 \
 | `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) and per-request metrics (always cleartext HTTP/1.1) |
 | `--tls-cert` (`LEAN_HOST_TLS_CERT`) | none | Optional PEM-encoded TLS certificate chain (must be paired with `--tls-key`) |
 | `--tls-key` (`LEAN_HOST_TLS_KEY`) | none | Optional PEM-encoded TLS private key (must be paired with `--tls-cert`) |
+| `--http3` (`LEAN_HOST_HTTP3`) | `false` | Optional HTTP/3 (QUIC) over UDP alongside TCP TLS; advertises `Alt-Svc` on TCP HTTPS |
 | `--log-format` (`LEAN_HOST_LOG_FORMAT`) | `off` | `json` writes bounded non-blocking structured access logs to `stderr` |
 | `--threads` (`LEAN_HOST_THREADS`) | 4 | Worker threads (`auto` detects Linux cgroup v2/v1 CPU quota) |
 | `--instances-per-thread` (`LEAN_HOST_INSTANCES_PER_THREAD`) | 64 | Concurrent guest instances per worker |
@@ -227,10 +228,23 @@ production apps need while keeping stateless request paths zero-overhead:
   (for cert-manager / Let's Encrypt Secret rotations) without dropping active
   connections; invalid or mismatched files are rejected while keeping the last
   known-good certificates active. Prometheus `/metrics` exports
-  `lean_host_requests_by_protocol_total{protocol="http1|https1|h2"}`,
+  `lean_host_requests_by_protocol_total{protocol="http1|https1|h2|h3"}`,
   `lean_host_compressed_responses_total{encoding="br|gzip"}`,
   `lean_host_tls_cert_reloads_total{result="ok|error"}`, and
   `lean_host_tls_cert_reload_timestamp_seconds`.
+- **HTTP/3 (QUIC) over UDP (`--http3` / `LEAN_HOST_HTTP3`):** Opt-in alongside
+  TLS (rejected cleanly if TLS is not configured). Each worker binds a
+  `SO_REUSEPORT` UDP socket on `--addr` using `quinn` + `h3` (`rustls` TLS 1.3,
+  ALPN `h3`), sharing the exact same `DynamicCertResolver` so per-tenant SNI and
+  `SIGHUP`/polling certificate hot-reload apply atomically across HTTP/1.1,
+  HTTP/2, and HTTP/3. TCP HTTPS responses automatically advertise
+  `alt-svc: h3=":<port>"; ma=86400` (unless the guest already set `alt-svc`;
+  override the advertised external port with `--http3-alt-svc-port <PORT>` /
+  `LEAN_HOST_HTTP3_ALT_SVC_PORT` when a Kubernetes Service or load balancer
+  maps external UDP 443 to a different pod port).
+  When `--threads > 1`, QUIC advertises `disable_active_migration` (RFC 9000) so
+  NAT-rebinding clients reconnect cleanly instead of landing on another worker's
+  `SO_REUSEPORT` socket.
 - **Guest environment variables (`wasi:cli/environment`):** Isolated by
   default (`get-environment` returns 0 vars so host process secrets never
   leak). Pass variables explicitly via repeatable `--env KEY=VALUE`,
