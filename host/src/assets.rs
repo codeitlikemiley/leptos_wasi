@@ -166,21 +166,25 @@ impl Assets {
     }
 }
 
+fn is_compressed_ext(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("br") || ext.eq_ignore_ascii_case("gz")
+    })
+}
+
 fn pair_compressed(mut raw: HashMap<String, Vec<u8>>) -> HashMap<String, File> {
     let mut br_siblings = HashMap::new();
     let mut gz_siblings = HashMap::new();
     let keys: Vec<String> = raw.keys().cloned().collect();
     for key in keys {
         if let Some(base) = key.strip_suffix(".br")
-            && !base.ends_with(".br")
-            && !base.ends_with(".gz")
+            && !is_compressed_ext(base)
             && raw.contains_key(base)
             && let Some(bytes) = raw.remove(&key)
         {
             br_siblings.insert(base.to_owned(), bytes);
         } else if let Some(base) = key.strip_suffix(".gz")
-            && !base.ends_with(".br")
-            && !base.ends_with(".gz")
+            && !is_compressed_ext(base)
             && raw.contains_key(base)
             && let Some(bytes) = raw.remove(&key)
         {
