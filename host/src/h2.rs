@@ -68,10 +68,49 @@ impl H2Responder {
         }
     }
 
+    /// Sends a buffered guest response directly as an HTTP/2 response without
+    /// formatting or re-parsing an intermediate HTTP/1.1 message.
+    pub(crate) async fn send_buffered(
+        &mut self,
+        status: u16,
+        headers_raw: &[u8],
+        declared_length: Option<u64>,
+        body: Bytes,
+    ) -> std::io::Result<()> {
+        let H2State::Pending(mut respond) =
+            std::mem::replace(&mut self.state, H2State::Done)
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "h2 response already sent",
+            ));
+        };
+        let extra_len = if self.body_mode == BodyMode::HeadOnly {
+            declared_length
+        } else {
+            u64::try_from(body.len()).ok()
+        };
+        let response = build_response(status, headers_raw, extra_len)?;
+        let end_of_stream =
+            self.body_mode == BodyMode::HeadOnly || body.is_empty();
+        let mut stream = respond
+            .send_response(response, end_of_stream)
+            .map_err(h2_to_io)?;
+        if !end_of_stream {
+            send_bytes_with_backpressure(
+                &mut stream,
+                body,
+                StreamEnd::Final,
+                self.write_timeout,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Parses a complete HTTP/1.1 message buffer (produced by static mode,
-    /// static assets, `simple()`, mailbox `direct_reply`, or buffered guest
-    /// responses) and sends it as an HTTP/2 response with flow-control
-    /// backpressure.
+    /// static assets, `simple()`, or mailbox `direct_reply`) and sends it as
+    /// an HTTP/2 response with flow-control backpressure.
     pub(crate) async fn send_http1(
         &mut self,
         raw: &[u8],
@@ -92,9 +131,9 @@ impl H2Responder {
             .send_response(response, end_of_stream)
             .map_err(h2_to_io)?;
         if !end_of_stream {
-            send_data_with_backpressure(
+            send_bytes_with_backpressure(
                 &mut stream,
-                body,
+                Bytes::copy_from_slice(body),
                 StreamEnd::Final,
                 self.write_timeout,
             )
@@ -147,9 +186,13 @@ impl H2Responder {
                 "h2 stream not open",
             ));
         };
-        let result =
-            send_data_with_backpressure(stream, data, end, self.write_timeout)
-                .await;
+        let result = send_bytes_with_backpressure(
+            stream,
+            Bytes::copy_from_slice(data),
+            end,
+            self.write_timeout,
+        )
+        .await;
         if end == StreamEnd::Final || result.is_err() {
             self.state = H2State::Done;
         }
@@ -290,42 +333,44 @@ fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-async fn send_data_with_backpressure(
+async fn send_bytes_with_backpressure(
     stream: &mut SendStream<Bytes>,
-    data: &[u8],
+    mut remaining: Bytes,
     end: StreamEnd,
     timeout: Duration,
 ) -> std::io::Result<()> {
     let end_of_stream = end == StreamEnd::Final;
-    if data.is_empty() {
+    if remaining.is_empty() {
         if end_of_stream {
             stream.send_data(Bytes::new(), true).map_err(h2_to_io)?;
         }
         return Ok(());
     }
-    let mut remaining = Bytes::copy_from_slice(data);
     while !remaining.is_empty() {
         stream.reserve_capacity(remaining.len());
-        let cap = tokio::time::timeout(
-            timeout,
-            poll_fn(|cx| stream.poll_capacity(cx)),
-        )
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "h2 flow-control window timed out",
-            )
-        })?;
-        let Some(cap) = cap else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "h2 stream closed while waiting for capacity",
-            ));
-        };
-        let cap = cap.map_err(h2_to_io)?;
+        let mut cap = stream.capacity();
         if cap == 0 {
-            continue;
+            let waited = tokio::time::timeout(
+                timeout,
+                poll_fn(|cx| stream.poll_capacity(cx)),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "h2 flow-control window timed out",
+                )
+            })?;
+            let Some(waited) = waited else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "h2 stream closed while waiting for capacity",
+                ));
+            };
+            cap = waited.map_err(h2_to_io)?;
+            if cap == 0 {
+                continue;
+            }
         }
         let chunk = remaining.split_to(cap.min(remaining.len()));
         let eos = end_of_stream && remaining.is_empty();
@@ -532,31 +577,31 @@ async fn drain_connection(
     .await;
 }
 
-struct ConvertedRequest {
-    method: Vec<u8>,
-    target: Vec<u8>,
+struct ConvertedRequest<'a> {
+    method: &'a [u8],
+    target: &'a [u8],
     headers: Vec<u8>,
     content_length: Option<usize>,
     expect_continue: bool,
 }
 
-fn convert_request<T>(
-    req: &http::Request<T>,
+fn convert_request(
+    parts: &http::request::Parts,
     max_body: usize,
-) -> std::result::Result<ConvertedRequest, u16> {
-    let method = req.method().as_str().as_bytes().to_vec();
-    let target = req
-        .uri()
+) -> std::result::Result<ConvertedRequest<'_>, u16> {
+    let method = parts.method.as_str().as_bytes();
+    let target = parts
+        .uri
         .path_and_query()
-        .map_or_else(|| b"/".to_vec(), |pq| pq.as_str().as_bytes().to_vec());
-    let authority = req.uri().authority().map(http::uri::Authority::as_str);
+        .map_or(b"/".as_slice(), |pq| pq.as_str().as_bytes());
+    let authority = parts.uri.authority().map(http::uri::Authority::as_str);
 
     let mut headers = Vec::with_capacity(256);
     let mut seen_host: Option<&str> = None;
     let mut content_length: Option<usize> = None;
     let mut expect_continue = false;
 
-    for (name, value) in req.headers() {
+    for (name, value) in &parts.headers {
         if name == http::header::COOKIE {
             continue;
         }
@@ -605,7 +650,7 @@ fn convert_request<T>(
 
     // RFC 9113 §8.2.3: rejoin split HTTP/2 Cookie fields with "; " before
     // exposing headers to the HTTP guest application.
-    let mut cookies = req.headers().get_all(http::header::COOKIE).iter();
+    let mut cookies = parts.headers.get_all(http::header::COOKIE).iter();
     if let Some(first) = cookies.next() {
         headers.extend_from_slice(b"cookie: ");
         headers.extend_from_slice(first.as_bytes());
@@ -748,6 +793,14 @@ async fn collect_h2_body(
             body.extend_from_slice(&bytes);
             let _ = recv.flow_control().release_capacity(len);
         }
+        if recv.is_end_stream() {
+            if let Some(expected) = declared_len
+                && body.len() != expected
+            {
+                return Err(StreamBodyError::BadFraming);
+            }
+            return Ok(body);
+        }
     }
 }
 
@@ -765,13 +818,14 @@ async fn serve_stream(
     _active_guard: crate::k8s::InFlightGuard,
     _stream_guard: StreamCountGuard,
 ) {
-    let body_mode = if request.method() == http::Method::HEAD {
+    let (parts, recv) = request.into_parts();
+    let body_mode = if parts.method == http::Method::HEAD {
         BodyMode::HeadOnly
     } else {
         BodyMode::WithBody
     };
     let write_timeout = pool.options.read_timeout;
-    let converted = match convert_request(&request, pool.options.max_body) {
+    let converted = match convert_request(&parts, pool.options.max_body) {
         Ok(converted) => converted,
         Err(status) => {
             pool.state.record_request();
@@ -788,8 +842,7 @@ async fn serve_stream(
         }
     };
 
-    let recv = request.into_body();
-    let mut out = Vec::with_capacity(4096);
+    let mut out = Vec::new();
 
     if recv.is_end_stream() {
         let writer = ConnWriter::H2(Box::new(H2Responder::new(
@@ -798,8 +851,8 @@ async fn serve_stream(
             body_mode,
         )));
         let view = Request {
-            method: &converted.method,
-            target: &converted.target,
+            method: converted.method,
+            target: converted.target,
             headers: &converted.headers,
             body: &[],
         };
@@ -854,7 +907,7 @@ async fn serve_stream(
 
 async fn serve_streamed_post(
     pool: &Pool,
-    converted: &ConvertedRequest,
+    converted: &ConvertedRequest<'_>,
     recv: RecvStream,
     mut respond: SendResponse<Bytes>,
     body_mode: BodyMode,
@@ -881,8 +934,8 @@ async fn serve_streamed_post(
         Arc::clone(&notify),
     ));
     let view = Request {
-        method: &converted.method,
-        target: &converted.target,
+        method: converted.method,
+        target: converted.target,
         headers: &converted.headers,
         body: &[],
     };
@@ -903,7 +956,7 @@ async fn serve_streamed_post(
 
 async fn serve_buffered_post(
     pool: &Pool,
-    converted: &ConvertedRequest,
+    converted: &ConvertedRequest<'_>,
     recv: RecvStream,
     mut respond: SendResponse<Bytes>,
     body_mode: BodyMode,
@@ -948,8 +1001,8 @@ async fn serve_buffered_post(
         Err(StreamBodyError::Disconnected) => return,
     };
     let view = Request {
-        method: &converted.method,
-        target: &converted.target,
+        method: converted.method,
+        target: converted.target,
         headers: &converted.headers,
         body: &body,
     };
@@ -972,7 +1025,8 @@ mod tests {
             .body(())
             .expect("build request");
 
-        let converted = convert_request(&req, 1024).expect("convert request");
+        let (parts, ()) = req.into_parts();
+        let converted = convert_request(&parts, 1024).expect("convert request");
         let raw =
             std::str::from_utf8(&converted.headers).expect("utf8 headers");
         let cookie_lines: Vec<&str> = raw
@@ -998,6 +1052,31 @@ mod tests {
             .body(())
             .expect("build oversized cookie request");
 
-        assert_eq!(convert_request(&req, 1024).err(), Some(431));
+        let (parts, ()) = req.into_parts();
+        assert_eq!(convert_request(&parts, 1024).err(), Some(431));
+    }
+
+    #[test]
+    fn build_response_preserves_head_declared_length_and_omits_when_absent() {
+        let with_len =
+            build_response(200, b"content-type: text/html\r\n", Some(640))
+                .expect("build response with declared length");
+        assert_eq!(
+            with_len
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("640")
+        );
+
+        let without_len =
+            build_response(200, b"content-type: text/html\r\n", None)
+                .expect("build response without declared length");
+        assert!(
+            without_len
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .is_none()
+        );
     }
 }

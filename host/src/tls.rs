@@ -47,8 +47,29 @@ impl ConnWriter {
                 writer.write_all(buf).await?;
                 writer.flush().await
             }
-            Self::H2(responder) => responder.send_http1(buf).await,
+            Self::H2(responder) => Box::pin(responder.send_http1(buf)).await,
         }
+    }
+
+    /// Sends a buffered guest response directly over HTTP/2 without formatting
+    /// or re-parsing an HTTP/1.1 wire buffer.
+    pub(crate) async fn h2_send_buffered(
+        &mut self,
+        status: u16,
+        headers_raw: &[u8],
+        declared_length: Option<u64>,
+        body: bytes::Bytes,
+    ) -> std::io::Result<()> {
+        if let Self::H2(responder) = self {
+            return Box::pin(responder.send_buffered(
+                status,
+                headers_raw,
+                declared_length,
+                body,
+            ))
+            .await;
+        }
+        Ok(())
     }
 
     /// Sends HTTP/2 streaming response headers without HTTP/1.1 chunked framing.
@@ -71,7 +92,7 @@ impl ConnWriter {
         end: crate::h2::StreamEnd,
     ) -> std::io::Result<()> {
         if let Self::H2(responder) = self {
-            return responder.send_chunk(data, end).await;
+            return Box::pin(responder.send_chunk(data, end)).await;
         }
         Ok(())
     }

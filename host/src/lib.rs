@@ -619,6 +619,17 @@ where
     }
 }
 
+enum H2Reply {
+    None,
+    StreamTail(Vec<u8>),
+    Buffered {
+        status: u16,
+        headers: Vec<u8>,
+        declared_length: Option<u64>,
+        body: Vec<u8>,
+    },
+}
+
 impl Pool {
     fn resolve_tenant(
         &self,
@@ -1007,40 +1018,67 @@ impl Pool {
             return simple(writer, out, status, message).await;
         }
         self.finish_observation(request, effective_status, obs_start);
-        let h2_stream_tail =
-            if !direct_reply && host.streaming && writer.is_h2() {
-                Some(std::mem::take(&mut host.response_body))
+        let h2_reply = if !direct_reply && writer.is_h2() {
+            if host.streaming {
+                H2Reply::StreamTail(std::mem::take(&mut host.response_body))
             } else {
-                if !direct_reply {
-                    if host.streaming {
-                        // A `HEAD` head was sent without `transfer-encoding`.
-                        if host.method != b"HEAD" {
-                            write_chunk(out, &host.response_body);
-                            out.extend_from_slice(b"0\r\n\r\n");
-                        }
-                    } else {
-                        if !body_eof && !writer.is_h2() {
-                            host.response_headers
-                                .extend_from_slice(b"connection: close\r\n");
-                        }
-                        host.write_head(out, Framing::Length);
-                        out.extend_from_slice(&host.response_body);
-                    }
+                H2Reply::Buffered {
+                    status: host.status,
+                    headers: std::mem::take(&mut host.response_headers),
+                    declared_length: host.declared_length,
+                    body: std::mem::take(&mut host.response_body),
                 }
-                None
-            };
+            }
+        } else {
+            if !direct_reply {
+                if host.streaming {
+                    // A `HEAD` head was sent without `transfer-encoding`.
+                    if host.method != b"HEAD" {
+                        write_chunk(out, &host.response_body);
+                        out.extend_from_slice(b"0\r\n\r\n");
+                    }
+                } else {
+                    if !body_eof {
+                        host.response_headers
+                            .extend_from_slice(b"connection: close\r\n");
+                    }
+                    host.write_head(out, Framing::Length);
+                    out.extend_from_slice(&host.response_body);
+                }
+            }
+            H2Reply::None
+        };
         guest.uses += 1;
         if guest.uses < self.options.max_reuse {
             guest.store.data_mut().table.clear();
             lane.idle.borrow_mut().push(guest);
         }
-        if let Some(tail) = h2_stream_tail {
-            writer
-                .h2_send_chunk(&tail, h2::StreamEnd::Final)
-                .await
-                .ok()?;
-        } else {
-            writer.write_all(out).await.ok()?;
+        match h2_reply {
+            H2Reply::None => {
+                writer.write_all(out).await.ok()?;
+            }
+            H2Reply::StreamTail(tail) => {
+                writer
+                    .h2_send_chunk(&tail, h2::StreamEnd::Final)
+                    .await
+                    .ok()?;
+            }
+            H2Reply::Buffered {
+                status,
+                headers,
+                declared_length,
+                body,
+            } => {
+                writer
+                    .h2_send_buffered(
+                        status,
+                        &headers,
+                        declared_length,
+                        bytes::Bytes::from(body),
+                    )
+                    .await
+                    .ok()?;
+            }
         }
         if !body_eof {
             writer.shutdown(self.options.read_timeout).await;
