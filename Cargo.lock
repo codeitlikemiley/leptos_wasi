@@ -913,6 +913,7 @@ dependencies = [
  "leptos_meta",
  "leptos_router",
  "memchr",
+ "reactive_graph",
  "server_fn",
  "tracing",
  "wasi",

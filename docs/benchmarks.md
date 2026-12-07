@@ -280,6 +280,19 @@ noted; raw CSVs in [`benchmarks/host/results`](../benchmarks/host/results).
 
 No setting gives a gain outside the ±5% spread.
 
+### WASIX SSR tail latency (`wasmer 7.6.0`)
+
+4 server CPUs (`0-3`), 4 client CPUs (`4-7`), `--llvm`, 64 connections, 2 s warmup + 8 s measurement, median of 5 interleaved A/B rounds on `benchmarks/compare/wasix` (after raising `ShardedWasixAlloc` `MAX_LOCAL_ALIGN` to 4096 and enabling `reactive_graph/sandboxed-arenas` under the `wasix` feature):
+
+| Endpoint | Before (req/s / p99) | After (req/s / p99) | p99 speedup |
+|---|---:|---:|---:|
+| Counter page (`GET /`) | 25,623 / 35.14 ms | 29,351 / 7.51 ms (+14.6%) | 4.68× |
+| About page (`GET /about`) | 49,760 / 14.53 ms | 49,567 / 4.77 ms (−0.4%) | 3.04× |
+| Islands-router nav (`GET /about`) | 49,747 / 14.74 ms | 47,629 / 4.36 ms (−4.3%) | 3.38× |
+| `GET /api/hello` (JSON) | 102,488 / 1.45 ms | 104,208 / 1.40 ms (+1.7%) | 1.03× |
+
+See [`benchmarks/compare/wasix/README.md`](../benchmarks/compare/wasix/README.md) for full 7-endpoint numbers and root-cause details.
+
 ## Reproduce
 
 - Same-app comparison: [`benchmarks/compare/README.md`](../benchmarks/compare/README.md)

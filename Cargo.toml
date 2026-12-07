@@ -23,6 +23,7 @@ leptos_meta = { version = "=0.8.7", features = ["ssr"], optional = true }
 memchr = "2"
 server_fn = { version = "=0.8.13", default-features = false, features = ["axum-no-default"] }
 leptos_macro = { version = "=0.8.19", default-features = false, features = ["generic"] }
+reactive_graph = { version = "=0.2.16", default-features = false, features = ["sandboxed-arenas"], optional = true }
 wasi = { version = "=0.14.7", optional = true }
 wasip3 = { version = "0.10.0", default-features = false, features = ["std", "async-spawn"], optional = true }
 worker = { version = "0.9", default-features = false, features = ["http"], optional = true }
@@ -45,7 +46,10 @@ wasip3 = ["dep:wasip3", "dep:hydration_context"]
 # Cloudflare Workers (`wasm32-unknown-unknown` via the `worker` crate).
 workers = ["dep:worker", "dep:http-body", "dep:hydration_context", "dep:getrandom", "dep:getrandom03"]
 # WASIX / Wasmer Edge (`wasm32-wasmer-wasi` POSIX TCP HTTP/1.1 server).
-wasix = ["dep:hydration_context"]
+# Enables `reactive_graph/sandboxed-arenas` so each request's `Owner` uses its
+# own per-request arena instead of contending on a single global `RwLock`
+# across multi-threaded WASIX workers.
+wasix = ["dep:hydration_context", "dep:reactive_graph"]
 # `App::meta`: leptos_meta tags injected into `<head>`.
 meta = ["dep:leptos_meta"]
 # `App::nonce` and `App::csp`: a per-page CSP nonce.

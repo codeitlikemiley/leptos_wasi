@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use talc::{TalcCell, source::Manual};
 
 const HEADER_ALIGN: usize = 16;
+const MAX_LOCAL_ALIGN: usize = 4096;
 const MAX_LOCAL_SIZE: usize = 64 * 1024;
 const ARENA_CHUNK_SIZE: usize = 512 * 1024;
 const PTR_SIZE: usize = core::mem::size_of::<*const ThreadHeap>();
@@ -59,7 +60,7 @@ impl ThreadHeap {
 
     fn grow_arena(&self) -> bool {
         let Ok(layout) =
-            Layout::from_size_align(ARENA_CHUNK_SIZE, HEADER_ALIGN)
+            Layout::from_size_align(ARENA_CHUNK_SIZE, MAX_LOCAL_ALIGN)
         else {
             return false;
         };
@@ -130,7 +131,7 @@ unsafe impl GlobalAlloc for ShardedWasixAlloc {
         if layout.size() == 0 {
             return layout.align() as *mut u8;
         }
-        if layout.align() > HEADER_ALIGN || layout.size() > MAX_LOCAL_SIZE {
+        if layout.align() > MAX_LOCAL_ALIGN || layout.size() > MAX_LOCAL_SIZE {
             return unsafe { alloc_system(layout) };
         }
         // Guard against re-entrancy (e.g. Mutex/Vec growth inside drain_remote).
@@ -154,12 +155,11 @@ unsafe impl GlobalAlloc for ShardedWasixAlloc {
             let heap = unsafe { &*heap_ptr };
             heap.drain_remote();
 
-            let Some(total_size) = layout.size().checked_add(HEADER_ALIGN)
-            else {
+            let pad = layout.align().max(HEADER_ALIGN);
+            let Some(total_size) = layout.size().checked_add(pad) else {
                 return ptr::null_mut();
             };
-            let Ok(total_layout) =
-                Layout::from_size_align(total_size, HEADER_ALIGN)
+            let Ok(total_layout) = Layout::from_size_align(total_size, pad)
             else {
                 return ptr::null_mut();
             };
@@ -172,7 +172,7 @@ unsafe impl GlobalAlloc for ShardedWasixAlloc {
                     return unsafe { alloc_system(layout) };
                 }
             }
-            let user = unsafe { base.add(HEADER_ALIGN) };
+            let user = unsafe { base.add(pad) };
             let slot =
                 unsafe { user.sub(PTR_SIZE) }.cast::<*const ThreadHeap>();
             unsafe { slot.write(heap_ptr) };
@@ -199,12 +199,10 @@ unsafe impl GlobalAlloc for ShardedWasixAlloc {
             return;
         }
 
-        let base = unsafe { ptr.sub(HEADER_ALIGN) };
+        let pad = layout.align().max(HEADER_ALIGN);
+        let base = unsafe { ptr.sub(pad) };
         let total_layout = unsafe {
-            Layout::from_size_align_unchecked(
-                layout.size() + HEADER_ALIGN,
-                HEADER_ALIGN,
-            )
+            Layout::from_size_align_unchecked(layout.size() + pad, pad)
         };
 
         let same_thread = LOCAL_HEAP.with(|cell| cell.get() == owner);
@@ -226,5 +224,69 @@ unsafe impl GlobalAlloc for ShardedWasixAlloc {
                 flag.set(prev);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_small_overaligned_and_fallback_layouts() {
+        let alloc = ShardedWasixAlloc;
+        let layouts = [
+            Layout::from_size_align(0, 1).unwrap(),
+            Layout::from_size_align(0, 64).unwrap(),
+            Layout::from_size_align(1, 1).unwrap(),
+            Layout::from_size_align(24, 8).unwrap(),
+            Layout::from_size_align(64, 16).unwrap(),
+            Layout::from_size_align(256, 64).unwrap(),
+            Layout::from_size_align(512, 256).unwrap(),
+            Layout::from_size_align(4096, 4096).unwrap(),
+            // Exceeds MAX_LOCAL_ALIGN -> System fallback.
+            Layout::from_size_align(8192, 8192).unwrap(),
+            // Exceeds MAX_LOCAL_SIZE -> System fallback.
+            Layout::from_size_align(MAX_LOCAL_SIZE + 64, 64).unwrap(),
+        ];
+
+        let mut ptrs = Vec::new();
+        for layout in layouts {
+            let ptr = unsafe { alloc.alloc(layout) };
+            assert!(!ptr.is_null(), "allocation failed for {layout:?}");
+            assert_eq!(
+                ptr as usize % layout.align(),
+                0,
+                "pointer misaligned for {layout:?}"
+            );
+            if layout.size() > 0 {
+                unsafe { ptr::write_bytes(ptr, 0xA5, layout.size()) };
+            }
+            ptrs.push((ptr, layout));
+        }
+
+        for (ptr, layout) in ptrs {
+            unsafe { alloc.dealloc(ptr, layout) };
+        }
+    }
+
+    #[test]
+    fn cross_thread_dealloc_of_overaligned_block() {
+        let alloc = ShardedWasixAlloc;
+        let layout = Layout::from_size_align(256, 64).unwrap();
+        let ptr = unsafe { alloc.alloc(layout) } as usize;
+        assert_ne!(ptr, 0);
+        assert_eq!(ptr % 64, 0);
+
+        std::thread::spawn(move || {
+            let alloc = ShardedWasixAlloc;
+            unsafe { alloc.dealloc(ptr as *mut u8, layout) };
+        })
+        .join()
+        .unwrap();
+
+        // Trigger remote drain on the owning thread.
+        let p2 = unsafe { alloc.alloc(layout) };
+        assert!(!p2.is_null());
+        unsafe { alloc.dealloc(p2, layout) };
     }
 }
