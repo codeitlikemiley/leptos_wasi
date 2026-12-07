@@ -16,8 +16,12 @@ mod imports;
 pub mod k8s;
 mod mailbox;
 mod stream_body;
+mod tenant;
+
+pub use tenant::TenantConfig;
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
@@ -111,6 +115,10 @@ pub struct Options {
     pub assets_cache_control: Option<String>,
     /// Path to a `.wasm` core module or AOT-precompiled `.cwasm` artifact.
     pub module: Option<String>,
+    /// Multi-tenant configurations (`--tenant host=module,...`). When
+    /// non-empty, incoming requests are routed by normalized `Host` header to
+    /// isolated per-tenant pools.
+    pub tenants: Vec<TenantConfig>,
     /// Optional explicit Wasmtime target triple (e.g.
     /// `x86_64-unknown-linux-gnu`) to disable host-CPU feature inference
     /// during `--precompile` for portable cluster-wide `.cwasm` images.
@@ -143,6 +151,7 @@ impl Default for Options {
             assets: Vec::new(),
             assets_cache_control: None,
             module: None,
+            tenants: Vec::new(),
             target: None,
             precompile_out: None,
         }
@@ -274,6 +283,15 @@ impl Options {
         {
             self.module = Some(val);
         }
+        if let Some(val) = get("LEAN_HOST_TENANTS") {
+            for item in val.split(';').map(str::trim).filter(|s| !s.is_empty())
+            {
+                self.tenants.push(
+                    tenant::parse_tenant_spec(item)
+                        .context("LEAN_HOST_TENANTS")?,
+                );
+            }
+        }
         if let Some(val) = get("LEAN_HOST_TARGET")
             && !val.is_empty()
         {
@@ -343,6 +361,9 @@ impl Options {
                 "--precompile" => {
                     self.precompile_out = Some(value()?);
                 }
+                "--tenant" => {
+                    self.tenants.push(tenant::parse_tenant_spec(&value()?)?);
+                }
                 path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
                     module_from_arg = true;
@@ -358,6 +379,25 @@ impl Options {
         }
         if self.precompile_out.is_some() && !self.epoch_paths.is_empty() {
             bail!("--precompile cannot be combined with --epoch-path");
+        }
+        if !self.tenants.is_empty() {
+            if self.precompile_out.is_some() {
+                bail!("--precompile cannot be combined with --tenant");
+            }
+            if self.static_mode {
+                bail!("--static cannot be combined with --tenant");
+            }
+            if self.module.is_some() {
+                bail!(
+                    "single-tenant module path cannot be combined with --tenant"
+                );
+            }
+            let mut seen = HashSet::new();
+            for cfg in &self.tenants {
+                if !seen.insert(cfg.host.as_str()) {
+                    bail!("duplicate tenant host {:?}", cfg.host);
+                }
+            }
         }
         Ok(())
     }
@@ -417,15 +457,90 @@ struct Lane {
     idle: RefCell<Vec<Guest>>,
 }
 
+type CompiledLane = (Engine, Option<InstancePre<Host>>, bool);
+
+/// Compiled blueprint for one tenant, cloned cheaply into each worker thread.
+#[derive(Clone)]
+struct TenantBlueprint {
+    lanes: Vec<CompiledLane>,
+    assets: Assets,
+    instances_per_thread: usize,
+    max_memory: usize,
+}
+
+impl TenantBlueprint {
+    fn into_pool(self) -> TenantPool {
+        let stream_limit = (self.instances_per_thread / 2).max(1);
+        let lanes = self
+            .lanes
+            .into_iter()
+            .map(|(engine, pre, epoch)| Lane {
+                engine,
+                pre,
+                epoch,
+                idle: RefCell::new(Vec::new()),
+            })
+            .collect();
+        TenantPool {
+            lanes,
+            assets: self.assets,
+            slots: Semaphore::new(self.instances_per_thread),
+            stream_slots: Semaphore::new(stream_limit),
+            max_memory: self.max_memory,
+        }
+    }
+}
+
+/// Isolated per-tenant runtime pool on one worker thread.
+struct TenantPool {
+    lanes: Vec<Lane>,
+    assets: Assets,
+    slots: Semaphore,
+    stream_slots: Semaphore,
+    max_memory: usize,
+}
+
+impl TenantPool {
+    fn lane(&self, options: &Options, target: &[u8]) -> &Lane {
+        let wanted = options.epoch_for(target);
+        self.lanes
+            .iter()
+            .find(|lane| lane.epoch == wanted)
+            .unwrap_or(&self.lanes[0])
+    }
+}
+
+/// Single-tenant fast path (zero `Host` lookup) or multi-tenant `Host` routing.
+#[derive(Clone)]
+enum RoutingBlueprint {
+    Single(TenantBlueprint),
+    Multi(HashMap<String, TenantBlueprint>),
+}
+
+impl RoutingBlueprint {
+    fn into_routing(self) -> Routing {
+        match self {
+            Self::Single(bp) => Routing::Single(bp.into_pool()),
+            Self::Multi(map) => Routing::Multi(
+                map.into_iter()
+                    .map(|(host, bp)| (host, bp.into_pool()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+enum Routing {
+    Single(TenantPool),
+    Multi(HashMap<String, TenantPool>),
+}
+
 /// One worker thread's guests: one lane, or with `--epoch-path` a lane
 /// without epoch checks and one with them.
 struct Pool {
-    lanes: Vec<Lane>,
+    routing: Routing,
     options: Options,
-    assets: Assets,
     client: reqwest::Client,
-    slots: Semaphore,
-    stream_slots: Semaphore,
     state: Arc<RuntimeState>,
     access_logger: Option<k8s::AccessLogger>,
 }
@@ -467,22 +582,34 @@ where
 }
 
 impl Pool {
-    fn lane(&self, target: &[u8]) -> &Lane {
-        let wanted = self.options.epoch_for(target);
-        self.lanes
-            .iter()
-            .find(|lane| lane.epoch == wanted)
-            .unwrap_or(&self.lanes[0])
+    fn resolve_tenant(
+        &self,
+        headers: &[u8],
+    ) -> std::result::Result<&TenantPool, (u16, &'static str)> {
+        match &self.routing {
+            Routing::Single(tenant) => Ok(tenant),
+            Routing::Multi(map) => match tenant::extract_host(headers) {
+                Ok(host) => map.get(&host).ok_or((404, "unknown tenant")),
+                Err(tenant::HostError::Missing) => {
+                    Err((400, "missing Host header"))
+                }
+                Err(tenant::HostError::Duplicate) => {
+                    Err((400, "duplicate Host header"))
+                }
+                Err(tenant::HostError::Invalid) => {
+                    Err((400, "invalid Host header"))
+                }
+            },
+        }
     }
 
     async fn instantiate(
         &self,
         lane: &Lane,
         pre: &InstancePre<Host>,
+        max_memory: usize,
     ) -> Result<Guest> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(self.options.max_memory)
-            .build();
+        let limits = StoreLimitsBuilder::new().memory_size(max_memory).build();
         let mut store =
             Store::new(&lane.engine, Host::new(limits, self.client.clone()));
         store.limiter(|host| &mut host.limits);
@@ -567,8 +694,31 @@ impl Pool {
             .then(std::time::Instant::now);
         self.state.record_request();
         out.clear();
-        if !self.assets.is_empty()
-            && self.assets.respond(
+        let tenant = match self.resolve_tenant(request.headers) {
+            Ok(tenant) => tenant,
+            Err((status, msg)) => {
+                self.finish_observation(request, status, obs_start);
+                if request.method == b"HEAD" {
+                    use std::io::Write;
+                    out.clear();
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 {status} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n\r\n",
+                        imports::reason(status),
+                        msg.len()
+                    );
+                    writer.write_all(out).await.ok()?;
+                    return (stream.is_none() && status != 400)
+                        .then_some(writer);
+                }
+                let next = simple(writer, out, status, msg).await;
+                return (stream.is_none() && status != 400)
+                    .then_some(next)
+                    .flatten();
+            }
+        };
+        if !tenant.assets.is_empty()
+            && tenant.assets.respond(
                 request.method,
                 request.target,
                 request.headers,
@@ -580,7 +730,7 @@ impl Pool {
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         }
-        let lane = self.lane(request.target);
+        let lane = tenant.lane(&self.options, request.target);
         let Some(pre) = &lane.pre else {
             out.extend_from_slice(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!",
@@ -589,20 +739,23 @@ impl Pool {
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         };
-        let _slot = self.slots.acquire().await.ok()?;
+        let _slot = tenant.slots.acquire().await.ok()?;
         let idle = lane.idle.borrow_mut().pop();
         let mut guest = match idle {
             Some(guest) => guest,
-            None => match self.instantiate(lane, pre).await {
-                Ok(guest) => guest,
-                Err(error) => {
-                    eprintln!("instantiation failed: {error:?}");
-                    self.finish_observation(request, 503, obs_start);
-                    let next =
-                        simple(writer, out, 503, "instance unavailable").await;
-                    return stream.is_none().then_some(next).flatten();
+            None => {
+                match self.instantiate(lane, pre, tenant.max_memory).await {
+                    Ok(guest) => guest,
+                    Err(error) => {
+                        eprintln!("instantiation failed: {error:?}");
+                        self.finish_observation(request, 503, obs_start);
+                        let next =
+                            simple(writer, out, 503, "instance unavailable")
+                                .await;
+                        return stream.is_none().then_some(next).flatten();
+                    }
                 }
-            },
+            }
         };
         let is_streaming_req = stream.is_some();
         let started = tokio::time::Instant::now();
@@ -1137,7 +1290,16 @@ async fn serve_streaming_request(
     req: OwnedStreamRequest,
     out: &mut Vec<u8>,
 ) -> Option<(tokio::net::tcp::OwnedReadHalf, OwnedWriteHalf, Vec<u8>)> {
-    let Ok(_stream_slot) = pool.stream_slots.try_acquire() else {
+    let tenant = match pool.resolve_tenant(&req.headers) {
+        Ok(tenant) => tenant,
+        Err((status, msg)) => {
+            pool.state.record_request();
+            pool.state.record_status(status);
+            let _ = simple(writer, out, status, msg).await;
+            return None;
+        }
+    };
+    let Ok(_stream_slot) = tenant.stream_slots.try_acquire() else {
         pool.state.record_5xx();
         let _ = simple(writer, out, 503, "streaming capacity reached").await;
         return None;
@@ -1368,9 +1530,8 @@ fn listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
 }
 
 fn worker(
-    lanes: Vec<(Engine, Option<InstancePre<Host>>, bool)>,
+    routing: RoutingBlueprint,
     options: Options,
-    assets: Assets,
     state: Arc<RuntimeState>,
     bound_workers: Arc<AtomicUsize>,
     access_logger: Option<k8s::AccessLogger>,
@@ -1388,23 +1549,10 @@ fn worker(
         let client = reqwest::Client::builder()
             .timeout(options.timeout)
             .build()?;
-        let lanes = lanes
-            .into_iter()
-            .map(|(engine, pre, epoch)| Lane {
-                engine,
-                pre,
-                epoch,
-                idle: RefCell::new(Vec::new()),
-            })
-            .collect();
         let shutdown_timeout = options.shutdown_timeout;
-        let stream_limit = (options.instances_per_thread / 2).max(1);
         let pool = Rc::new(Pool {
-            lanes,
-            slots: Semaphore::new(options.instances_per_thread),
-            stream_slots: Semaphore::new(stream_limit),
+            routing: routing.into_routing(),
             options,
-            assets,
             client,
             state: Arc::clone(&state),
             access_logger,
@@ -1430,9 +1578,36 @@ fn worker(
     reason = "mirrors `Config::epoch_interruption(bool)`"
 )]
 fn engine(options: &Options, epoch: bool) -> Result<Engine> {
-    let instances =
-        u32::try_from(options.threads * options.instances_per_thread)
-            .context("too many instances")?;
+    let instances_per_thread = if options.tenants.is_empty() {
+        options.instances_per_thread
+    } else {
+        options
+            .tenants
+            .iter()
+            .map(|t| {
+                t.instances_per_thread
+                    .unwrap_or(options.instances_per_thread)
+            })
+            .sum::<usize>()
+            .max(1)
+    };
+    let max_memory = if options.tenants.is_empty() {
+        options.max_memory
+    } else {
+        options
+            .tenants
+            .iter()
+            .map(|t| t.max_memory.unwrap_or(options.max_memory))
+            .max()
+            .unwrap_or(options.max_memory)
+    };
+    let instances = u32::try_from(
+        options
+            .threads
+            .checked_mul(instances_per_thread)
+            .context("too many instances")?,
+    )
+    .context("too many instances")?;
     let mut config = Config::new();
     if let Some(target) = &options.target {
         config
@@ -1450,7 +1625,7 @@ fn engine(options: &Options, epoch: bool) -> Result<Engine> {
             .total_tables(instances)
             // One stack for the request plus one for nested `cabi_realloc`.
             .total_stacks(2 * instances)
-            .max_memory_size(options.max_memory);
+            .max_memory_size(max_memory);
         config
             .allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
     }
@@ -1626,6 +1801,106 @@ pub fn run_with_state(
     run_with_source(options, source.as_ref(), state)
 }
 
+#[derive(Clone, Copy)]
+enum LaneSource<'a> {
+    Static,
+    Module(&'a ModuleSource),
+    Missing,
+}
+
+fn compile_lanes(
+    engines: &[(Engine, bool)],
+    source: LaneSource<'_>,
+) -> Result<Vec<CompiledLane>> {
+    let mut lanes = Vec::with_capacity(engines.len());
+    for (eng, epoch) in engines {
+        let pre = match source {
+            LaneSource::Static => None,
+            LaneSource::Module(src) => {
+                let module = load_module_source(eng, src)?;
+                let mut linker = Linker::new(eng);
+                imports::link(&mut linker)?;
+                linker.define_unknown_imports_as_traps(&module)?;
+                Some(linker.instantiate_pre(&module)?)
+            }
+            LaneSource::Missing => {
+                bail!(
+                    "usage: lean-wasmtime-host [options] <core.wasm|core.cwasm>"
+                )
+            }
+        };
+        lanes.push((eng.clone(), pre, *epoch));
+    }
+    Ok(lanes)
+}
+
+fn build_routing_blueprint(
+    options: &Options,
+    source: Option<&ModuleSource>,
+    engines: &[(Engine, bool)],
+) -> Result<RoutingBlueprint> {
+    if options.tenants.is_empty() {
+        let lane_src = if options.static_mode {
+            LaneSource::Static
+        } else if let Some(src) = source {
+            LaneSource::Module(src)
+        } else {
+            LaneSource::Missing
+        };
+        let lanes = compile_lanes(engines, lane_src)?;
+        let assets = Assets::load(
+            &options.assets,
+            options.assets_cache_control.clone(),
+        )?;
+        return Ok(RoutingBlueprint::Single(TenantBlueprint {
+            lanes,
+            assets,
+            instances_per_thread: options.instances_per_thread,
+            max_memory: options.max_memory,
+        }));
+    }
+    let mut map = HashMap::with_capacity(options.tenants.len());
+    for cfg in &options.tenants {
+        let host = tenant::normalize_host(&cfg.host).ok_or_else(|| {
+            anyhow::anyhow!("invalid tenant host {:?}", cfg.host)
+        })?;
+        if map.contains_key(&host) {
+            bail!("duplicate tenant host {host:?}");
+        }
+        let file_src = (cfg.module != "static")
+            .then(|| ModuleSource::File(cfg.module.as_str().into()));
+        let lane_src = match &file_src {
+            Some(src) => LaneSource::Module(src),
+            None => LaneSource::Static,
+        };
+        let lanes = compile_lanes(engines, lane_src)
+            .with_context(|| format!("tenant {host:?}"))?;
+        let assets =
+            Assets::load(&cfg.assets, options.assets_cache_control.clone())
+                .with_context(|| format!("tenant {host:?} assets"))?;
+        let instances_per_thread = cfg
+            .instances_per_thread
+            .unwrap_or(options.instances_per_thread);
+        let max_memory = cfg.max_memory.unwrap_or(options.max_memory);
+        if instances_per_thread == 0 {
+            bail!("tenant {host:?} instances_per_thread must be at least 1");
+        }
+        if max_memory == 0 {
+            bail!("tenant {host:?} max_memory must be at least 1");
+        }
+        map.insert(
+            host,
+            TenantBlueprint {
+                lanes,
+                assets,
+                instances_per_thread,
+                max_memory,
+            },
+        );
+    }
+    Ok(RoutingBlueprint::Multi(map))
+}
+
 /// Runs the server using an explicit [`ModuleSource`] (file path or in-memory
 /// `.wasm`/`.cwasm` bytes) and a caller-supplied [`RuntimeState`].
 ///
@@ -1636,10 +1911,6 @@ pub fn run_with_state(
 /// # Panics
 ///
 /// Panics if a worker thread panics unexpectedly.
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level startup, worker pool, and shutdown orchestration"
-)]
 pub fn run_with_source(
     options: Options,
     source: Option<&ModuleSource>,
@@ -1652,28 +1923,11 @@ pub fn run_with_source(
     } else {
         &[false]
     };
-    let mut lanes = Vec::new();
+    let mut engines = Vec::new();
     for &epoch in epochs {
-        let eng = engine(&options, epoch)?;
-        let pre = match (source, options.static_mode) {
-            (_, true) => None,
-            (Some(src), false) => {
-                let module = load_module_source(&eng, src)?;
-                let mut linker = Linker::new(&eng);
-                imports::link(&mut linker)?;
-                linker.define_unknown_imports_as_traps(&module)?;
-                Some(linker.instantiate_pre(&module)?)
-            }
-            (None, false) => {
-                bail!(
-                    "usage: lean-wasmtime-host [options] <core.wasm|core.cwasm>"
-                )
-            }
-        };
-        lanes.push((eng, pre, epoch));
+        engines.push((engine(&options, epoch)?, epoch));
     }
-    let assets =
-        Assets::load(&options.assets, options.assets_cache_control.clone())?;
+    let routing = build_routing_blueprint(&options, source, &engines)?;
     let admin_listener = match options.admin_addr {
         Some(addr) => {
             let listener = std::net::TcpListener::bind(addr)
@@ -1683,7 +1937,7 @@ pub fn run_with_source(
         }
         None => None,
     };
-    for (eng, _, epoch) in &lanes {
+    for (eng, epoch) in &engines {
         if *epoch {
             let ticker = eng.clone();
             let ticker_state = Arc::clone(state);
@@ -1701,40 +1955,30 @@ pub fn run_with_source(
         .then(|| k8s::AccessLogger::spawn_stderr(Arc::clone(state)));
 
     let options = Arc::new(options);
-    let workers: Vec<_> =
-        (0..options.threads)
-            .map(|_| {
-                let (
-                    lanes,
+    let workers: Vec<_> = (0..options.threads)
+        .map(|_| {
+            let (routing, options, state, bound_workers, access_logger) = (
+                routing.clone(),
+                (*options).clone(),
+                Arc::clone(state),
+                Arc::clone(&bound_workers),
+                access_logger.clone(),
+            );
+            std::thread::spawn(move || {
+                let result = worker(
+                    routing,
                     options,
-                    assets,
-                    state,
+                    Arc::clone(&state),
                     bound_workers,
                     access_logger,
-                ) = (
-                    lanes.clone(),
-                    (*options).clone(),
-                    assets.clone(),
-                    Arc::clone(state),
-                    Arc::clone(&bound_workers),
-                    access_logger.clone(),
                 );
-                std::thread::spawn(move || {
-                    let result = worker(
-                        lanes,
-                        options,
-                        assets,
-                        Arc::clone(&state),
-                        bound_workers,
-                        access_logger,
-                    );
-                    if result.is_err() {
-                        state.begin_drain();
-                    }
-                    result
-                })
+                if result.is_err() {
+                    state.begin_drain();
+                }
+                result
             })
-            .collect();
+        })
+        .collect();
     let mut first_err = None;
     for worker in workers {
         if let Err(err) = worker.join().expect("worker thread")
@@ -1929,6 +2173,137 @@ mod tests {
         assert_eq!(options.threads, 3, "CLI args should override env");
         assert_eq!(options.assets, vec!["/pkg=/site/pkg"]);
         assert_eq!(options.module.as_deref(), Some("/core.wasm"));
+    }
+
+    #[test]
+    fn parses_multi_tenant_cli_and_env() {
+        let envs = vec![
+            "LEAN_HOST_TENANTS=a.local=/a.wasm,max-memory-mib=64;b.local=/b.wasm,instances=8"
+                .to_owned(),
+        ];
+        let options = Options::parse_from_env_and_args(&envs, Vec::new())
+            .expect("multi-tenant env should parse");
+        assert_eq!(options.tenants.len(), 2);
+        assert_eq!(options.tenants[0].host, "a.local");
+        assert_eq!(options.tenants[0].max_memory, Some(64 << 20));
+        assert_eq!(options.tenants[1].host, "b.local");
+        assert_eq!(options.tenants[1].instances_per_thread, Some(8));
+
+        let dup = Options::parse_from(vec![
+            "--tenant".into(),
+            "dup.local=/a.wasm".into(),
+            "--tenant".into(),
+            "DUP.LOCAL:8080=/b.wasm".into(),
+        ]);
+        assert!(dup.is_err(), "duplicate tenant host should fail");
+
+        let mixed = Options::parse_from(vec![
+            "--tenant".into(),
+            "a.local=/a.wasm".into(),
+            "/single.wasm".into(),
+        ]);
+        assert!(
+            mixed.is_err(),
+            "mixing --tenant and single module should fail"
+        );
+    }
+
+    #[test]
+    fn multi_tenant_routes_by_host_with_isolated_assets_and_strict_host_validation()
+     {
+        use std::io::{Read, Write};
+
+        let dir_a = std::env::temp_dir()
+            .join(format!("lean-host-tenant-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir()
+            .join(format!("lean-host-tenant-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_a).expect("dir a");
+        std::fs::create_dir_all(&dir_b).expect("dir b");
+        std::fs::write(dir_a.join("who.txt"), b"tenant-a").expect("file a");
+        std::fs::write(dir_b.join("who.txt"), b"tenant-b").expect("file b");
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = probe.local_addr().expect("addr");
+        drop(probe);
+
+        let options = Options {
+            addr,
+            threads: 1,
+            pooling: false,
+            epoch: false,
+            tenants: vec![
+                TenantConfig {
+                    host: "app-a.local".into(),
+                    module: "static".into(),
+                    assets: vec![format!("/pkg={}", dir_a.display())],
+                    max_memory: Some(64 << 20),
+                    instances_per_thread: Some(4),
+                },
+                TenantConfig {
+                    host: "app-b.local".into(),
+                    module: "static".into(),
+                    assets: vec![format!("/pkg={}", dir_b.display())],
+                    max_memory: Some(128 << 20),
+                    instances_per_thread: Some(4),
+                },
+            ],
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.is_ready() {
+            assert!(std::time::Instant::now() < deadline, "server not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let send = |raw: &[u8]| -> String {
+            let mut s = std::net::TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            s.write_all(raw).expect("write");
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).expect("read");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+
+        let resp_a =
+            send(b"GET /pkg/who.txt HTTP/1.1\r\nHost: app-a.local\r\n\r\n");
+        assert!(
+            resp_a.starts_with("HTTP/1.1 200 OK")
+                && resp_a.ends_with("tenant-a"),
+            "{resp_a}"
+        );
+
+        let resp_b = send(
+            b"GET /pkg/who.txt HTTP/1.1\r\nHost: APP-B.LOCAL:8080\r\n\r\n",
+        );
+        assert!(
+            resp_b.starts_with("HTTP/1.1 200 OK")
+                && resp_b.ends_with("tenant-b"),
+            "{resp_b}"
+        );
+
+        let unknown =
+            send(b"GET /pkg/who.txt HTTP/1.1\r\nHost: unknown.local\r\n\r\n");
+        assert!(unknown.starts_with("HTTP/1.1 404 Not Found"), "{unknown}");
+
+        let missing = send(b"GET /pkg/who.txt HTTP/1.1\r\n\r\n");
+        assert!(missing.starts_with("HTTP/1.1 400 Bad Request"), "{missing}");
+
+        let dup = send(
+            b"GET /pkg/who.txt HTTP/1.1\r\nHost: app-a.local\r\nHost: app-b.local\r\n\r\n",
+        );
+        assert!(dup.starts_with("HTTP/1.1 400 Bad Request"), "{dup}");
+
+        state.begin_drain();
+        handle.join().expect("server thread").expect("clean exit");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]
