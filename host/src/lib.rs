@@ -339,7 +339,10 @@ impl Options {
             self.tls_key = Some(std::path::PathBuf::from(val));
         }
         if let Some(val) = get("LEAN_HOST_ENV") {
-            for item in val.split(['\n', ';']).filter(|s| !s.trim().is_empty())
+            for item in val
+                .lines()
+                .flat_map(|line| line.split(';'))
+                .filter(|s| !s.trim().is_empty())
             {
                 let item = item.trim_start();
                 let (k, v) = parse_env_pair(item).context("LEAN_HOST_ENV")?;
