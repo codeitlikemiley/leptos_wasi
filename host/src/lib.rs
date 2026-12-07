@@ -157,6 +157,12 @@ pub struct Options {
     /// Enable opt-in HTTP/3 (QUIC) over UDP alongside TCP TLS (`--http3` /
     /// `LEAN_HOST_HTTP3`). Requires TLS to be configured. Off by default.
     pub http3: bool,
+    /// Optional external UDP port advertised in TCP HTTPS `Alt-Svc` headers
+    /// when `--http3` is enabled (`--http3-alt-svc-port` /
+    /// `LEAN_HOST_HTTP3_ALT_SVC_PORT`). Defaults to the bound `--addr` port;
+    /// set this when a Kubernetes Service or load balancer maps external UDP
+    /// (e.g. 443) to a different pod port (e.g. 8080).
+    pub http3_alt_svc_port: Option<u16>,
 }
 
 impl Default for Options {
@@ -192,6 +198,7 @@ impl Default for Options {
             env: Vec::new(),
             compress: false,
             http3: false,
+            http3_alt_svc_port: None,
         }
     }
 }
@@ -382,9 +389,24 @@ impl Options {
         {
             self.http3 = parse_bool(&val).context("LEAN_HOST_HTTP3")?;
         }
+        if let Some(val) = get("LEAN_HOST_HTTP3_ALT_SVC_PORT")
+            && !val.is_empty()
+        {
+            let port: u16 = val
+                .parse()
+                .context("LEAN_HOST_HTTP3_ALT_SVC_PORT must be 1..=65535")?;
+            if port == 0 {
+                bail!("LEAN_HOST_HTTP3_ALT_SVC_PORT must be 1..=65535");
+            }
+            self.http3_alt_svc_port = Some(port);
+        }
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat table of CLI flags reads best in one place"
+    )]
     fn apply_args(
         &mut self,
         args: Vec<String>,
@@ -474,6 +496,16 @@ impl Options {
                 }
                 "--compress" => self.compress = true,
                 "--http3" => self.http3 = true,
+                "--http3-alt-svc-port" => {
+                    let raw = value()?;
+                    let port: u16 = raw
+                        .parse()
+                        .context("--http3-alt-svc-port must be 1..=65535")?;
+                    if port == 0 {
+                        bail!("--http3-alt-svc-port must be 1..=65535");
+                    }
+                    self.http3_alt_svc_port = Some(port);
+                }
                 path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
                     module_from_arg = true;
@@ -2028,9 +2060,11 @@ fn worker(
                 Arc::new(quinn::TokioRuntime),
             )
             .context("failed to initialize QUIC endpoint")?;
+            let advertised_port = options
+                .http3_alt_svc_port
+                .unwrap_or_else(|| bound_addr.port());
             let alt = Arc::<str>::from(format!(
-                "h3=\":{}\"; ma=86400",
-                bound_addr.port()
+                "h3=\":{advertised_port}\"; ma=86400"
             ));
             (Some(endpoint), Some(alt))
         } else {
@@ -4173,18 +4207,35 @@ mod tests {
     #[test]
     fn http3_cli_and_env_parsing_and_tls_requirement() {
         let env_opts = Options::parse_from_env_and_args(
-            &["LEAN_HOST_HTTP3=true".to_owned()],
+            &[
+                "LEAN_HOST_HTTP3=true".to_owned(),
+                "LEAN_HOST_HTTP3_ALT_SVC_PORT=443".to_owned(),
+            ],
             vec!["--static".to_owned()],
         )
         .expect("parse LEAN_HOST_HTTP3");
         assert!(env_opts.http3);
+        assert_eq!(env_opts.http3_alt_svc_port, Some(443));
 
         let cli_opts = Options::parse_from(vec![
             "--static".to_owned(),
             "--http3".to_owned(),
+            "--http3-alt-svc-port".to_owned(),
+            "8443".to_owned(),
         ])
         .expect("parse --http3");
         assert!(cli_opts.http3);
+        assert_eq!(cli_opts.http3_alt_svc_port, Some(8443));
+
+        assert!(
+            Options::parse_from(vec![
+                "--static".to_owned(),
+                "--http3-alt-svc-port".to_owned(),
+                "0".to_owned(),
+            ])
+            .is_err(),
+            "port 0 must be rejected"
+        );
 
         let Err(err) = load_tls_bundle(&cli_opts) else {
             panic!("--http3 without TLS must fail");

@@ -344,10 +344,50 @@ async fn serve_quic_connection(
     } else {
         pool.options.shutdown_timeout.min(GRACEFUL_CLOSE_CAP)
     };
-    let drain_deadline = tokio::time::Instant::now() + close_bound;
-    if graceful {
-        let _ =
-            tokio::time::timeout_at(drain_deadline, h3_conn.shutdown(0)).await;
+    let mode = match (graceful, had_streams) {
+        (false, _) => DrainMode::Abrupt,
+        (true, false) => DrainMode::GracefulIdle,
+        (true, true) => DrainMode::GracefulActive,
+    };
+    drain_quic_connection(
+        h3_conn,
+        &quic_conn,
+        &active_streams,
+        &idle_notify,
+        mode,
+        tokio::time::Instant::now() + close_bound,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    Abrupt,
+    GracefulIdle,
+    GracefulActive,
+}
+
+async fn drain_quic_connection(
+    mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    quic_conn: &quinn::Connection,
+    active_streams: &Cell<usize>,
+    idle_notify: &Notify,
+    mode: DrainMode,
+    drain_deadline: tokio::time::Instant,
+) {
+    if mode != DrainMode::Abrupt {
+        // In `h3 0.0.8`, `shutdown(n)` emits GOAWAY with
+        // `last_accepted_stream_id + 4 * n`. Pass `1` when at least one stream
+        // was accepted so the RFC 9114 §5.2 inclusive cutoff is strictly above
+        // every already-dispatched request (preventing clients from retrying an
+        // in-flight write). Any post-GOAWAY stream accepted during drain is
+        // rejected with `H3_REQUEST_REJECTED` without executing guest code.
+        let allowance = usize::from(mode == DrainMode::GracefulActive);
+        let _ = tokio::time::timeout_at(
+            drain_deadline,
+            h3_conn.shutdown(allowance),
+        )
+        .await;
     }
     let _ = tokio::time::timeout_at(drain_deadline, async {
         loop {
@@ -361,12 +401,19 @@ async fn serve_quic_connection(
     .await;
     // Keep `h3_conn` alive after request tasks finish so Quinn can flush any
     // queued response frames before the QUIC connection is closed.
-    if graceful && had_streams {
+    if mode == DrainMode::GracefulActive {
         let _ = tokio::time::timeout_at(drain_deadline, async {
             tokio::select! {
                 _ = quic_conn.closed() => {}
                 () = async {
-                    while let Ok(Some(_)) = h3_conn.accept().await {}
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        if let Ok((_, stream)) = resolver.resolve_request().await
+                        {
+                            let (mut send, mut recv) = stream.split();
+                            recv.stop_sending(Code::H3_REQUEST_REJECTED);
+                            send.stop_stream(Code::H3_REQUEST_REJECTED);
+                        }
+                    }
                 } => {}
             }
         })

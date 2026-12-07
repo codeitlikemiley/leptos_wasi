@@ -238,7 +238,10 @@ production apps need while keeping stateless request paths zero-overhead:
   ALPN `h3`), sharing the exact same `DynamicCertResolver` so per-tenant SNI and
   `SIGHUP`/polling certificate hot-reload apply atomically across HTTP/1.1,
   HTTP/2, and HTTP/3. TCP HTTPS responses automatically advertise
-  `alt-svc: h3=":<port>"; ma=86400` (unless the guest already set `alt-svc`).
+  `alt-svc: h3=":<port>"; ma=86400` (unless the guest already set `alt-svc`;
+  override the advertised external port with `--http3-alt-svc-port <PORT>` /
+  `LEAN_HOST_HTTP3_ALT_SVC_PORT` when a Kubernetes Service or load balancer
+  maps external UDP 443 to a different pod port).
   When `--threads > 1`, QUIC advertises `disable_active_migration` (RFC 9000) so
   NAT-rebinding clients reconnect cleanly instead of landing on another worker's
   `SO_REUSEPORT` socket.

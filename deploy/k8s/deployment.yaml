@@ -78,8 +78,12 @@ spec:
             # - name: LEAN_HOST_TLS_RELOAD_SECS
             #   value: "30"
             # Optional: enable HTTP/3 (QUIC) over UDP on the same port as TLS.
+            # When the Service maps external UDP 443 -> containerPort 8080, set
+            # LEAN_HOST_HTTP3_ALT_SVC_PORT to the external Service port (443).
             # - name: LEAN_HOST_HTTP3
             #   value: "true"
+            # - name: LEAN_HOST_HTTP3_ALT_SVC_PORT
+            #   value: "443"
           # volumeMounts:
           #   - name: tls-cert
           #     mountPath: /etc/tls
