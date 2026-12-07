@@ -42,6 +42,17 @@ impl ConnWriter {
             }
         }
     }
+
+    /// Sends a bounded TLS `close_notify` alert before dropping the writer so
+    /// peers observe a clean TLS EOF rather than unexpected truncation.
+    ///
+    /// Cleartext TCP connections return immediately with no extra syscall.
+    pub(crate) async fn shutdown(&mut self, timeout: std::time::Duration) {
+        if let Self::Tls(writer) = self {
+            let bound = timeout.min(std::time::Duration::from_secs(2));
+            let _ = tokio::time::timeout(bound, writer.shutdown()).await;
+        }
+    }
 }
 
 /// Loads a PEM certificate chain and private key from disk and constructs a

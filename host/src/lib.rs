@@ -1411,9 +1411,9 @@ async fn read_into_connection_buf<R: AsyncRead + Unpin>(
         read_next_bytes(reader, buf, deadline, started, pool).await
     else {
         if !buf.is_empty()
-            && let Some(writer) = writer.take()
+            && let Some(current) = writer.take()
         {
-            simple(writer, out, 408, imports::reason(408)).await;
+            *writer = simple(current, out, 408, imports::reason(408)).await;
         }
         return false;
     };
@@ -1452,6 +1452,17 @@ async fn connection<R: AsyncRead + Unpin + 'static>(
     reader: R,
     writer: ConnWriter,
 ) {
+    let shutdown_timeout = pool.options.read_timeout;
+    if let Some(mut writer) = connection_loop(pool, reader, writer).await {
+        writer.shutdown(shutdown_timeout).await;
+    }
+}
+
+async fn connection_loop<R: AsyncRead + Unpin + 'static>(
+    pool: Rc<Pool>,
+    reader: R,
+    writer: ConnWriter,
+) -> Option<ConnWriter> {
     let (mut reader, mut writer) = (Some(reader), Some(writer));
     let (mut buf, mut out) =
         (Vec::with_capacity(8192), Vec::with_capacity(8192));
@@ -1463,26 +1474,23 @@ async fn connection<R: AsyncRead + Unpin + 'static>(
             match parse(&buf[start..], pool.options.max_body) {
                 Parsed::Incomplete => break,
                 Parsed::Invalid(status) => {
-                    if let Some(writer) = writer.take() {
-                        simple(
-                            writer,
+                    if let Some(current) = writer.take() {
+                        writer = simple(
+                            current,
                             &mut out,
                             status,
                             imports::reason(status),
                         )
                         .await;
                     }
-                    return;
+                    return writer;
                 }
                 Parsed::Ready(request, used) => {
                     started = false;
                     active_guard
                         .get_or_insert_with(|| pool.state.track_in_flight());
-                    let Some(current) = writer.take() else { return };
-                    writer = pool.serve(&request, current, &mut out).await;
-                    if writer.is_none() {
-                        return;
-                    }
+                    writer = pool.serve(&request, writer?, &mut out).await;
+                    writer.as_ref()?;
                     start += used;
                 }
                 Parsed::Stream(head) => {
@@ -1501,19 +1509,11 @@ async fn connection<R: AsyncRead + Unpin + 'static>(
                     );
                     buf.clear();
                     start = 0;
-                    let (Some(cur_reader), Some(cur_writer)) =
-                        (reader.take(), writer.take())
-                    else {
-                        return;
-                    };
-                    let Some((next_reader, next_writer, leftover)) =
+                    let (next_reader, next_writer, leftover) =
                         serve_streaming_request(
-                            &pool, cur_reader, cur_writer, owned, &mut out,
+                            &pool, reader?, writer?, owned, &mut out,
                         )
-                        .await
-                    else {
-                        return;
-                    };
+                        .await?;
                     (reader, writer, buf) =
                         (Some(next_reader), Some(next_writer), leftover);
                 }
@@ -1523,13 +1523,13 @@ async fn connection<R: AsyncRead + Unpin + 'static>(
         if buf.is_empty() {
             drop(active_guard.take());
             if pool.state.is_draining() {
-                return;
+                return writer;
             }
         } else {
             active_guard.get_or_insert_with(|| pool.state.track_in_flight());
         }
         let Some(cur_reader) = reader.as_mut() else {
-            return;
+            return writer;
         };
         if !read_into_connection_buf(
             cur_reader,
@@ -1542,7 +1542,7 @@ async fn connection<R: AsyncRead + Unpin + 'static>(
         )
         .await
         {
-            return;
+            return writer;
         }
         if !buf.is_empty() {
             active_guard.get_or_insert_with(|| pool.state.track_in_flight());
@@ -2777,6 +2777,66 @@ mod tests {
         // 5. Graceful drain exits cleanly even with an idle TLS connection open.
         state.begin_drain();
         drop(tls_stream);
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean TLS drain exit");
+    }
+
+    #[tokio::test]
+    async fn tls_idle_expiry_sends_clean_close_notify() {
+        use rustls_pki_types::ServerName;
+        use tokio::io::AsyncWriteExt;
+
+        let cert = tls::tests::generate_ephemeral_cert("close-notify");
+        let addr = reserve_loopback_port();
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            idle_timeout: Some(Duration::from_millis(80)),
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let connector = tls_test_connector(&cert.cert_path);
+        let tcp = TcpStream::connect(addr).await.expect("tls tcp connect");
+        let mut tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("tls handshake");
+        tls_stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write GET");
+        tls_stream.flush().await.expect("flush GET");
+
+        // Read until server-initiated idle close; rustls returns Ok(0) only
+        // when the server sends a TLS close_notify alert (otherwise UnexpectedEof).
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tls_stream.read_to_end(&mut body),
+        )
+        .await
+        .expect("idle close should not hang")
+        .expect("clean TLS close_notify EOF");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK")
+                && text.ends_with("Hello, World!")
+        );
+
+        state.begin_drain();
         handle
             .join()
             .expect("server thread")
