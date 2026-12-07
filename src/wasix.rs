@@ -1825,6 +1825,12 @@ impl App {
             || self.parts;
         let shared_headers = Arc::new(LazyWorkerHeaders::eager(headers));
         let mut req = Request::new(body);
+        if axum::body::HttpBody::size_hint(req.body())
+            .exact()
+            .is_none()
+        {
+            axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+        }
         if load_headers {
             *req.headers_mut() = shared_headers.get().clone();
         }

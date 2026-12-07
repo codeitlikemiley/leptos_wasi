@@ -1784,3 +1784,102 @@ fn chunked_wasi_request_streams_and_maps_mid_stream_413() {
     assert_eq!(big_src.buffered_calls.get(), 0);
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[test]
+fn chunked_upload_above_axum_2mib_default_enforces_adapter_max_body() {
+    use crate::request::{BodyChunkStream, BodyPolicy, Held, Refused, Source};
+    use axum::RequestExt as _;
+    use http_body_util::BodyExt as _;
+
+    struct ChunkSource {
+        headers: HeaderMap,
+        chunks: Vec<Bytes>,
+    }
+
+    impl Source for ChunkSource {
+        fn headers(&self) -> HeaderMap {
+            self.headers.clone()
+        }
+
+        fn body(&self, _policy: BodyPolicy) -> Result<Bytes, Refused> {
+            Err(Refused::Failed)
+        }
+
+        fn body_stream(
+            &self,
+            _policy: BodyPolicy,
+        ) -> Option<Result<BodyChunkStream, Refused>> {
+            let chunks = self.chunks.clone();
+            Some(Ok(Box::pin(futures::stream::iter(
+                chunks.into_iter().map(Ok),
+            ))))
+        }
+    }
+
+    fn limited_body_handler(
+        req: http::Request<axum::body::Body>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = http::Response<axum::body::Body>>
+                + Send
+                + 'static,
+        >,
+    > {
+        Box::pin(async move {
+            // Mirrors server_fn::Req::try_into_bytes calling Axum's into_limited_body.
+            match req.into_limited_body().collect().await {
+                Ok(collected) => http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(axum::body::Body::from(
+                        collected.to_bytes().len().to_string(),
+                    ))
+                    .unwrap(),
+                Err(_) => http::Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(axum::body::Body::from("limited error"))
+                    .unwrap(),
+            }
+        })
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::TRANSFER_ENCODING,
+        HeaderValue::from_static("chunked"),
+    );
+
+    // 3 MiB chunked upload > Axum's 2 MiB default, < adapter's 4 MiB max_body -> 200 OK
+    let mut app = App::new().max_body(4 * 1024 * 1024);
+    app.server_fns
+        .insert(("/upload", Method::POST), limited_body_handler);
+
+    let one_mib = Bytes::from(vec![b'a'; 1024 * 1024]);
+    let ok_src: Rc<dyn Source> = Rc::new(ChunkSource {
+        headers: headers.clone(),
+        chunks: vec![one_mib.clone(), one_mib.clone(), one_mib.clone()],
+    });
+    request::begin(Held::Fake(ok_src));
+    let (reply, _) = app.respond("/upload", Method::POST).expect("reply");
+    let _ = request::end();
+    assert_eq!(reply.status, StatusCode::OK);
+    let Body::Full(bytes) = reply.body else {
+        panic!("expected full reply");
+    };
+    assert_eq!(bytes.as_ref(), (3 * 1024 * 1024).to_string().as_bytes());
+
+    // 5 MiB chunked upload > adapter's 4 MiB max_body -> 413 Payload Too Large (not 500)
+    let big_src: Rc<dyn Source> = Rc::new(ChunkSource {
+        headers,
+        chunks: vec![
+            one_mib.clone(),
+            one_mib.clone(),
+            one_mib.clone(),
+            one_mib.clone(),
+            one_mib,
+        ],
+    });
+    request::begin(Held::Fake(big_src));
+    let (reply, _) = app.respond("/upload", Method::POST).expect("reply");
+    let _ = request::end();
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+}

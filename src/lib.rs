@@ -734,6 +734,12 @@ impl App {
                 (body, headers, may_html)
             };
             let mut req = Request::new(body);
+            if axum::body::HttpBody::size_hint(req.body())
+                .exact()
+                .is_none()
+            {
+                axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+            }
             if let Some(headers) = req_headers {
                 *req.headers_mut() = headers;
             }
