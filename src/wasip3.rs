@@ -489,23 +489,161 @@ impl<S: Stream + Unpin> Stream for SendP3BodyStream<S> {
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-async fn read_p3_chunk_with_deadline(
-    reader: &mut wasip3::wit_bindgen::StreamReader<u8>,
+async fn await_with_deadline<F: std::future::IntoFuture>(
+    fut: F,
     deadline: Option<u64>,
-) -> Option<(wasip3::wit_bindgen::StreamResult, Vec<u8>)> {
+) -> Option<F::Output> {
     let Some(dl) = deadline else {
-        return Some(reader.read(Vec::with_capacity(16 * 1024)).await);
+        return Some(fut.await);
     };
     if wasip3::clocks::monotonic_clock::now() >= dl {
         return None;
     }
-    let mut read_fut =
-        std::pin::pin!(reader.read(Vec::with_capacity(16 * 1024)));
+    let mut fut = std::pin::pin!(fut.into_future());
     let mut timer =
         std::pin::pin!(wasip3::clocks::monotonic_clock::wait_until(dl));
-    match futures::future::select(read_fut.as_mut(), timer.as_mut()).await {
-        futures::future::Either::Left((res, _)) => Some(res),
+    match futures::future::select(fut.as_mut(), timer.as_mut()).await {
+        futures::future::Either::Left((out, _)) => Some(out),
         futures::future::Either::Right(((), _)) => None,
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+async fn finish_p3_body_with_deadline<T: 'static, E: 'static>(
+    trailers_rx: wasip3::wit_bindgen::FutureReader<Result<T, E>>,
+    res_tx: wasip3::wit_bindgen::FutureWriter<
+        Result<(), wasip3::http::types::ErrorCode>,
+    >,
+    deadline: Option<u64>,
+) -> Result<(), Refused> {
+    let Some(trailers) = await_with_deadline(trailers_rx, deadline).await
+    else {
+        drop(res_tx);
+        return Err(Refused::TimedOut);
+    };
+    let res = if trailers.is_ok() {
+        Ok(())
+    } else {
+        Err(Refused::Failed)
+    };
+    if await_with_deadline(res_tx.write(Ok(())), deadline)
+        .await
+        .is_none()
+    {
+        return Err(Refused::TimedOut);
+    }
+    res
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+enum P3BodyStreamState<T: 'static, E: 'static> {
+    Reading {
+        reader: wasip3::wit_bindgen::StreamReader<u8>,
+        trailers_rx: wasip3::wit_bindgen::FutureReader<Result<T, E>>,
+        res_tx: wasip3::wit_bindgen::FutureWriter<
+            Result<(), wasip3::http::types::ErrorCode>,
+        >,
+        deadline: Option<u64>,
+    },
+    Finishing {
+        trailers_rx: wasip3::wit_bindgen::FutureReader<Result<T, E>>,
+        res_tx: wasip3::wit_bindgen::FutureWriter<
+            Result<(), wasip3::http::types::ErrorCode>,
+        >,
+        deadline: Option<u64>,
+    },
+    Done,
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+async fn next_p3_body_chunk<T: 'static, E: 'static>(
+    state: P3BodyStreamState<T, E>,
+) -> Option<(Result<Bytes, Refused>, P3BodyStreamState<T, E>)> {
+    match state {
+        P3BodyStreamState::Done => None,
+        P3BodyStreamState::Finishing {
+            trailers_rx,
+            res_tx,
+            deadline,
+        } => match finish_p3_body_with_deadline(trailers_rx, res_tx, deadline)
+            .await
+        {
+            Ok(()) => None,
+            Err(err) => Some((Err(err), P3BodyStreamState::Done)),
+        },
+        P3BodyStreamState::Reading {
+            mut reader,
+            trailers_rx,
+            res_tx,
+            deadline,
+        } => loop {
+            let Some((status, data)) = await_with_deadline(
+                reader.read(Vec::with_capacity(16 * 1024)),
+                deadline,
+            )
+            .await
+            else {
+                drop(reader);
+                drop(trailers_rx);
+                drop(res_tx);
+                return Some((Err(Refused::TimedOut), P3BodyStreamState::Done));
+            };
+            if !data.is_empty() {
+                let next_state = match status {
+                    wasip3::wit_bindgen::StreamResult::Complete(_) => {
+                        P3BodyStreamState::Reading {
+                            reader,
+                            trailers_rx,
+                            res_tx,
+                            deadline,
+                        }
+                    }
+                    wasip3::wit_bindgen::StreamResult::Dropped => {
+                        drop(reader);
+                        P3BodyStreamState::Finishing {
+                            trailers_rx,
+                            res_tx,
+                            deadline,
+                        }
+                    }
+                    wasip3::wit_bindgen::StreamResult::Cancelled => {
+                        drop(reader);
+                        drop(trailers_rx);
+                        drop(res_tx);
+                        return Some((
+                            Err(Refused::Failed),
+                            P3BodyStreamState::Done,
+                        ));
+                    }
+                };
+                return Some((Ok(Bytes::from(data)), next_state));
+            }
+            match status {
+                wasip3::wit_bindgen::StreamResult::Complete(_) => {}
+                wasip3::wit_bindgen::StreamResult::Dropped => {
+                    drop(reader);
+                    return match finish_p3_body_with_deadline(
+                        trailers_rx,
+                        res_tx,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(()) => None,
+                        Err(err) => Some((Err(err), P3BodyStreamState::Done)),
+                    };
+                }
+                wasip3::wit_bindgen::StreamResult::Cancelled => {
+                    drop(reader);
+                    drop(trailers_rx);
+                    drop(res_tx);
+                    return Some((
+                        Err(Refused::Failed),
+                        P3BodyStreamState::Done,
+                    ));
+                }
+            }
+        },
     }
 }
 
@@ -534,59 +672,13 @@ async fn p3_body_to_axum_with_policy(
         wasip3::clocks::monotonic_clock::now().saturating_add(ns)
     });
     let raw = futures::stream::unfold(
-        Some((stream_reader, trailers_rx, res_tx, deadline)),
-        |state| async move {
-            let (mut reader, trailers_rx, res_tx, deadline) = state?;
-            loop {
-                let Some((status, data)) =
-                    read_p3_chunk_with_deadline(&mut reader, deadline).await
-                else {
-                    drop(reader);
-                    drop(trailers_rx);
-                    let _ = res_tx.write(Ok(())).await;
-                    return Some((Err(Refused::TimedOut), None));
-                };
-                if !data.is_empty() {
-                    let next_state = match status {
-                        wasip3::wit_bindgen::StreamResult::Complete(_) => {
-                            Some((reader, trailers_rx, res_tx, deadline))
-                        }
-                        wasip3::wit_bindgen::StreamResult::Dropped => {
-                            drop(reader);
-                            let _ = trailers_rx.await;
-                            let _ = res_tx.write(Ok(())).await;
-                            None
-                        }
-                        wasip3::wit_bindgen::StreamResult::Cancelled => {
-                            drop(reader);
-                            drop(trailers_rx);
-                            let _ = res_tx.write(Ok(())).await;
-                            return Some((Err(Refused::Failed), None));
-                        }
-                    };
-                    return Some((Ok(Bytes::from(data)), next_state));
-                }
-                match status {
-                    wasip3::wit_bindgen::StreamResult::Complete(_) => {}
-                    wasip3::wit_bindgen::StreamResult::Dropped => {
-                        drop(reader);
-                        let ok = trailers_rx.await.is_ok();
-                        let _ = res_tx.write(Ok(())).await;
-                        return if ok {
-                            None
-                        } else {
-                            Some((Err(Refused::Failed), None))
-                        };
-                    }
-                    wasip3::wit_bindgen::StreamResult::Cancelled => {
-                        drop(reader);
-                        drop(trailers_rx);
-                        let _ = res_tx.write(Ok(())).await;
-                        return Some((Err(Refused::Failed), None));
-                    }
-                }
-            }
+        P3BodyStreamState::Reading {
+            reader: stream_reader,
+            trailers_rx,
+            res_tx,
+            deadline,
         },
+        next_p3_body_chunk,
     );
     let limited = LimitedBodyStream::new(
         Box::pin(raw),
