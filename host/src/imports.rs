@@ -323,12 +323,15 @@ impl BodyWaitTracker {
     }
 
     pub(crate) fn remaining_epoch_ticks(&self) -> Option<u64> {
-        let tick = self.epoch_tick?;
+        let tick_ns = self.epoch_tick?.as_nanos();
         let exec_elapsed = self.origin.elapsed().saturating_sub(self.waited());
         let remaining = self.exec_timeout.saturating_sub(exec_elapsed);
-        let ticks = u64::try_from(remaining.as_millis() / tick.as_millis())
+        // Round up and add one tick so a shared epoch tick arriving
+        // immediately after `set_epoch_deadline` cannot cut the remaining
+        // execution budget short.
+        let ticks = u64::try_from(remaining.as_nanos().div_ceil(tick_ns))
             .unwrap_or(u64::MAX)
-            .max(1);
+            .saturating_add(1);
         Some(ticks)
     }
 }
