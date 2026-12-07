@@ -105,15 +105,9 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+    if let Some(rest) = trimmed.strip_prefix('[') {
         let (addr, after) = rest.split_once(']')?;
-        if addr.is_empty()
-            || !addr
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
+        let ipv6: std::net::Ipv6Addr = addr.parse().ok()?;
         if !after.is_empty() {
             let port = after.strip_prefix(':')?;
             if port.is_empty()
@@ -123,8 +117,9 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
                 return None;
             }
         }
-        &trimmed[..=addr.len() + 1]
-    } else if let Some((h, port)) = trimmed.split_once(':') {
+        return Some(format!("[{ipv6}]"));
+    }
+    let host_part = if let Some((h, port)) = trimmed.split_once(':') {
         if port.is_empty()
             || !port.bytes().all(|b| b.is_ascii_digit())
             || port.parse::<u16>().is_err()
@@ -135,11 +130,8 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
     } else {
         trimmed
     };
-    if host_part.is_empty() {
-        return None;
-    }
-    if !host_part.starts_with('[')
-        && !host_part.bytes().all(|b| {
+    if host_part.is_empty()
+        || !host_part.bytes().all(|b| {
             b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
         })
     {
@@ -152,22 +144,40 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
 pub(crate) fn extract_host(headers: &[u8]) -> Result<String, HostError> {
     let mut found: Option<String> = None;
     for line in headers.split(|b| *b == b'\n') {
-        let Ok(line) = std::str::from_utf8(line) else {
+        let Some(colon) = line.iter().position(|b| *b == b':') else {
             continue;
         };
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case("host") {
+        let key = trim_ascii(&line[..colon]);
+        if !key.eq_ignore_ascii_case(b"host") {
             continue;
         }
         if found.is_some() {
             return Err(HostError::Duplicate);
         }
+        let value = std::str::from_utf8(&line[colon + 1..])
+            .map_err(|_| HostError::Invalid)?;
         let normalized = normalize_host(value).ok_or(HostError::Invalid)?;
         found = Some(normalized);
     }
     found.ok_or(HostError::Missing)
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -183,6 +193,11 @@ mod tests {
         assert_eq!(normalize_host("localhost").as_deref(), Some("localhost"));
         assert_eq!(normalize_host("[::1]:3000").as_deref(), Some("[::1]"));
         assert_eq!(normalize_host("[::1]").as_deref(), Some("[::1]"));
+        assert_eq!(
+            normalize_host("[0:0:0:0:0:0:0:1]:8080").as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(normalize_host("[not-ipv6]").as_deref(), None);
         assert_eq!(normalize_host(""), None);
         assert_eq!(normalize_host("bad host"), None);
         assert_eq!(normalize_host("evil@example.com"), None);
@@ -206,6 +221,11 @@ mod tests {
             extract_host(b"Host: bad/host\r\n"),
             Err(HostError::Invalid)
         );
+        assert_eq!(
+            extract_host(b"Host: a.example.com\r\nHost: \xff\r\n"),
+            Err(HostError::Duplicate)
+        );
+        assert_eq!(extract_host(b"Host: \xff\r\n"), Err(HostError::Invalid));
     }
 
     #[test]

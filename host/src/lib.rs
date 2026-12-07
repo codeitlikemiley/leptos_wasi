@@ -733,8 +733,11 @@ impl Pool {
         let lane = tenant.lane(&self.options, request.target);
         let Some(pre) = &lane.pre else {
             out.extend_from_slice(
-                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!",
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\n",
             );
+            if request.method != b"HEAD" {
+                out.extend_from_slice(b"Hello, World!");
+            }
             self.finish_observation(request, 200, obs_start);
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
@@ -1859,6 +1862,9 @@ fn build_routing_blueprint(
             max_memory: options.max_memory,
         }));
     }
+    if source.is_some() {
+        bail!("explicit module source cannot be combined with --tenant");
+    }
     let mut map = HashMap::with_capacity(options.tenants.len());
     for cfg in &options.tenants {
         let host = tenant::normalize_host(&cfg.host).ok_or_else(|| {
@@ -2248,6 +2254,13 @@ mod tests {
                     max_memory: Some(128 << 20),
                     instances_per_thread: Some(4),
                 },
+                TenantConfig {
+                    host: "[0:0:0:0:0:0:0:1]".into(),
+                    module: "static".into(),
+                    assets: Vec::new(),
+                    max_memory: Some(64 << 20),
+                    instances_per_thread: Some(2),
+                },
             ],
             ..Options::default()
         };
@@ -2300,10 +2313,40 @@ mod tests {
         );
         assert!(dup.starts_with("HTTP/1.1 400 Bad Request"), "{dup}");
 
+        assert_ipv6_and_head_keep_alive(addr);
+
         state.begin_drain();
         handle.join().expect("server thread").expect("clean exit");
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    fn assert_ipv6_and_head_keep_alive(addr: SocketAddr) {
+        use std::io::{Read, Write};
+
+        let mut ka = std::net::TcpStream::connect(addr).expect("connect ka");
+        ka.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        ka.write_all(b"HEAD / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+            .expect("write head");
+        let mut buf = [0u8; 1024];
+        let n1 = ka.read(&mut buf).expect("read head");
+        let head_resp = String::from_utf8_lossy(&buf[..n1]);
+        assert!(
+            head_resp.starts_with("HTTP/1.1 200 OK")
+                && head_resp.contains("content-length: 13\r\n")
+                && head_resp.ends_with("\r\n\r\n"),
+            "HEAD static tenant must omit body: {head_resp:?}"
+        );
+        ka.write_all(b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+            .expect("write get");
+        let n2 = ka.read(&mut buf).expect("read get");
+        let get_resp = String::from_utf8_lossy(&buf[..n2]);
+        assert!(
+            get_resp.starts_with("HTTP/1.1 200 OK")
+                && get_resp.ends_with("Hello, World!"),
+            "GET after HEAD on same connection must start cleanly: {get_resp:?}"
+        );
     }
 
     #[test]
