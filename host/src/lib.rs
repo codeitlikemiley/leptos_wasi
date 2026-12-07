@@ -427,6 +427,7 @@ struct Pool {
     slots: Semaphore,
     stream_slots: Semaphore,
     state: Arc<RuntimeState>,
+    access_logger: Option<k8s::AccessLogger>,
 }
 
 struct StreamContext {
@@ -537,7 +538,7 @@ impl Pool {
         let elapsed = started.elapsed();
         self.state.record_status(status);
         self.state.record_duration(elapsed);
-        if self.options.log_format == k8s::LogFormat::Json {
+        if let Some(logger) = &self.access_logger {
             let traceparent = k8s::extract_traceparent(request.headers);
             let line = k8s::format_json_access_log(
                 request.method,
@@ -546,7 +547,7 @@ impl Pool {
                 elapsed,
                 traceparent,
             );
-            eprintln!("{line}");
+            logger.try_log(line);
         }
     }
 
@@ -1372,6 +1373,7 @@ fn worker(
     assets: Assets,
     state: Arc<RuntimeState>,
     bound_workers: Arc<AtomicUsize>,
+    access_logger: Option<k8s::AccessLogger>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1405,6 +1407,7 @@ fn worker(
             assets,
             client,
             state: Arc::clone(&state),
+            access_logger,
         });
         loop {
             tokio::select! {
@@ -1633,6 +1636,10 @@ pub fn run_with_state(
 /// # Panics
 ///
 /// Panics if a worker thread panics unexpectedly.
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level startup, worker pool, and shutdown orchestration"
+)]
 pub fn run_with_source(
     options: Options,
     source: Option<&ModuleSource>,
@@ -1690,32 +1697,44 @@ pub fn run_with_source(
     }
     let bound_workers = Arc::new(AtomicUsize::new(0));
     let supervisor = spawn_supervisor(admin_listener, Arc::clone(state));
+    let access_logger = (options.log_format == k8s::LogFormat::Json)
+        .then(|| k8s::AccessLogger::spawn_stderr(Arc::clone(state)));
 
     let options = Arc::new(options);
-    let workers: Vec<_> = (0..options.threads)
-        .map(|_| {
-            let (lanes, options, assets, state, bound_workers) = (
-                lanes.clone(),
-                (*options).clone(),
-                assets.clone(),
-                Arc::clone(state),
-                Arc::clone(&bound_workers),
-            );
-            std::thread::spawn(move || {
-                let result = worker(
+    let workers: Vec<_> =
+        (0..options.threads)
+            .map(|_| {
+                let (
                     lanes,
                     options,
                     assets,
-                    Arc::clone(&state),
+                    state,
                     bound_workers,
+                    access_logger,
+                ) = (
+                    lanes.clone(),
+                    (*options).clone(),
+                    assets.clone(),
+                    Arc::clone(state),
+                    Arc::clone(&bound_workers),
+                    access_logger.clone(),
                 );
-                if result.is_err() {
-                    state.begin_drain();
-                }
-                result
+                std::thread::spawn(move || {
+                    let result = worker(
+                        lanes,
+                        options,
+                        assets,
+                        Arc::clone(&state),
+                        bound_workers,
+                        access_logger,
+                    );
+                    if result.is_err() {
+                        state.begin_drain();
+                    }
+                    result
+                })
             })
-        })
-        .collect();
+            .collect();
     let mut first_err = None;
     for worker in workers {
         if let Err(err) = worker.join().expect("worker thread")

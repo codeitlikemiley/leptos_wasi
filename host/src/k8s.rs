@@ -60,6 +60,7 @@ pub struct RuntimeState {
     requests_total: AtomicU64,
     responses_4xx: AtomicU64,
     responses_5xx: AtomicU64,
+    access_logs_dropped: AtomicU64,
     duration_buckets: [AtomicU64; 13],
     duration_sum_us: AtomicU64,
     duration_count: AtomicU64,
@@ -82,6 +83,7 @@ impl RuntimeState {
             requests_total: AtomicU64::new(0),
             responses_4xx: AtomicU64::new(0),
             responses_5xx: AtomicU64::new(0),
+            access_logs_dropped: AtomicU64::new(0),
             duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             duration_sum_us: AtomicU64::new(0),
             duration_count: AtomicU64::new(0),
@@ -240,6 +242,11 @@ impl RuntimeState {
         self.duration_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a dropped access-log line (when the bounded log queue is full).
+    pub(crate) fn record_access_log_dropped(&self) {
+        self.access_logs_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Formats metrics in Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
         let ready = u8::from(self.is_ready());
@@ -250,6 +257,7 @@ impl RuntimeState {
         let requests = self.requests_total.load(Ordering::Relaxed);
         let errors_4xx = self.responses_4xx.load(Ordering::Relaxed);
         let errors_5xx = self.responses_5xx.load(Ordering::Relaxed);
+        let logs_dropped = self.access_logs_dropped.load(Ordering::Relaxed);
         let mut out = String::with_capacity(1536);
         let _ = writeln!(
             out,
@@ -274,6 +282,9 @@ impl RuntimeState {
              # HELP lean_host_responses_5xx_total Total 5xx responses returned by the host.\n\
              # TYPE lean_host_responses_5xx_total counter\n\
              lean_host_responses_5xx_total {errors_5xx}\n\
+             # HELP lean_host_access_logs_dropped_total Total access log lines dropped due to a full log queue.\n\
+             # TYPE lean_host_access_logs_dropped_total counter\n\
+             lean_host_access_logs_dropped_total {logs_dropped}\n\
              # HELP lean_host_worker_threads Number of SO_REUSEPORT worker threads.\n\
              # TYPE lean_host_worker_threads gauge\n\
              lean_host_worker_threads {}\n\
@@ -314,6 +325,58 @@ impl Drop for StreamingUploadGuard {
         self.state
             .streaming_uploads_active
             .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+const ACCESS_LOG_QUEUE_CAPACITY: usize = 4096;
+
+/// Non-blocking bounded-queue JSON access logger that writes lines to
+/// `stderr` on a dedicated background thread and ignores write errors so HTTP
+/// workers never block or abort on a slow/full `stderr` pipe.
+#[derive(Clone, Debug)]
+pub(crate) struct AccessLogger {
+    tx: std::sync::mpsc::SyncSender<String>,
+    state: Arc<RuntimeState>,
+}
+
+impl AccessLogger {
+    /// Spawns a background writer thread draining up to
+    /// [`ACCESS_LOG_QUEUE_CAPACITY`] queued log lines to `stderr`.
+    pub(crate) fn spawn_stderr(state: Arc<RuntimeState>) -> Self {
+        Self::spawn_with_writer(state, ACCESS_LOG_QUEUE_CAPACITY, || {
+            std::io::stderr()
+        })
+    }
+
+    fn spawn_with_writer<W, F>(
+        state: Arc<RuntimeState>,
+        capacity: usize,
+        make_writer: F,
+    ) -> Self
+    where
+        W: std::io::Write + Send + 'static,
+        F: FnOnce() -> W + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(capacity);
+        let _ = std::thread::Builder::new()
+            .name("lean-access-log".into())
+            .spawn(move || {
+                let mut writer = make_writer();
+                for line in rx {
+                    let _ =
+                        std::io::Write::write_all(&mut writer, line.as_bytes());
+                    let _ = std::io::Write::write_all(&mut writer, b"\n");
+                }
+            });
+        Self { tx, state }
+    }
+
+    /// Enqueues `line` without blocking; drops and counts the line if the
+    /// bounded queue is full or the background thread has exited.
+    pub(crate) fn try_log(&self, line: String) {
+        if self.tx.try_send(line).is_err() {
+            self.state.record_access_log_dropped();
+        }
     }
 }
 
@@ -887,6 +950,50 @@ mod tests {
             None,
         );
         assert!(!no_tp.contains("traceparent"), "{no_tp}");
+    }
+
+    #[test]
+    fn access_logger_drops_when_full_and_survives_write_errors() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "disk full / broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Write errors on the background thread must never panic or abort.
+        let state = RuntimeState::new(1, MetricsMode::Enabled);
+        let logger =
+            AccessLogger::spawn_with_writer(Arc::clone(&state), 8, || {
+                FailingWriter
+            });
+        for i in 0..4 {
+            logger.try_log(format!("{{\"i\":{i}}}"));
+        }
+        drop(logger);
+
+        // Full bounded queue drops cleanly without blocking and increments the metric.
+        let state2 = RuntimeState::new(1, MetricsMode::Enabled);
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let full_logger = AccessLogger {
+            tx,
+            state: Arc::clone(&state2),
+        };
+        full_logger.try_log("{\"a\":1}".into());
+        full_logger.try_log("{\"a\":2}".into());
+        assert!(
+            state2
+                .render_prometheus()
+                .contains("lean_host_access_logs_dropped_total 1"),
+            "expected 1 dropped log line: {}",
+            state2.render_prometheus()
+        );
     }
 
     #[tokio::test]
