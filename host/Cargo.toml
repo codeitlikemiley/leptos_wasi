@@ -69,8 +69,11 @@ anyhow = "1"
 bytes = "1"
 getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 wasmtime = { version = "=50.0.0", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "pooling-allocator", "runtime", "std"] }
 
 [features]

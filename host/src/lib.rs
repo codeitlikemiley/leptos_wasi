@@ -17,6 +17,7 @@ pub mod k8s;
 mod mailbox;
 mod stream_body;
 mod tenant;
+mod tls;
 
 pub use tenant::TenantConfig;
 
@@ -42,10 +43,11 @@ use stream_body::{
     STREAM_BODY_THRESHOLD, STREAM_CHANNEL_CAPACITY, StreamBodyConfig,
     StreamBodyMode, read_stream_body,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tls::ConnWriter;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio_rustls::TlsAcceptor;
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, InstancePre, Linker, Module,
     OptLevel, PoolingAllocationConfig, Store, StoreLimitsBuilder, TypedFunc,
@@ -125,6 +127,13 @@ pub struct Options {
     pub target: Option<String>,
     /// When set, precompile `module` to this `.cwasm` output path and exit.
     pub precompile_out: Option<String>,
+    /// Optional PEM-encoded TLS certificate chain. Must be paired with
+    /// [`Self::tls_key`]; when both are set, [`Self::addr`] serves HTTPS
+    /// (HTTP/1.1 with ALPN `http/1.1`) while [`Self::admin_addr`] remains
+    /// cleartext HTTP/1.1.
+    pub tls_cert: Option<std::path::PathBuf>,
+    /// Optional PEM-encoded TLS private key paired with [`Self::tls_cert`].
+    pub tls_key: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -154,6 +163,8 @@ impl Default for Options {
             tenants: Vec::new(),
             target: None,
             precompile_out: None,
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -297,6 +308,16 @@ impl Options {
         {
             self.target = Some(val);
         }
+        if let Some(val) = get("LEAN_HOST_TLS_CERT")
+            && !val.is_empty()
+        {
+            self.tls_cert = Some(std::path::PathBuf::from(val));
+        }
+        if let Some(val) = get("LEAN_HOST_TLS_KEY")
+            && !val.is_empty()
+        {
+            self.tls_key = Some(std::path::PathBuf::from(val));
+        }
         Ok(())
     }
 
@@ -364,6 +385,12 @@ impl Options {
                 "--tenant" => {
                     self.tenants.push(tenant::parse_tenant_spec(&value()?)?);
                 }
+                "--tls-cert" => {
+                    self.tls_cert = Some(std::path::PathBuf::from(value()?));
+                }
+                "--tls-key" => {
+                    self.tls_key = Some(std::path::PathBuf::from(value()?));
+                }
                 path if !module_from_arg && !path.starts_with("--") => {
                     self.module = Some(path.to_owned());
                     module_from_arg = true;
@@ -371,6 +398,10 @@ impl Options {
                 other => bail!("unexpected argument {other}"),
             }
         }
+        self.validate()
+    }
+
+    fn validate(&self) -> Result<()> {
         if self.threads == 0 {
             bail!("--threads must be at least 1");
         }
@@ -398,6 +429,11 @@ impl Options {
                     bail!("duplicate tenant host {:?}", cfg.host);
                 }
             }
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            bail!(
+                "--tls-cert and --tls-key (or LEAN_HOST_TLS_CERT and LEAN_HOST_TLS_KEY) must be set together"
+            );
         }
         Ok(())
     }
@@ -647,9 +683,9 @@ impl Pool {
     async fn serve(
         &self,
         request: &Request<'_>,
-        writer: OwnedWriteHalf,
+        writer: ConnWriter,
         out: &mut Vec<u8>,
-    ) -> Option<OwnedWriteHalf> {
+    ) -> Option<ConnWriter> {
         self.serve_with_body(request, None, writer, out).await
     }
 
@@ -686,9 +722,9 @@ impl Pool {
         &self,
         request: &Request<'_>,
         stream: Option<StreamContext>,
-        mut writer: OwnedWriteHalf,
+        mut writer: ConnWriter,
         out: &mut Vec<u8>,
-    ) -> Option<OwnedWriteHalf> {
+    ) -> Option<ConnWriter> {
         let obs_start = (self.state.tracks_metrics()
             || self.options.log_format != k8s::LogFormat::Off)
             .then(std::time::Instant::now);
@@ -991,11 +1027,11 @@ impl Pool {
 }
 
 async fn simple(
-    mut writer: OwnedWriteHalf,
+    mut writer: ConnWriter,
     out: &mut Vec<u8>,
     status: u16,
     message: &str,
-) -> Option<OwnedWriteHalf> {
+) -> Option<ConnWriter> {
     use std::io::Write;
     out.clear();
     let _ = write!(
@@ -1208,8 +1244,8 @@ impl Deadline {
     }
 }
 
-async fn read_next_bytes(
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
+async fn read_next_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
     buf: &mut Vec<u8>,
     deadline: &mut Deadline,
     started: &mut bool,
@@ -1286,13 +1322,13 @@ impl OwnedStreamRequest {
     }
 }
 
-async fn serve_streaming_request(
+async fn serve_streaming_request<R: AsyncRead + Unpin + 'static>(
     pool: &Pool,
-    reader: tokio::net::tcp::OwnedReadHalf,
-    mut writer: OwnedWriteHalf,
+    reader: R,
+    mut writer: ConnWriter,
     req: OwnedStreamRequest,
     out: &mut Vec<u8>,
-) -> Option<(tokio::net::tcp::OwnedReadHalf, OwnedWriteHalf, Vec<u8>)> {
+) -> Option<(R, ConnWriter, Vec<u8>)> {
     let tenant = match pool.resolve_tenant(&req.headers) {
         Ok(tenant) => tenant,
         Err((status, msg)) => {
@@ -1359,9 +1395,9 @@ async fn serve_streaming_request(
     Some((reader, next_writer, leftover))
 }
 
-async fn read_into_connection_buf(
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
-    writer: &mut Option<OwnedWriteHalf>,
+async fn read_into_connection_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    writer: &mut Option<ConnWriter>,
     buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
     deadline: &mut Deadline,
@@ -1384,9 +1420,38 @@ async fn read_into_connection_buf(
     matches!(read, Ok(n) if n > 0)
 }
 
-async fn connection(pool: Rc<Pool>, stream: TcpStream) {
+async fn cleartext_connection(pool: Rc<Pool>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
+    connection(pool, reader, ConnWriter::Tcp(writer)).await;
+}
+
+async fn tls_connection(
+    pool: Rc<Pool>,
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+) {
+    let _ = stream.set_nodelay(true);
+    let handshake = tokio::select! {
+        biased;
+        result = tokio::time::timeout(
+            pool.options.read_timeout,
+            acceptor.accept(stream),
+        ) => result,
+        () = pool.state.notified_shutdown() => return,
+    };
+    let Ok(Ok(tls_stream)) = handshake else {
+        return;
+    };
+    let (reader, writer) = tokio::io::split(tls_stream);
+    connection(pool, reader, ConnWriter::Tls(writer)).await;
+}
+
+async fn connection<R: AsyncRead + Unpin + 'static>(
+    pool: Rc<Pool>,
+    reader: R,
+    writer: ConnWriter,
+) {
     let (mut reader, mut writer) = (Some(reader), Some(writer));
     let (mut buf, mut out) =
         (Vec::with_capacity(8192), Vec::with_capacity(8192));
@@ -1538,6 +1603,7 @@ fn worker(
     state: Arc<RuntimeState>,
     bound_workers: Arc<AtomicUsize>,
     access_logger: Option<k8s::AccessLogger>,
+    tls_acceptor: Option<TlsAcceptor>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1565,7 +1631,18 @@ fn worker(
                 biased;
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
-                    tokio::task::spawn_local(connection(Rc::clone(&pool), stream));
+                    if let Some(acceptor) = &tls_acceptor {
+                        tokio::task::spawn_local(tls_connection(
+                            Rc::clone(&pool),
+                            acceptor.clone(),
+                            stream,
+                        ));
+                    } else {
+                        tokio::task::spawn_local(cleartext_connection(
+                            Rc::clone(&pool),
+                            stream,
+                        ));
+                    }
                 }
                 () = pool.state.notified_shutdown() => break,
             }
@@ -1933,6 +2010,10 @@ pub fn run_with_source(
     for &epoch in epochs {
         engines.push((engine(&options, epoch)?, epoch));
     }
+    let tls_acceptor = tls::from_paths(
+        options.tls_cert.as_deref(),
+        options.tls_key.as_deref(),
+    )?;
     let routing = build_routing_blueprint(&options, source, &engines)?;
     let admin_listener = match options.admin_addr {
         Some(addr) => {
@@ -1963,12 +2044,20 @@ pub fn run_with_source(
     let options = Arc::new(options);
     let workers: Vec<_> = (0..options.threads)
         .map(|_| {
-            let (routing, options, state, bound_workers, access_logger) = (
+            let (
+                routing,
+                options,
+                state,
+                bound_workers,
+                access_logger,
+                tls_acceptor,
+            ) = (
                 routing.clone(),
                 (*options).clone(),
                 Arc::clone(state),
                 Arc::clone(&bound_workers),
                 access_logger.clone(),
+                tls_acceptor.clone(),
             );
             std::thread::spawn(move || {
                 let result = worker(
@@ -1977,6 +2066,7 @@ pub fn run_with_source(
                     Arc::clone(&state),
                     bound_workers,
                     access_logger,
+                    tls_acceptor,
                 );
                 if result.is_err() {
                     state.begin_drain();
@@ -2489,5 +2579,207 @@ mod tests {
         .await;
         assert!(result2.is_err());
         assert!(started2.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn parses_tls_cli_and_env_and_rejects_half_configured() {
+        let cli = Options::parse_from(vec![
+            "--tls-cert".into(),
+            "/etc/tls/cert.pem".into(),
+            "--tls-key".into(),
+            "/etc/tls/key.pem".into(),
+            "--static".into(),
+        ])
+        .expect("valid tls cli");
+        assert_eq!(
+            cli.tls_cert.as_deref(),
+            Some(Path::new("/etc/tls/cert.pem"))
+        );
+        assert_eq!(cli.tls_key.as_deref(), Some(Path::new("/etc/tls/key.pem")));
+
+        let env = Options::parse_from_env_and_args(
+            &[
+                "LEAN_HOST_TLS_CERT=/run/secrets/tls.crt".into(),
+                "LEAN_HOST_TLS_KEY=/run/secrets/tls.key".into(),
+            ],
+            vec!["--static".into()],
+        )
+        .expect("valid tls env");
+        assert_eq!(
+            env.tls_cert.as_deref(),
+            Some(Path::new("/run/secrets/tls.crt"))
+        );
+        assert_eq!(
+            env.tls_key.as_deref(),
+            Some(Path::new("/run/secrets/tls.key"))
+        );
+
+        let err = Options::parse_from(vec![
+            "--tls-cert".into(),
+            "/etc/tls/cert.pem".into(),
+            "--static".into(),
+        ])
+        .expect_err("cert without key must fail");
+        assert!(err.to_string().contains("--tls-cert"), "got: {err}");
+
+        let err = Options::parse_from_env_and_args(
+            &["LEAN_HOST_TLS_KEY=/run/secrets/tls.key".into()],
+            vec!["--static".into()],
+        )
+        .expect_err("key without cert must fail");
+        assert!(err.to_string().contains("--tls-key"), "got: {err}");
+    }
+
+    fn tls_test_connector(cert_path: &Path) -> tokio_rustls::TlsConnector {
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject;
+
+        let mut roots = rustls::RootCertStore::empty();
+        for der in
+            CertificateDer::pem_file_iter(cert_path).expect("read test cert")
+        {
+            roots.add(der.expect("parse cert")).expect("add root");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_cfg =
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
+    }
+
+    async fn tls_roundtrip(
+        stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+        req: &[u8],
+    ) -> String {
+        use tokio::io::AsyncWriteExt;
+        stream.write_all(req).await.expect("write tls req");
+        stream.flush().await.expect("flush tls req");
+        let mut buf = vec![0u8; 1024];
+        let n = stream.read(&mut buf).await.expect("read tls resp");
+        String::from_utf8(buf[..n].to_vec()).expect("utf8")
+    }
+
+    fn reserve_loopback_port() -> SocketAddr {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("reserve loopback port");
+        probe.local_addr().expect("local_addr")
+    }
+
+    #[tokio::test]
+    async fn tls_serves_http11_keep_alive_head_chunked_and_cleartext_admin() {
+        use rustls_pki_types::ServerName;
+        use tokio::io::AsyncWriteExt;
+
+        let cert = tls::tests::generate_ephemeral_cert("integration");
+        let addr = reserve_loopback_port();
+        let admin_addr = reserve_loopback_port();
+
+        let options = Options {
+            addr,
+            admin_addr: Some(admin_addr),
+            threads: 1,
+            static_mode: true,
+            read_timeout: Duration::from_millis(250),
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 1. Stalled TCP connection that never starts a TLS handshake must
+        //    time out cleanly without wedging the worker.
+        let _stalled = TcpStream::connect(addr).await.expect("stalled connect");
+
+        // 2. Plaintext HTTP sent to the TLS listener must not get HTTP/1.1.
+        let mut plain = TcpStream::connect(addr).await.expect("plain connect");
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write plain");
+        let mut raw = [0u8; 64];
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_secs(1), plain.read(&mut raw))
+                .await
+        {
+            assert!(!raw[..n].starts_with(b"HTTP/1.1"));
+        }
+        drop(plain);
+
+        // 3. Valid TLS connection: verify ALPN http/1.1, GET, keep-alive HEAD,
+        //    fixed POST, and chunked POST on the same connection.
+        let connector = tls_test_connector(&cert.cert_path);
+        let tcp = TcpStream::connect(addr).await.expect("tls tcp connect");
+        let mut tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("tls handshake");
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"http/1.1"[..]),
+            "Phase 1 must negotiate http/1.1 ALPN"
+        );
+
+        let resp = tls_roundtrip(
+            &mut tls_stream,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK")
+                && resp.ends_with("Hello, World!")
+        );
+
+        let resp = tls_roundtrip(
+            &mut tls_stream,
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("\r\n\r\n")
+        );
+
+        let resp = tls_roundtrip(
+            &mut tls_stream,
+            b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        let resp = tls_roundtrip(
+            &mut tls_stream,
+            b"POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        // 4. Admin listener stays cleartext HTTP/1.1.
+        let mut admin =
+            TcpStream::connect(admin_addr).await.expect("admin connect");
+        admin
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write admin");
+        let mut buf = [0u8; 256];
+        let n = admin.read(&mut buf).await.expect("read admin");
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200 OK"));
+
+        // 5. Graceful drain exits cleanly even with an idle TLS connection open.
+        state.begin_drain();
+        drop(tls_stream);
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean TLS drain exit");
     }
 }

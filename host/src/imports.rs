@@ -11,9 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::tls::ConnWriter;
 use bytes::Bytes;
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use wasmtime::{
@@ -376,7 +375,7 @@ pub(crate) struct Host {
     pub streaming: bool,
     /// The connection, lent to the store for the duration of one request so
     /// a response can be streamed while the guest waits on host I/O.
-    pub writer: Option<OwnedWriteHalf>,
+    pub writer: Option<ConnWriter>,
     #[cfg(feature = "count-calls")]
     pub calls: u32,
 }

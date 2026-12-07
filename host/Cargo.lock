@@ -826,8 +826,11 @@ dependencies = [
  "bytes",
  "getrandom 0.2.17",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "socket2 0.5.10",
  "tokio",
+ "tokio-rustls",
  "wasmtime",
 ]
 

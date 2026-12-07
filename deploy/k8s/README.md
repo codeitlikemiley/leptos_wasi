@@ -69,8 +69,10 @@ The main runtime options have `LEAN_HOST_*` environment equivalents suitable for
 
 | Environment variable | Default | Purpose |
 |---|---:|---|
-| `LEAN_HOST_ADDR` | `127.0.0.1:8080` | HTTP listen address. Use `0.0.0.0:8080` in a pod. |
-| `LEAN_HOST_ADMIN_ADDR` | none | Admin listener for `/healthz`, `/livez`, `/readyz`, `/metrics`; also enables per-request Prometheus counters/histograms. |
+| `LEAN_HOST_ADDR` | `127.0.0.1:8080` | HTTP listen address (switches to HTTPS/1.1 when TLS cert + key are set). Use `0.0.0.0:8080` (or `0.0.0.0:8443`) in a pod. |
+| `LEAN_HOST_ADMIN_ADDR` | none | Admin listener for `/healthz`, `/livez`, `/readyz`, `/metrics` (always cleartext HTTP/1.1); also enables per-request Prometheus counters/histograms. |
+| `LEAN_HOST_TLS_CERT` | none | Optional PEM TLS certificate chain path (e.g. mounted from a Kubernetes `tls` Secret). Must be paired with `LEAN_HOST_TLS_KEY`. |
+| `LEAN_HOST_TLS_KEY` | none | Optional PEM TLS private key path. Must be paired with `LEAN_HOST_TLS_CERT`. Leave both unset when terminating TLS at Ingress/Gateway. |
 | `LEAN_HOST_LOG_FORMAT` | `off` | `json` emits one structured access-log line per completed request to `stderr`; `off` has zero request-path logging overhead. |
 | `LEAN_HOST_THREADS` | `4` | Worker threads; `auto` detects cgroup CPU quota/cpuset. |
 | `LEAN_HOST_INSTANCES_PER_THREAD` | `64` | Maximum concurrent guest instances per worker thread. |

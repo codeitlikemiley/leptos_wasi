@@ -28,8 +28,10 @@ host/target/release/lean-wasmtime-host --threads 4 \
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--addr` (`LEAN_HOST_ADDR`) | `127.0.0.1:8080` | Listen address |
-| `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) and per-request metrics |
+| `--addr` (`LEAN_HOST_ADDR`) | `127.0.0.1:8080` | Listen address (HTTP/1.1, or HTTPS/1.1 when TLS is configured) |
+| `--admin-addr` (`LEAN_HOST_ADMIN_ADDR`) | none | Optional Kubernetes admin listener (`/healthz`, `/livez`, `/readyz`, `/metrics`) and per-request metrics (always cleartext HTTP/1.1) |
+| `--tls-cert` (`LEAN_HOST_TLS_CERT`) | none | Optional PEM-encoded TLS certificate chain (must be paired with `--tls-key`) |
+| `--tls-key` (`LEAN_HOST_TLS_KEY`) | none | Optional PEM-encoded TLS private key (must be paired with `--tls-cert`) |
 | `--log-format` (`LEAN_HOST_LOG_FORMAT`) | `off` | `json` writes bounded non-blocking structured access logs to `stderr` |
 | `--threads` (`LEAN_HOST_THREADS`) | 4 | Worker threads (`auto` detects Linux cgroup v2/v1 CPU quota) |
 | `--instances-per-thread` (`LEAN_HOST_INSTANCES_PER_THREAD`) | 64 | Concurrent guest instances per worker |
@@ -89,6 +91,23 @@ See [`deploy/k8s/README.md`](../deploy/k8s/README.md) for the distroless OCI
 - If the guest polls after writing part of its body, the response switches
   to `transfer-encoding: chunked` and the written part is sent before
   waiting. Streamed `HEAD` responses keep the connection open.
+
+## TLS
+
+- TLS is opt-in and disabled by default: cleartext connections run directly on
+  TCP with no TLS state, handshake future, or trait-object dispatch.
+- Setting both `--tls-cert` and `--tls-key` (or `LEAN_HOST_TLS_CERT` and
+  `LEAN_HOST_TLS_KEY`) switches `--addr` to exclusive HTTPS (HTTP/1.1 with
+  ALPN `http/1.1`, powered by `rustls` + `ring`). Half-configured flags,
+  unreadable/malformed PEM files, or mismatched key pairs fail fast at startup.
+- TLS handshakes run inside per-connection tasks bounded by `--read-timeout-ms`
+  and respect graceful `SIGTERM` drain, so stalled clients cannot wedge accept
+  loops.
+- `--admin-addr` always remains cleartext HTTP/1.1 so kubelet probes and
+  Prometheus scrapes require no TLS configuration.
+- Behind a cluster Ingress/Gateway or reverse proxy that already terminates
+  TLS, keeping `--addr` cleartext avoids double encryption; enable direct TLS
+  for standalone bare-metal/container deployments or end-to-end pod TLS.
 
 ## Instances
 
