@@ -3396,14 +3396,14 @@ mod tests {
         assert_eq!(reply.status(), http::StatusCode::OK);
         assert_eq!(read_h2_response(reply.into_body()).await, b"Hello, World!");
 
-        // Drain while the H2 connection is open; worker must wait for H2
-        // connection close/GOAWAY before exiting.
+        // Drain while the H2 connection is open; server sends GOAWAY and
+        // worker waits for H2 connection close before exiting.
         state.begin_drain();
-        drop(client);
         let closed = tokio::time::timeout(Duration::from_secs(2), conn_task)
             .await
             .expect("H2 drain close should not hang")
             .expect("h2 conn join");
+        drop(client);
         assert!(closed.is_ok(), "expected clean H2 drain, got {closed:?}");
         handle
             .join()
