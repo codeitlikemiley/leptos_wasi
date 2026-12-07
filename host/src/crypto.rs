@@ -341,7 +341,8 @@ pub(crate) fn add_to_linker(linker: &mut Linker<Host>) -> Result<()> {
          -> u32 {
             let alen = addr(aad_len);
             let clen = addr(ct_len);
-            if alen > MAX_CRYPTO_INPUT || clen > MAX_CRYPTO_INPUT {
+            if alen > MAX_CRYPTO_INPUT || clen > MAX_CRYPTO_INPUT + GCM_TAG_LEN
+            {
                 return STATUS_INPUT_TOO_LARGE;
             }
             let Some(plain_len) = clen.checked_sub(GCM_TAG_LEN) else {
@@ -438,7 +439,7 @@ pub(crate) fn add_to_linker(linker: &mut Linker<Host>) -> Result<()> {
          out_len_ptr: u32|
          -> u32 {
             let clen = addr(ct_len);
-            if clen > MAX_CRYPTO_INPUT {
+            if clen > MAX_CRYPTO_INPUT + CBC_BLOCK_LEN {
                 return STATUS_INPUT_TOO_LARGE;
             }
             let Some(memory) = cx.data().memory else {

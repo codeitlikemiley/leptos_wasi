@@ -61,23 +61,27 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
         env: Vec::new(),
     };
     for opt in parts {
-        let opt = opt.trim();
-        if opt.is_empty() {
+        if opt.trim().is_empty() {
             continue;
         }
-        let (key, val) = opt.split_once('=').with_context(|| {
-            format!("invalid tenant option {opt:?} in {raw:?}")
-        })?;
+        let opt_trimmed_start = opt.trim_start();
+        let (key, val) =
+            opt_trimmed_start.split_once('=').with_context(|| {
+                format!("invalid tenant option for host {:?}", config.host)
+            })?;
         match key.trim() {
             "assets" => {
+                let val = val.trim();
                 if !val.contains('=') {
                     bail!(
-                        "tenant assets option {val:?} must be <prefix>=<dir>"
+                        "tenant assets option for host {:?} must be <prefix>=<dir>",
+                        config.host
                     );
                 }
                 config.assets.push(val.to_owned());
             }
             "max-memory-mib" => {
+                let val = val.trim();
                 let mib: usize = val.parse().with_context(|| {
                     format!("invalid max-memory-mib {val:?}")
                 })?;
@@ -87,6 +91,7 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
                 config.max_memory = Some(mib << 20);
             }
             "instances" => {
+                let val = val.trim();
                 let n: usize = val
                     .parse()
                     .with_context(|| format!("invalid instances {val:?}"))?;
@@ -98,14 +103,24 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
             "env" => {
                 let (env_key, env_val) =
                     val.split_once('=').with_context(|| {
-                        format!("tenant env option {val:?} must be KEY=VALUE")
+                        format!(
+                            "tenant env option for host {:?} must be KEY=VALUE",
+                            config.host
+                        )
                     })?;
-                if env_key.is_empty() {
-                    bail!("tenant env option {val:?} has empty key");
+                let env_key = env_key.trim();
+                if env_key.is_empty() || env_key.contains('\0') {
+                    bail!(
+                        "tenant env option for host {:?} has invalid key",
+                        config.host
+                    );
                 }
                 config.env.push((env_key.to_owned(), env_val.to_owned()));
             }
-            other => bail!("unknown tenant option {other:?} in {raw:?}"),
+            other => bail!(
+                "unknown tenant option {other:?} for host {:?}",
+                config.host
+            ),
         }
     }
     Ok(config)

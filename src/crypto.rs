@@ -124,33 +124,42 @@ mod backend {
     }
 
     pub(super) fn sha256_impl(data: &[u8]) -> [u8; 32] {
-        let mut out = [0_u8; 32];
-        // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
-        let rc = unsafe {
-            sha256(
-                ptr_u32(data.as_ptr()),
-                len_u32(data.len()).unwrap_or(u32::MAX),
-                mut_ptr_u32(out.as_mut_ptr()),
-            )
-        };
-        debug_assert_eq!(rc, 0);
-        out
+        if let Ok(len) = len_u32(data.len()) {
+            let mut out = [0_u8; 32];
+            // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
+            let rc = unsafe {
+                sha256(
+                    ptr_u32(data.as_ptr()),
+                    len,
+                    mut_ptr_u32(out.as_mut_ptr()),
+                )
+            };
+            if rc == 0 {
+                return out;
+            }
+        }
+        portable_sha256(data)
     }
 
     pub(super) fn hmac_sha256_impl(key: &[u8], data: &[u8]) -> [u8; 32] {
-        let mut out = [0_u8; 32];
-        // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
-        let rc = unsafe {
-            hmac_sha256(
-                ptr_u32(key.as_ptr()),
-                len_u32(key.len()).unwrap_or(u32::MAX),
-                ptr_u32(data.as_ptr()),
-                len_u32(data.len()).unwrap_or(u32::MAX),
-                mut_ptr_u32(out.as_mut_ptr()),
-            )
-        };
-        debug_assert_eq!(rc, 0);
-        out
+        if let (Ok(klen), Ok(dlen)) = (len_u32(key.len()), len_u32(data.len()))
+        {
+            let mut out = [0_u8; 32];
+            // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
+            let rc = unsafe {
+                hmac_sha256(
+                    ptr_u32(key.as_ptr()),
+                    klen,
+                    ptr_u32(data.as_ptr()),
+                    dlen,
+                    mut_ptr_u32(out.as_mut_ptr()),
+                )
+            };
+            if rc == 0 {
+                return out;
+            }
+        }
+        portable_hmac_sha256(key, data)
     }
 
     pub(super) fn hmac_sha256_verify_impl(
@@ -158,22 +167,57 @@ mod backend {
         data: &[u8],
         tag: &[u8],
     ) -> bool {
-        let (Ok(klen), Ok(dlen), Ok(tlen)) =
+        if let (Ok(klen), Ok(dlen), Ok(tlen)) =
             (len_u32(key.len()), len_u32(data.len()), len_u32(tag.len()))
-        else {
-            return false;
-        };
-        // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
-        unsafe {
-            hmac_sha256_verify(
-                ptr_u32(key.as_ptr()),
-                klen,
-                ptr_u32(data.as_ptr()),
-                dlen,
-                ptr_u32(tag.as_ptr()),
-                tlen,
-            ) == 0
+        {
+            // SAFETY: pointers and lengths refer to valid wasm32 linear memory slices.
+            let rc = unsafe {
+                hmac_sha256_verify(
+                    ptr_u32(key.as_ptr()),
+                    klen,
+                    ptr_u32(data.as_ptr()),
+                    dlen,
+                    ptr_u32(tag.as_ptr()),
+                    tlen,
+                )
+            };
+            if rc == 0 {
+                return true;
+            }
+            if rc == 3 {
+                return false;
+            }
         }
+        portable_hmac_sha256_verify(key, data, tag)
+    }
+
+    fn portable_sha256(data: &[u8]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize().into()
+    }
+
+    fn portable_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+            .expect("HMAC accepts any key length");
+        mac.update(data);
+        mac.finalize().into_bytes().into()
+    }
+
+    fn portable_hmac_sha256_verify(
+        key: &[u8],
+        data: &[u8],
+        tag: &[u8],
+    ) -> bool {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+            .expect("HMAC accepts any key length");
+        mac.update(data);
+        mac.verify_slice(tag).is_ok()
     }
 
     pub(super) fn aes_256_gcm_seal_impl(

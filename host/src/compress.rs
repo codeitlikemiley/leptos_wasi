@@ -171,6 +171,7 @@ pub(crate) fn maybe_compress_parts(
     if request_method == b"HEAD"
         || status < 200
         || status == 204
+        || status == 206
         || status == 304
         || response_body.len() < MIN_COMPRESS_BYTES
     {
@@ -234,7 +235,7 @@ pub(crate) fn maybe_compress_http1_buffer(
     let Some(status) = parse_status_line(status_line) else {
         return false;
     };
-    if status < 200 || status == 204 || status == 304 {
+    if status < 200 || status == 204 || status == 206 || status == 304 {
         return false;
     }
     let raw_headers = &head[first_crlf + 2..];

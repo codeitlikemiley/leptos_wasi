@@ -339,11 +339,9 @@ impl Options {
             self.tls_key = Some(std::path::PathBuf::from(val));
         }
         if let Some(val) = get("LEAN_HOST_ENV") {
-            for item in val
-                .split(['\n', ';'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            for item in val.split(['\n', ';']).filter(|s| !s.trim().is_empty())
             {
+                let item = item.trim_start();
                 let (k, v) = parse_env_pair(item).context("LEAN_HOST_ENV")?;
                 upsert_env(&mut self.env, k, v);
             }
@@ -1899,6 +1897,7 @@ fn worker(
         }
         let client = reqwest::Client::builder()
             .timeout(options.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let shutdown_timeout = options.shutdown_timeout;
         let pool = Rc::new(Pool {

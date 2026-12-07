@@ -30,7 +30,6 @@ pub(crate) const RESPONSE_OUTPARAM: u32 = 10;
 const REQUEST_HEADERS: u32 = 2;
 const REQUEST_BODY: u32 = 3;
 const REQUEST_BODY_STREAM: u32 = 4;
-const RESPONSE_FIELDS: u32 = 5;
 const OUTGOING_RESPONSE: u32 = 6;
 const RESPONSE_BODY: u32 = 7;
 const RESPONSE_BODY_STREAM: u32 = 8;
@@ -49,6 +48,10 @@ const ERROR_INTERNAL: u8 = 38;
 const MAX_OUTBOUND_BODY: usize = 16 * 1024 * 1024;
 /// Maximum outbound response body buffered by the host (32 MiB).
 const MAX_OUTBOUND_RESPONSE_BODY: usize = 32 * 1024 * 1024;
+/// Maximum total bytes stored in a single guest `Fields` resource (64 KiB).
+const MAX_FIELDS_BYTES: usize = 64 * 1024;
+/// Maximum number of header entries in a single guest `Fields` resource.
+const MAX_FIELDS_ENTRIES: usize = 256;
 /// Default outbound HTTP request timeout when guest `request-options` omits one.
 const DEFAULT_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard cap on guest-requested outbound HTTP timeout.
@@ -57,13 +60,81 @@ const MAX_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(120);
 type HeaderPairs = Vec<(String, Vec<u8>)>;
 type Outcome = std::result::Result<(u16, HeaderPairs, Bytes), u8>;
 
+#[derive(Default)]
+struct OutboundBodyInner {
+    buf: Vec<u8>,
+    finished: bool,
+    aborted: bool,
+}
+
+#[derive(Default)]
+struct OutboundBodyState {
+    inner: Mutex<OutboundBodyInner>,
+    notify: Notify,
+}
+
+impl OutboundBodyState {
+    #[cfg(test)]
+    fn from_bytes(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(OutboundBodyInner {
+                buf: bytes,
+                finished: true,
+                aborted: false,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn finish(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.finished = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn abort_if_unfinished(&self) {
+        let changed = self.inner.lock().is_ok_and(|mut inner| {
+            if inner.finished {
+                false
+            } else {
+                inner.finished = true;
+                inner.aborted = true;
+                true
+            }
+        });
+        if changed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn take_when_finished(&self) -> std::result::Result<Vec<u8>, u8> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut inner =
+                    self.inner.lock().map_err(|_| ERROR_INTERNAL)?;
+                if inner.finished {
+                    if inner.aborted {
+                        return Err(ERROR_INTERNAL);
+                    }
+                    return Ok(std::mem::take(&mut inner.buf));
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Outbound HTTP request payload built from WASI resources and passed to `reqwest`.
 struct OutboundSpec {
     method: String,
     url: String,
     headers: HeaderPairs,
-    body: Vec<u8>,
-    timeout: Duration,
+    body: Arc<OutboundBodyState>,
+    connect_timeout: Option<Duration>,
+    first_byte_timeout: Option<Duration>,
+    between_bytes_timeout: Option<Duration>,
 }
 
 /// An outbound request in flight; the spawned task fills `outcome`.
@@ -231,11 +302,11 @@ enum Resource {
         authority: Option<String>,
         path: Option<String>,
         headers: HeaderPairs,
-        body: Arc<Mutex<Vec<u8>>>,
+        body: Arc<OutboundBodyState>,
         body_taken: bool,
     },
-    OutgoingBody(Arc<Mutex<Vec<u8>>>),
-    OutputStream(Arc<Mutex<Vec<u8>>>),
+    OutgoingBody(Arc<OutboundBodyState>),
+    OutputStream(Arc<OutboundBodyState>),
     RequestOptions {
         connect_timeout: Option<Duration>,
         first_byte_timeout: Option<Duration>,
@@ -757,7 +828,21 @@ async fn execute_outbound(
     let Ok(method) = reqwest::Method::from_bytes(spec.method.as_bytes()) else {
         return Err(ERROR_URI_INVALID);
     };
-    let mut builder = client.request(method, &spec.url).timeout(spec.timeout);
+    let overall_deadline = Instant::now() + MAX_OUTBOUND_TIMEOUT;
+    let body_wait = spec
+        .first_byte_timeout
+        .or(spec.connect_timeout)
+        .unwrap_or(DEFAULT_OUTBOUND_TIMEOUT)
+        .min(MAX_OUTBOUND_TIMEOUT);
+    let body_bytes =
+        match tokio::time::timeout(body_wait, spec.body.take_when_finished())
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(code)) => return Err(code),
+            Err(_) => return Err(ERROR_CONNECTION_TIMEOUT),
+        };
+    let mut builder = client.request(method, &spec.url);
     for (name, value) in &spec.headers {
         if is_forbidden_outbound_header(name) {
             continue;
@@ -773,13 +858,23 @@ async fn execute_outbound(
         };
         builder = builder.header(header_name, header_value);
     }
-    if !spec.body.is_empty() {
-        builder = builder.body(spec.body);
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
     }
-    let mut response = match builder.send().await {
-        Ok(resp) => resp,
-        Err(error) => return Err(error_code(&error)),
-    };
+    let remaining = overall_deadline.saturating_duration_since(Instant::now());
+    let head_timeout = match (spec.connect_timeout, spec.first_byte_timeout) {
+        (Some(c), Some(f)) => c.saturating_add(f),
+        (Some(c), None) => c,
+        (None, Some(f)) => f,
+        (None, None) => DEFAULT_OUTBOUND_TIMEOUT,
+    }
+    .min(remaining);
+    let mut response =
+        match tokio::time::timeout(head_timeout, builder.send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => return Err(error_code(&error)),
+            Err(_) => return Err(ERROR_CONNECTION_TIMEOUT),
+        };
     let status = response.status().as_u16();
     let headers: HeaderPairs = response
         .headers()
@@ -791,11 +886,27 @@ async fn execute_outbound(
     {
         return Err(ERROR_INTERNAL);
     }
+    let chunk_timeout = spec
+        .between_bytes_timeout
+        .unwrap_or(DEFAULT_OUTBOUND_TIMEOUT)
+        .min(MAX_OUTBOUND_TIMEOUT);
     let mut body = Vec::new();
-    while let Some(chunk) = match response.chunk().await {
-        Ok(chunk) => chunk,
-        Err(error) => return Err(error_code(&error)),
-    } {
+    loop {
+        let remaining =
+            overall_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ERROR_CONNECTION_TIMEOUT);
+        }
+        let step_timeout = chunk_timeout.min(remaining);
+        let chunk =
+            match tokio::time::timeout(step_timeout, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(error)) => return Err(error_code(&error)),
+                Err(_) => return Err(ERROR_CONNECTION_TIMEOUT),
+            };
+        let Some(chunk) = chunk else {
+            break;
+        };
         if body.len().saturating_add(chunk.len()) > MAX_OUTBOUND_RESPONSE_BODY {
             return Err(ERROR_INTERNAL);
         }
@@ -977,16 +1088,44 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 w8(&mut cx, ret, 1)?;
                 return w8(&mut cx, ret + 1, 0);
             }
-            let mut values = Vec::with_capacity(addr(list_len));
+            let count = addr(list_len);
+            if count > MAX_FIELDS_ENTRIES {
+                w8(&mut cx, ret, 1)?;
+                return w8(&mut cx, ret + 1, 2); // size-exceeded
+            }
+            let mut values = Vec::with_capacity(count);
+            let mut added_bytes = 0_usize;
             for index in 0..list_len {
                 let entry = list_ptr + index * 8;
                 let (vptr, vlen) =
                     (r32(&mut cx, entry)?, r32(&mut cx, entry + 4)?);
+                added_bytes = added_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(addr(vlen));
+                if added_bytes > MAX_FIELDS_BYTES {
+                    w8(&mut cx, ret, 1)?;
+                    return w8(&mut cx, ret + 1, 2);
+                }
                 values.push(slice(&mut cx, vptr, vlen)?.to_vec());
             }
             if let Some(Resource::Fields(pairs)) =
                 cx.data_mut().table.get_mut(this)
             {
+                let kept_count = pairs
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(&name))
+                    .count();
+                let kept_bytes: usize = pairs
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(&name))
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum();
+                if kept_count + values.len() > MAX_FIELDS_ENTRIES
+                    || kept_bytes.saturating_add(added_bytes) > MAX_FIELDS_BYTES
+                {
+                    w8(&mut cx, ret, 1)?;
+                    return w8(&mut cx, ret + 1, 2);
+                }
                 pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
                 for val in values {
                     pairs.push((name.clone(), val));
@@ -1014,10 +1153,26 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 w8(&mut cx, ret, 1)?;
                 return w8(&mut cx, ret + 1, 0);
             }
+            let val_len_usize = addr(val_len);
+            if name.len().saturating_add(val_len_usize) > MAX_FIELDS_BYTES {
+                w8(&mut cx, ret, 1)?;
+                return w8(&mut cx, ret + 1, 2);
+            }
             let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
             if let Some(Resource::Fields(pairs)) =
                 cx.data_mut().table.get_mut(this)
             {
+                let cur_bytes: usize =
+                    pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+                if pairs.len() >= MAX_FIELDS_ENTRIES
+                    || cur_bytes
+                        .saturating_add(name.len())
+                        .saturating_add(val.len())
+                        > MAX_FIELDS_BYTES
+                {
+                    w8(&mut cx, ret, 1)?;
+                    return w8(&mut cx, ret + 1, 2);
+                }
                 pairs.push((name, val));
                 w8(&mut cx, ret, 0)
             } else {
@@ -1123,47 +1278,72 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         },
     )?;
 
-    // Outgoing response.
+    // Outgoing response and independent `fields.from-list`.
     linker.func_wrap(
         HTTP,
         "[static]fields.from-list",
         |mut cx: Cx<'_>, list: u32, len: u32, ret: u32| -> Result<()> {
-            let mut out = std::mem::take(&mut cx.data_mut().response_headers);
-            out.clear();
-            let mut declared = None;
+            let count = addr(len);
+            if count > MAX_FIELDS_ENTRIES {
+                w8(&mut cx, ret, 1)?;
+                return w8(&mut cx, ret + 4, 2);
+            }
+            let mut pairs = Vec::with_capacity(count);
+            let mut total_bytes = 0_usize;
             for index in 0..len {
                 let entry = list + index * 16;
-                let (name, name_len) =
+                let (name_ptr, name_len) =
                     (r32(&mut cx, entry)?, r32(&mut cx, entry + 4)?);
-                let (value, value_len) =
+                let (val_ptr, val_len) =
                     (r32(&mut cx, entry + 8)?, r32(&mut cx, entry + 12)?);
-                let name = slice(&mut cx, name, name_len)?;
-                // The host owns message framing.
-                if name.eq_ignore_ascii_case(b"content-length") {
-                    declared =
-                        std::str::from_utf8(slice(&mut cx, value, value_len)?)
-                            .ok()
-                            .and_then(|value| value.trim().parse().ok());
-                    continue;
+                total_bytes = total_bytes
+                    .saturating_add(addr(name_len))
+                    .saturating_add(addr(val_len));
+                if total_bytes > MAX_FIELDS_BYTES {
+                    w8(&mut cx, ret, 1)?;
+                    return w8(&mut cx, ret + 4, 2);
                 }
-                if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                    continue;
+                let name = string(&mut cx, name_ptr, name_len)?;
+                if !is_valid_header_name(&name) {
+                    w8(&mut cx, ret, 1)?;
+                    return w8(&mut cx, ret + 4, 0);
                 }
-                out.extend_from_slice(name);
-                out.extend_from_slice(b": ");
-                out.extend_from_slice(slice(&mut cx, value, value_len)?);
-                out.extend_from_slice(b"\r\n");
+                let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
+                pairs.push((name, val));
             }
-            cx.data_mut().response_headers = out;
-            cx.data_mut().declared_length = declared;
-            ok_handle(&mut cx, ret, RESPONSE_FIELDS)
+            let handle = cx.data_mut().table.push(Resource::Fields(pairs));
+            ok_handle(&mut cx, ret, handle)
         },
     )?;
     linker.func_wrap(
         HTTP,
         "[constructor]outgoing-response",
-        |mut cx: Cx<'_>, _fields: u32| -> u32 {
-            cx.data_mut().status = 200;
+        |mut cx: Cx<'_>, fields: u32| -> u32 {
+            let pairs = match cx.data_mut().table.remove(fields) {
+                Some(Resource::Fields(pairs)) => pairs,
+                _ => Vec::new(),
+            };
+            let host = cx.data_mut();
+            host.response_headers.clear();
+            let mut declared = None;
+            for (name, value) in pairs {
+                // The host owns message framing.
+                if name.eq_ignore_ascii_case("content-length") {
+                    declared = std::str::from_utf8(&value)
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok());
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    continue;
+                }
+                host.response_headers.extend_from_slice(name.as_bytes());
+                host.response_headers.extend_from_slice(b": ");
+                host.response_headers.extend_from_slice(&value);
+                host.response_headers.extend_from_slice(b"\r\n");
+            }
+            host.declared_length = declared;
+            host.status = 200;
             OUTGOING_RESPONSE
         },
     )?;
@@ -1234,10 +1414,13 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         |mut cx: Cx<'_>, this: u32, ret: u32| {
             let avail: u64 = if this == RESPONSE_BODY_STREAM {
                 65_536
-            } else if let Some(Resource::OutputStream(buf)) =
+            } else if let Some(Resource::OutputStream(state)) =
                 cx.data_mut().table.get_mut(this)
             {
-                let used = buf.lock().map_or(MAX_OUTBOUND_BODY, |b| b.len());
+                let used = state
+                    .inner
+                    .lock()
+                    .map_or(MAX_OUTBOUND_BODY, |b| b.buf.len());
                 u64::try_from(
                     MAX_OUTBOUND_BODY.saturating_sub(used).min(65_536),
                 )
@@ -1287,8 +1470,11 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         HTTP,
         "[static]outgoing-body.finish",
         |mut cx: Cx<'_>, body: u32, has: u32, trailers: u32, ret: u32| {
-            if body >= TABLE_BASE {
-                cx.data_mut().table.remove(body);
+            if body >= TABLE_BASE
+                && let Some(Resource::OutgoingBody(state)) =
+                    cx.data_mut().table.remove(body)
+            {
+                state.finish();
             }
             if has != 0 && trailers >= TABLE_BASE {
                 cx.data_mut().table.remove(trailers);
@@ -1320,15 +1506,9 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         HTTP,
         "[constructor]outgoing-request",
         |mut cx: Cx<'_>, fields: u32| -> u32 {
-            let headers = if fields == RESPONSE_FIELDS {
-                let raw = std::mem::take(&mut cx.data_mut().response_headers);
-                cx.data_mut().declared_length = None;
-                parse_raw_headers(&raw)
-            } else {
-                match cx.data_mut().table.remove(fields) {
-                    Some(Resource::Fields(pairs)) => pairs,
-                    _ => Vec::new(),
-                }
+            let headers = match cx.data_mut().table.remove(fields) {
+                Some(Resource::Fields(pairs)) => pairs,
+                _ => Vec::new(),
             };
             cx.data_mut().table.push(Resource::OutgoingRequest {
                 method: "GET".to_owned(),
@@ -1336,7 +1516,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 authority: None,
                 path: None,
                 headers,
-                body: Arc::new(Mutex::new(Vec::new())),
+                body: Arc::new(OutboundBodyState::default()),
                 body_taken: false,
             })
         },
@@ -1521,22 +1701,23 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
          has_options: u32,
          options: u32,
          ret: u32| {
-            let timeout = if has_options != 0 {
-                match cx.data_mut().table.remove(options) {
-                    Some(Resource::RequestOptions {
-                        connect_timeout,
-                        first_byte_timeout,
-                        between_bytes_timeout,
-                    }) => first_byte_timeout
-                        .or(connect_timeout)
-                        .or(between_bytes_timeout)
-                        .unwrap_or(DEFAULT_OUTBOUND_TIMEOUT)
-                        .min(MAX_OUTBOUND_TIMEOUT),
-                    _ => DEFAULT_OUTBOUND_TIMEOUT,
-                }
-            } else {
-                DEFAULT_OUTBOUND_TIMEOUT
-            };
+            let (connect_timeout, first_byte_timeout, between_bytes_timeout) =
+                if has_options != 0 {
+                    match cx.data_mut().table.remove(options) {
+                        Some(Resource::RequestOptions {
+                            connect_timeout,
+                            first_byte_timeout,
+                            between_bytes_timeout,
+                        }) => (
+                            connect_timeout,
+                            first_byte_timeout,
+                            between_bytes_timeout,
+                        ),
+                        _ => (None, None, None),
+                    }
+                } else {
+                    (None, None, None)
+                };
             let spec = match cx.data_mut().table.remove(request) {
                 Some(Resource::OutgoingRequest {
                     method,
@@ -1545,12 +1726,11 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     path,
                     headers,
                     body,
-                    ..
+                    body_taken,
                 }) => {
-                    let body_bytes = body
-                        .lock()
-                        .map(|mut b| std::mem::take(&mut *b))
-                        .unwrap_or_default();
+                    if !body_taken {
+                        body.finish();
+                    }
                     Some(OutboundSpec {
                         method,
                         url: format!(
@@ -1559,8 +1739,10 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                             path.as_deref().unwrap_or("/")
                         ),
                         headers,
-                        body: body_bytes,
-                        timeout,
+                        body,
+                        connect_timeout,
+                        first_byte_timeout,
+                        between_bytes_timeout,
                     })
                 }
                 _ => None,
@@ -1706,7 +1888,11 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
         ("wasi:io/error@0.2.12", "[resource-drop]error"),
     ] {
         linker.func_wrap(module, name, |mut cx: Cx<'_>, handle: u32| {
-            cx.data_mut().table.remove(handle);
+            if let Some(Resource::OutgoingBody(state)) =
+                cx.data_mut().table.remove(handle)
+            {
+                state.abort_if_unfinished();
+            }
         })?;
     }
 
@@ -1937,14 +2123,19 @@ fn write_output_stream(
     }
     let bytes = slice(cx, ptr, len)?.to_vec();
     let ok = match cx.data_mut().table.get_mut(this) {
-        Some(Resource::OutputStream(buf)) => buf.lock().is_ok_and(|mut b| {
-            if b.len().saturating_add(bytes.len()) > MAX_OUTBOUND_BODY {
-                false
-            } else {
-                b.extend_from_slice(&bytes);
-                true
-            }
-        }),
+        Some(Resource::OutputStream(state)) => {
+            state.inner.lock().is_ok_and(|mut b| {
+                if b.finished
+                    || b.buf.len().saturating_add(bytes.len())
+                        > MAX_OUTBOUND_BODY
+                {
+                    false
+                } else {
+                    b.buf.extend_from_slice(&bytes);
+                    true
+                }
+            })
+        }
         _ => false,
     };
     if ok {
@@ -2191,8 +2382,12 @@ mod tests {
                 ("x-api-token".to_owned(), b"tok-99".to_vec()),
                 ("content-type".to_owned(), b"application/json".to_vec()),
             ],
-            body: br#"{"sql":"SELECT 1"}"#.to_vec(),
-            timeout: Duration::from_secs(5),
+            body: OutboundBodyState::from_bytes(
+                br#"{"sql":"SELECT 1"}"#.to_vec(),
+            ),
+            connect_timeout: None,
+            first_byte_timeout: Some(Duration::from_secs(5)),
+            between_bytes_timeout: Some(Duration::from_secs(5)),
         };
         let (status, headers, body) = execute_outbound(&client, spec)
             .await
@@ -2224,12 +2419,66 @@ mod tests {
             method: "GET".to_owned(),
             url: format!("http://{addr}/slow"),
             headers: Vec::new(),
-            body: Vec::new(),
-            timeout: Duration::from_millis(80),
+            body: OutboundBodyState::from_bytes(Vec::new()),
+            connect_timeout: None,
+            first_byte_timeout: Some(Duration::from_millis(80)),
+            between_bytes_timeout: None,
         };
         let err = execute_outbound(&client, spec)
             .await
             .expect_err("slow upstream must time out");
         assert_eq!(err, ERROR_CONNECTION_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn outbound_http_waits_for_body_finish_and_honors_between_bytes_timeout()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = vec![0_u8; 4096];
+            let n = socket.read(&mut req_buf).await.expect("read req");
+            let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            assert!(req.ends_with("late-payload"), "req: {req}");
+            // Send headers immediately, then two chunks 80ms apart (> first_byte_timeout=120ms total).
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .expect("head");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            socket.write_all(b"6\r\n world\r\n").await.expect("chunk2");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            socket.write_all(b"0\r\n\r\n").await.expect("end");
+        });
+
+        let body_state = Arc::new(OutboundBodyState::default());
+        let writer_state = Arc::clone(&body_state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Ok(mut inner) = writer_state.inner.lock() {
+                inner.buf.extend_from_slice(b"late-payload");
+            }
+            writer_state.finish();
+        });
+
+        let client = reqwest::Client::new();
+        let spec = OutboundSpec {
+            method: "POST".to_owned(),
+            url: format!("http://{addr}/stream"),
+            headers: Vec::new(),
+            body: body_state,
+            connect_timeout: None,
+            first_byte_timeout: Some(Duration::from_millis(120)),
+            between_bytes_timeout: Some(Duration::from_millis(300)),
+        };
+        let (status, _, body) = execute_outbound(&client, spec).await.expect(
+            "timely chunked stream must succeed past first_byte_timeout",
+        );
+        server.await.expect("server join");
+        assert_eq!(status, 200);
+        assert_eq!(body.as_ref(), b"hello world");
     }
 }
