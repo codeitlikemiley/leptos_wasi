@@ -230,6 +230,10 @@ warm the Rust dependency cache with:
 
 ```sh
 ./scripts/setup-dev.sh
+# Load the new Rust installation into this shell if Cargo was not already on PATH.
+if ! command -v cargo >/dev/null 2>&1; then
+  . "${CARGO_HOME:-$HOME/.cargo}/env"
+fi
 ```
 
 Then build and open the styled counter demo on the custom host:

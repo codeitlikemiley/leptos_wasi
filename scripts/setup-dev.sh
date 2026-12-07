@@ -9,6 +9,21 @@ WASM_BINDGEN_VERSION="0.2.130"
 CARGO_LEPTOS_VERSION="0.3.13"
 TAILWIND_VERSION="v4.2.1"
 
+case "$(uname -m)" in
+  x86_64|amd64)
+    LINUX_ARCH="x86_64"
+    TAILWIND_ARCH="x64"
+    ;;
+  aarch64|arm64)
+    LINUX_ARCH="aarch64"
+    TAILWIND_ARCH="arm64"
+    ;;
+  *)
+    echo "unsupported Linux architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
 log() { printf '\n=== %s ===\n' "$1"; }
 have_version() {
   local cmd="$1" want="$2"
@@ -26,7 +41,7 @@ if command -v apt-get >/dev/null 2>&1; then
   $SUDO apt-get update -qq
   $SUDO apt-get install -y -qq --no-install-recommends \
     ca-certificates curl git pkg-config libssl-dev libseccomp-dev protobuf-compiler \
-    python3 python3-pip python3-venv
+    build-essential xz-utils python3 python3-pip python3-venv
 fi
 
 log "Rust ${RUST_VERSION} and WebAssembly targets"
@@ -56,18 +71,18 @@ install_prebuilt() {
 
 log "wasmtime ${WASMTIME_VERSION}"
 install_prebuilt wasmtime "$WASMTIME_VERSION" \
-  "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz" \
-  "wasmtime-v${WASMTIME_VERSION}-x86_64-linux/wasmtime"
+  "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-${LINUX_ARCH}-linux.tar.xz" \
+  "wasmtime-v${WASMTIME_VERSION}-${LINUX_ARCH}-linux/wasmtime"
 
 log "wasm-tools ${WASM_TOOLS_VERSION}"
 install_prebuilt wasm-tools "$WASM_TOOLS_VERSION" \
-  "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux.tar.gz" \
-  "wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux/wasm-tools"
+  "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-${LINUX_ARCH}-linux.tar.gz" \
+  "wasm-tools-${WASM_TOOLS_VERSION}-${LINUX_ARCH}-linux/wasm-tools"
 
 log "wasm-bindgen ${WASM_BINDGEN_VERSION}"
 install_prebuilt wasm-bindgen "$WASM_BINDGEN_VERSION" \
-  "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-  "wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
+  "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-${LINUX_ARCH}-unknown-linux-musl.tar.gz" \
+  "wasm-bindgen-${WASM_BINDGEN_VERSION}-${LINUX_ARCH}-unknown-linux-musl/wasm-bindgen"
 
 log "cargo-leptos ${CARGO_LEPTOS_VERSION}"
 if have_version cargo-leptos "$CARGO_LEPTOS_VERSION"; then
@@ -85,7 +100,7 @@ if command -v tailwindcss >/dev/null 2>&1 && \
 else
   tmp="$(mktemp -d)"
   curl -fSL -o "$tmp/tailwindcss" \
-    "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64"
+    "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-${TAILWIND_ARCH}"
   $SUDO install -m 0755 "$tmp/tailwindcss" /usr/local/bin/tailwindcss
   rm -rf "$tmp"
   echo "installed tailwindcss $TAILWIND_VERSION"
