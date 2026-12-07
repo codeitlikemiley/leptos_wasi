@@ -540,8 +540,8 @@ struct ConvertedRequest {
     expect_continue: bool,
 }
 
-fn convert_request(
-    req: &http::Request<RecvStream>,
+fn convert_request<T>(
+    req: &http::Request<T>,
     max_body: usize,
 ) -> std::result::Result<ConvertedRequest, u16> {
     let method = req.method().as_str().as_bytes().to_vec();
@@ -557,6 +557,9 @@ fn convert_request(
     let mut expect_continue = false;
 
     for (name, value) in req.headers() {
+        if name == http::header::COOKIE {
+            continue;
+        }
         let name_bytes = name.as_str().as_bytes();
         let val_bytes = value.as_bytes();
         if name == http::header::HOST {
@@ -594,6 +597,28 @@ fn convert_request(
         headers.extend_from_slice(name_bytes);
         headers.extend_from_slice(b": ");
         headers.extend_from_slice(val_bytes);
+        headers.extend_from_slice(b"\r\n");
+        if headers.len() > MAX_HEAD {
+            return Err(431);
+        }
+    }
+
+    // RFC 9113 §8.2.3: rejoin split HTTP/2 Cookie fields with "; " before
+    // exposing headers to the HTTP guest application.
+    let mut cookies = req.headers().get_all(http::header::COOKIE).iter();
+    if let Some(first) = cookies.next() {
+        headers.extend_from_slice(b"cookie: ");
+        headers.extend_from_slice(first.as_bytes());
+        if headers.len() > MAX_HEAD {
+            return Err(431);
+        }
+        for next in cookies {
+            headers.extend_from_slice(b"; ");
+            headers.extend_from_slice(next.as_bytes());
+            if headers.len() > MAX_HEAD {
+                return Err(431);
+            }
+        }
         headers.extend_from_slice(b"\r\n");
         if headers.len() > MAX_HEAD {
             return Err(431);
@@ -929,4 +954,50 @@ async fn serve_buffered_post(
         body: &body,
     };
     let _ = pool.serve(&view, writer, out).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_request_combines_split_cookies_in_order() {
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/dashboard")
+            .header(http::header::COOKIE, "theme=dark")
+            .header(http::header::ACCEPT, "text/html")
+            .header(http::header::COOKIE, "session=abc")
+            .header(http::header::COOKIE, "prefs=1")
+            .body(())
+            .expect("build request");
+
+        let converted = convert_request(&req, 1024).expect("convert request");
+        let raw =
+            std::str::from_utf8(&converted.headers).expect("utf8 headers");
+        let cookie_lines: Vec<&str> = raw
+            .split("\r\n")
+            .filter(|line| line.starts_with("cookie:"))
+            .collect();
+        assert_eq!(
+            cookie_lines,
+            vec!["cookie: theme=dark; session=abc; prefs=1"]
+        );
+        assert!(raw.contains("accept: text/html\r\n"));
+        assert!(raw.contains("host: example.test\r\n"));
+    }
+
+    #[test]
+    fn convert_request_rejects_oversized_split_cookies() {
+        let big = "a=1; ".repeat(MAX_HEAD / 4);
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/")
+            .header(http::header::COOKIE, big.as_str())
+            .header(http::header::COOKIE, big.as_str())
+            .body(())
+            .expect("build oversized cookie request");
+
+        assert_eq!(convert_request(&req, 1024).err(), Some(431));
+    }
 }
