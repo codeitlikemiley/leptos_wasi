@@ -138,15 +138,17 @@ pub(crate) struct CertSource {
     pub(crate) key_path: PathBuf,
 }
 
+type PairFingerprint = ([u8; 32], [u8; 32]);
+
 struct RawCertPair {
     cert_pem: Vec<u8>,
     key_pem: Vec<u8>,
 }
 
 struct RawSnapshot {
-    default: Option<RawCertPair>,
-    sni: Vec<(String, RawCertPair)>,
-    fingerprint: Vec<[u8; 32]>,
+    default: Option<(RawCertPair, PairFingerprint)>,
+    sni: Vec<(String, RawCertPair, PairFingerprint)>,
+    fingerprint: Vec<PairFingerprint>,
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -396,9 +398,9 @@ fn load_certified_key_from_pem(
 
 #[derive(Debug)]
 struct CertStore {
-    default: Option<Arc<CertifiedKey>>,
-    sni: HashMap<String, Arc<CertifiedKey>>,
-    fingerprint: Vec<[u8; 32]>,
+    default: Option<(Arc<CertifiedKey>, PairFingerprint)>,
+    sni: HashMap<String, (Arc<CertifiedKey>, PairFingerprint)>,
+    fingerprint: Vec<PairFingerprint>,
 }
 
 /// Dynamic TLS certificate resolver supporting per-tenant SNI selection and
@@ -424,6 +426,7 @@ impl DynamicCertResolver {
             default_source.as_ref(),
             &sni_sources,
             &snapshot,
+            None,
         )?;
         Ok(Self {
             provider,
@@ -437,22 +440,23 @@ impl DynamicCertResolver {
         default_source: Option<&CertSource>,
         sni_sources: &[(String, CertSource)],
     ) -> Result<RawSnapshot> {
-        let mut fingerprint = Vec::with_capacity((1 + sni_sources.len()) * 2);
+        let mut fingerprint = Vec::with_capacity(1 + sni_sources.len());
         let default = match default_source {
             Some(src) => {
                 let raw = read_raw_pair(src)?;
-                fingerprint.push(sha256_bytes(&raw.cert_pem));
-                fingerprint.push(sha256_bytes(&raw.key_pem));
-                Some(raw)
+                let fp =
+                    (sha256_bytes(&raw.cert_pem), sha256_bytes(&raw.key_pem));
+                fingerprint.push(fp);
+                Some((raw, fp))
             }
             None => None,
         };
         let mut sni = Vec::with_capacity(sni_sources.len());
         for (host, src) in sni_sources {
             let raw = read_raw_pair(src)?;
-            fingerprint.push(sha256_bytes(&raw.cert_pem));
-            fingerprint.push(sha256_bytes(&raw.key_pem));
-            sni.push((host.clone(), raw));
+            let fp = (sha256_bytes(&raw.cert_pem), sha256_bytes(&raw.key_pem));
+            fingerprint.push(fp);
+            sni.push((host.clone(), raw, fp));
         }
         Ok(RawSnapshot {
             default,
@@ -466,24 +470,40 @@ impl DynamicCertResolver {
         default_source: Option<&CertSource>,
         sni_sources: &[(String, CertSource)],
         snapshot: &RawSnapshot,
+        prev: Option<&CertStore>,
     ) -> Result<CertStore> {
         let default = match (default_source, snapshot.default.as_ref()) {
-            (Some(src), Some(raw)) => {
-                Some(load_certified_key_from_pem(raw, src, None, provider)?)
+            (Some(src), Some((raw, fp))) => {
+                let ck = if let Some((existing, prev_fp)) =
+                    prev.and_then(|p| p.default.as_ref())
+                    && prev_fp == fp
+                {
+                    Arc::clone(existing)
+                } else {
+                    load_certified_key_from_pem(raw, src, None, provider)?
+                };
+                Some((ck, *fp))
             }
             _ => None,
         };
         let mut sni = HashMap::with_capacity(sni_sources.len());
-        for ((host, src), (_, raw)) in
+        for ((host, src), (_, raw, fp)) in
             sni_sources.iter().zip(snapshot.sni.iter())
         {
-            let ck = load_certified_key_from_pem(
-                raw,
-                src,
-                Some(host.as_str()),
-                provider,
-            )?;
-            sni.insert(host.clone(), ck);
+            let ck = if let Some((existing, prev_fp)) =
+                prev.and_then(|p| p.sni.get(host))
+                && prev_fp == fp
+            {
+                Arc::clone(existing)
+            } else {
+                load_certified_key_from_pem(
+                    raw,
+                    src,
+                    Some(host.as_str()),
+                    provider,
+                )?
+            };
+            sni.insert(host.clone(), (ck, *fp));
         }
         Ok(CertStore {
             default,
@@ -492,21 +512,30 @@ impl DynamicCertResolver {
         })
     }
 
-    /// Atomically reloads all configured certificate/key pairs from disk.
+    /// Atomically reloads configured certificate/key pairs from disk.
     ///
-    /// If any file fails to read, parse, or validate, the previous known-good
-    /// certificates remain active and an error is returned.
+    /// Unchanged cert/key pairs reuse their already-installed [`CertifiedKey`]
+    /// so an unchanged tenant certificate that expired after startup cannot
+    /// block another tenant's valid renewal. If any changed file fails to read,
+    /// parse, or validate, the previous known-good store remains active.
     pub(crate) fn reload(&self) -> Result<()> {
         let snapshot = Self::read_snapshot(
             self.default_source.as_ref(),
             &self.sni_sources,
         )?;
-        let next = Self::parse_snapshot(
-            &self.provider,
-            self.default_source.as_ref(),
-            &self.sni_sources,
-            &snapshot,
-        )?;
+        let next = {
+            let guard = self
+                .store
+                .read()
+                .map_err(|_| anyhow::anyhow!("TLS cert store lock poisoned"))?;
+            Self::parse_snapshot(
+                &self.provider,
+                self.default_source.as_ref(),
+                &self.sni_sources,
+                &snapshot,
+                Some(&guard),
+            )?
+        };
         let mut guard = self
             .store
             .write()
@@ -516,8 +545,8 @@ impl DynamicCertResolver {
     }
 
     /// Reads configured PEM files, compares SHA-256 content fingerprints, and
-    /// atomically reloads from those exact bytes only when at least one file's
-    /// contents changed (including timestamp-preserving rotations).
+    /// atomically reloads changed pairs from those exact bytes (including
+    /// timestamp-preserving rotations).
     pub(crate) fn reload_if_changed(&self) -> Option<Result<()>> {
         let snapshot = match Self::read_snapshot(
             self.default_source.as_ref(),
@@ -526,21 +555,25 @@ impl DynamicCertResolver {
             Ok(snap) => snap,
             Err(err) => return Some(Err(err)),
         };
-        let unchanged = self
-            .store
-            .read()
-            .is_ok_and(|guard| guard.fingerprint == snapshot.fingerprint);
-        if unchanged {
-            return None;
-        }
-        let next = match Self::parse_snapshot(
-            &self.provider,
-            self.default_source.as_ref(),
-            &self.sni_sources,
-            &snapshot,
-        ) {
-            Ok(store) => store,
-            Err(err) => return Some(Err(err)),
+        let next = {
+            let Ok(guard) = self.store.read() else {
+                return Some(Err(anyhow::anyhow!(
+                    "TLS cert store lock poisoned"
+                )));
+            };
+            if guard.fingerprint == snapshot.fingerprint {
+                return None;
+            }
+            match Self::parse_snapshot(
+                &self.provider,
+                self.default_source.as_ref(),
+                &self.sni_sources,
+                &snapshot,
+                Some(&guard),
+            ) {
+                Ok(store) => store,
+                Err(err) => return Some(Err(err)),
+            }
         };
         let Ok(mut guard) = self.store.write() else {
             return Some(Err(anyhow::anyhow!("TLS cert store lock poisoned")));
@@ -557,15 +590,15 @@ impl DynamicCertResolver {
         let guard = self.store.read().ok()?;
         if let Some(name) = host {
             let normalized = name.trim_end_matches('.');
-            if let Some(ck) = guard.sni.get(normalized) {
+            if let Some((ck, _)) = guard.sni.get(normalized) {
                 return Some(Arc::clone(ck));
             }
             let lower = normalized.to_ascii_lowercase();
-            if let Some(ck) = guard.sni.get(&lower) {
+            if let Some((ck, _)) = guard.sni.get(&lower) {
                 return Some(Arc::clone(ck));
             }
         }
-        guard.default.as_ref().map(Arc::clone)
+        guard.default.as_ref().map(|(ck, _)| Arc::clone(ck))
     }
 }
 
@@ -577,17 +610,17 @@ impl ResolvesServerCert for DynamicCertResolver {
         let guard = self.store.read().ok()?;
         if let Some(name) = client_hello.server_name() {
             let normalized = name.trim_end_matches('.');
-            if let Some(ck) = guard.sni.get(normalized) {
+            if let Some((ck, _)) = guard.sni.get(normalized) {
                 return Some(Arc::clone(ck));
             }
             if normalized.bytes().any(|b| b.is_ascii_uppercase()) {
                 let lower = normalized.to_ascii_lowercase();
-                if let Some(ck) = guard.sni.get(&lower) {
+                if let Some((ck, _)) = guard.sni.get(&lower) {
                     return Some(Arc::clone(ck));
                 }
             }
         }
-        guard.default.as_ref().map(Arc::clone)
+        guard.default.as_ref().map(|(ck, _)| Arc::clone(ck))
     }
 }
 
@@ -1155,6 +1188,100 @@ pub(crate) mod tests {
         assert!(
             ip_err.to_string().contains("must be a DNS name"),
             "got: {ip_err:#}"
+        );
+    }
+
+    fn format_utc_x509(unix_secs: i64) -> String {
+        let days = unix_secs.div_euclid(86_400);
+        let rem = unix_secs.rem_euclid(86_400);
+        let hour = rem / 3_600;
+        let min = (rem % 3_600) / 60;
+        let sec = rem % 60;
+        // Howard Hinnant's civil_from_days algorithm.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+        format!("{year:04}{month:02}{day:02}{hour:02}{min:02}{sec:02}Z")
+    }
+
+    #[test]
+    fn unchanged_expired_tenant_does_not_block_other_tenant_renewal() {
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs(),
+        )
+        .expect("unix secs");
+        // Tenant A's cert is valid now, then expires in 2 seconds.
+        let tenant_a = generate_dated_cert(
+            "expiring-a",
+            "expiring-a.example.com",
+            &format_utc_x509(now - 60),
+            &format_utc_x509(now + 2),
+        );
+        let tenant_b_v1 = generate_ephemeral_cert_for_host(
+            "renew-b-v1",
+            "renew-b.example.com",
+        );
+        let tenant_b_v2 = generate_ephemeral_cert_for_host(
+            "renew-b-v2",
+            "renew-b.example.com",
+        );
+
+        let bundle = from_config(
+            None,
+            None,
+            &[
+                (
+                    "expiring-a.example.com".to_owned(),
+                    tenant_a.cert_path.clone(),
+                    tenant_a.key_path.clone(),
+                ),
+                (
+                    "renew-b.example.com".to_owned(),
+                    tenant_b_v1.cert_path.clone(),
+                    tenant_b_v1.key_path.clone(),
+                ),
+            ],
+        )
+        .expect("initial load succeeds while A is valid")
+        .expect("bundle present");
+
+        let b_before = bundle
+            .reloader
+            .resolve_for_host(Some("renew-b.example.com"))
+            .expect("B v1");
+
+        // Wait until Tenant A's unchanged certificate has expired.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        // Rotate Tenant B's certificate -> must succeed despite A being expired!
+        std::fs::copy(&tenant_b_v2.cert_path, &tenant_b_v1.cert_path)
+            .expect("rotate B cert");
+        std::fs::copy(&tenant_b_v2.key_path, &tenant_b_v1.key_path)
+            .expect("rotate B key");
+        bundle
+            .reloader
+            .reload_if_changed()
+            .expect("B changed")
+            .expect("B renewal must not be blocked by unchanged expired A");
+
+        let b_after = bundle
+            .reloader
+            .resolve_for_host(Some("renew-b.example.com"))
+            .expect("B v2");
+        assert_ne!(
+            b_before.cert.first().map(AsRef::as_ref),
+            b_after.cert.first().map(AsRef::as_ref),
+            "B must serve its renewed certificate"
         );
     }
 }
