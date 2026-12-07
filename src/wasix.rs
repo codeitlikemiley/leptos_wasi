@@ -19,7 +19,10 @@
 use crate::{
     App, Body, HTML, Mode, Reply, Rewrite, Scope, WorkerOverrides, forms,
     internal_error, page_body, refusal,
-    request::{LazyWorkerHeaders, Refused, WorkerRequestHeaders},
+    request::{
+        LazyWorkerHeaders, LimitedBodyStream, Refused, RefusedLatch,
+        STREAM_BODY_THRESHOLD, WorkerRequestHeaders,
+    },
 };
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
@@ -38,7 +41,7 @@ use std::{
     io::{self, Read as _, Write as _},
     net::{TcpListener, TcpStream},
     pin::Pin,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
     task::{Context, Poll},
     thread,
     time::{Duration, Instant},
@@ -432,17 +435,40 @@ pub(crate) fn handle_connection(
         } else {
             BodyMode::Send
         };
-        let conn_mode = if parsed.keep_alive {
+        let mut conn_mode = if parsed.keep_alive {
             ConnMode::KeepAlive
         } else {
             ConnMode::Close
         };
-        let reply = app.handle_http(
+        let stream_state = match &parsed.body {
+            ParsedBody::Buffered(_) => None,
+            ParsedBody::Stream { eof, leftover, .. } => {
+                Some((Arc::clone(eof), Arc::clone(leftover)))
+            }
+        };
+        let reply = app.handle_http_body(
             parsed.method,
             &parsed.target,
             parsed.headers,
             parsed.body,
+            || {},
         );
+        if let Some((eof, leftover)) = stream_state {
+            if eof.load(Ordering::Acquire) {
+                let mut rest = leftover
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !rest.is_empty() {
+                    buf.extend_from_slice(&rest);
+                    rest.clear();
+                }
+            } else {
+                // Handler returned without draining the streaming body: close
+                // the socket so unread body bytes can never be parsed as the
+                // next keep-alive request.
+                conn_mode = ConnMode::Close;
+            }
+        }
         let written = write_reply(
             &mut stream,
             reply,
@@ -460,12 +486,22 @@ pub(crate) fn handle_connection(
     }
 }
 
+enum ParsedBody {
+    Buffered(Bytes),
+    Stream {
+        body: AxumBody,
+        latch: RefusedLatch,
+        eof: Arc<std::sync::atomic::AtomicBool>,
+        leftover: Arc<Mutex<Vec<u8>>>,
+    },
+}
+
 struct ParsedRequest {
     method: Method,
     target: String,
     version: HttpVersion,
     headers: HeaderMap,
-    body: Bytes,
+    body: ParsedBody,
     keep_alive: bool,
 }
 
@@ -479,7 +515,6 @@ enum ParseError {
     BadRequest(&'static str),
     HeadersTooLarge,
     ExpectationFailed,
-    NotImplemented(&'static str),
     Refused(Refused),
 }
 
@@ -494,7 +529,6 @@ impl ParseError {
             Self::ExpectationFailed => {
                 (StatusCode::EXPECTATION_FAILED, "Expectation failed")
             }
-            Self::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
             Self::Refused(refused) => (
                 refused.status(),
                 match refused {
@@ -736,14 +770,14 @@ fn read_request(
     let target = normalize_target(target_str)?;
 
     let parsed_headers = parse_headers(lines)?;
-    if parsed_headers.has_chunked {
-        return Err(ParseError::NotImplemented(
-            "Chunked request bodies are not supported",
+    let declared = crate::request::content_length(&parsed_headers.headers)
+        .map_err(ParseError::Refused)?;
+    if parsed_headers.has_chunked && declared.is_some() {
+        return Err(ParseError::BadRequest(
+            "Conflicting Content-Length and Transfer-Encoding",
         ));
     }
 
-    let declared = crate::request::content_length(&parsed_headers.headers)
-        .map_err(ParseError::Refused)?;
     let body_len = match declared {
         Some(len) => usize::try_from(len)
             .map_err(|_| ParseError::Refused(Refused::TooLarge))?,
@@ -754,10 +788,14 @@ fn read_request(
     }
 
     let body_start = header_end + 4;
+    let should_stream =
+        parsed_headers.has_chunked || body_len > STREAM_BODY_THRESHOLD;
+
     if parsed_headers.expect_continue
         && matches!(version, HttpVersion::Http11)
-        && body_len > 0
-        && buf.len() < body_start.saturating_add(body_len)
+        && (parsed_headers.has_chunked
+            || (body_len > 0
+                && buf.len() < body_start.saturating_add(body_len)))
     {
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -765,15 +803,29 @@ fn read_request(
             .map_err(|_| ParseError::Refused(Refused::Failed))?;
     }
 
-    let body = read_exact_body(
-        stream,
-        buf,
-        tmp,
-        body_start,
-        body_len,
-        app.body.timeout,
-        config.read_timeout,
-    )?;
+    let body = if should_stream {
+        let initial = buf[body_start..].to_vec();
+        buf.clear();
+        let mode = if parsed_headers.has_chunked {
+            TcpBodyMode::Chunked(ChunkedState::SizeLine)
+        } else {
+            TcpBodyMode::Fixed {
+                remaining: body_len,
+            }
+        };
+        build_streaming_body(stream, initial, mode, config, app)?
+    } else {
+        let bytes = read_exact_body(
+            stream,
+            buf,
+            tmp,
+            body_start,
+            body_len,
+            app.body.timeout,
+            config.read_timeout,
+        )?;
+        ParsedBody::Buffered(bytes)
+    };
 
     let keep_alive = match parsed_headers.conn_hint {
         Some(ConnMode::Close) => false,
@@ -789,6 +841,303 @@ fn read_request(
         body,
         keep_alive,
     }))
+}
+
+fn build_streaming_body(
+    stream: &TcpStream,
+    initial: Vec<u8>,
+    mode: TcpBodyMode,
+    config: &WasixConfig,
+    app: &App,
+) -> Result<ParsedBody, ParseError> {
+    let cloned = stream
+        .try_clone()
+        .map_err(|_| ParseError::Refused(Refused::Failed))?;
+    let latch = RefusedLatch::new();
+    let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let leftover = Arc::new(Mutex::new(Vec::new()));
+    let tcp_stream = TcpBodyStream {
+        stream: cloned,
+        buf: initial,
+        mode,
+        deadline: app.body.timeout.map(|d| Instant::now() + d),
+        base_read_timeout: config.read_timeout,
+        timeout_overridden: false,
+        max_trailer_bytes: config.max_header_bytes,
+        leftover: Arc::clone(&leftover),
+        done: false,
+    };
+    let limited = LimitedBodyStream::new(
+        tcp_stream,
+        app.body.max_bytes,
+        latch.clone(),
+        Arc::clone(&eof),
+    );
+    Ok(ParsedBody::Stream {
+        body: AxumBody::from_stream(limited),
+        latch,
+        eof,
+        leftover,
+    })
+}
+
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+enum ChunkedState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers { seen_bytes: usize },
+}
+
+enum TcpBodyMode {
+    Fixed { remaining: usize },
+    Chunked(ChunkedState),
+}
+
+struct TcpBodyStream {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    mode: TcpBodyMode,
+    deadline: Option<Instant>,
+    base_read_timeout: Option<Duration>,
+    timeout_overridden: bool,
+    max_trailer_bytes: usize,
+    leftover: Arc<Mutex<Vec<u8>>>,
+    done: bool,
+}
+
+impl Drop for TcpBodyStream {
+    fn drop(&mut self) {
+        if self.timeout_overridden {
+            let _ = self.stream.set_read_timeout(self.base_read_timeout);
+        }
+    }
+}
+
+fn read_more_into(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Option<Instant>,
+    base_read_timeout: Option<Duration>,
+    timeout_overridden: &mut bool,
+) -> Result<(), Refused> {
+    if let Some(dl) = deadline
+        && let Err(err) = apply_deadline_timeout(
+            stream,
+            dl,
+            base_read_timeout,
+            timeout_overridden,
+        )
+    {
+        return Err(match err {
+            ParseError::Refused(r) => r,
+            _ => Refused::TimedOut,
+        });
+    }
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err(Refused::Failed),
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(Refused::TimedOut);
+            }
+            Err(_) => return Err(Refused::Failed),
+        }
+    }
+}
+
+impl TcpBodyStream {
+    fn finish_eof(&mut self) {
+        self.done = true;
+        if !self.buf.is_empty() {
+            let mut slot = self
+                .leftover
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.extend_from_slice(&self.buf);
+            self.buf.clear();
+        }
+    }
+
+    fn fill(&mut self) -> Result<(), Refused> {
+        read_more_into(
+            &mut self.stream,
+            &mut self.buf,
+            self.deadline,
+            self.base_read_timeout,
+            &mut self.timeout_overridden,
+        )
+    }
+
+    fn take_data(&mut self, remaining: usize) -> Result<Bytes, Refused> {
+        if self.buf.is_empty() {
+            self.fill()?;
+        }
+        let take = self.buf.len().min(remaining).min(STREAM_CHUNK_BYTES);
+        let chunk = Bytes::copy_from_slice(&self.buf[..take]);
+        self.buf.drain(..take);
+        Ok(chunk)
+    }
+
+    fn next_chunk(&mut self) -> Option<Result<Bytes, Refused>> {
+        if self.done {
+            return None;
+        }
+        loop {
+            let step = match self.mode {
+                TcpBodyMode::Fixed { remaining } => {
+                    if remaining == 0 {
+                        self.finish_eof();
+                        return None;
+                    }
+                    let chunk = match self.take_data(remaining) {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            self.done = true;
+                            return Some(Err(err));
+                        }
+                    };
+                    let left = remaining - chunk.len();
+                    self.mode = TcpBodyMode::Fixed { remaining: left };
+                    if left == 0 {
+                        self.finish_eof();
+                    }
+                    return Some(Ok(chunk));
+                }
+                TcpBodyMode::Chunked(ChunkedState::SizeLine) => {
+                    self.chunk_size_step()
+                }
+                TcpBodyMode::Chunked(ChunkedState::Data { remaining }) => {
+                    let chunk = match self.take_data(remaining) {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            self.done = true;
+                            return Some(Err(err));
+                        }
+                    };
+                    let left = remaining - chunk.len();
+                    self.mode = TcpBodyMode::Chunked(if left == 0 {
+                        ChunkedState::DataCrlf
+                    } else {
+                        ChunkedState::Data { remaining: left }
+                    });
+                    return Some(Ok(chunk));
+                }
+                TcpBodyMode::Chunked(ChunkedState::DataCrlf) => {
+                    self.data_crlf_step()
+                }
+                TcpBodyMode::Chunked(ChunkedState::Trailers { seen_bytes }) => {
+                    self.trailer_step(seen_bytes)
+                }
+            };
+            match step {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.finish_eof();
+                    return None;
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+
+    fn chunk_size_step(&mut self) -> Result<bool, Refused> {
+        let Some(crlf) = memchr::memmem::find(&self.buf, b"\r\n") else {
+            if self.buf.len() > MAX_CHUNK_LINE_BYTES {
+                return Err(Refused::BadLength);
+            }
+            self.fill()?;
+            return Ok(true);
+        };
+        let size = parse_chunk_size_line(&self.buf, crlf)?;
+        self.buf.drain(..crlf + 2);
+        self.mode = TcpBodyMode::Chunked(if size == 0 {
+            ChunkedState::Trailers { seen_bytes: 0 }
+        } else {
+            ChunkedState::Data { remaining: size }
+        });
+        Ok(true)
+    }
+
+    fn data_crlf_step(&mut self) -> Result<bool, Refused> {
+        while self.buf.len() < 2 {
+            self.fill()?;
+        }
+        if &self.buf[..2] != b"\r\n" {
+            return Err(Refused::BadLength);
+        }
+        self.buf.drain(..2);
+        self.mode = TcpBodyMode::Chunked(ChunkedState::SizeLine);
+        Ok(true)
+    }
+
+    /// Returns `Ok(false)` once the final empty trailer line is consumed.
+    fn trailer_step(&mut self, seen_bytes: usize) -> Result<bool, Refused> {
+        let Some(crlf) = memchr::memmem::find(&self.buf, b"\r\n") else {
+            if seen_bytes.saturating_add(self.buf.len())
+                > self.max_trailer_bytes
+            {
+                return Err(Refused::BadLength);
+            }
+            self.fill()?;
+            return Ok(true);
+        };
+        let seen = seen_bytes.saturating_add(crlf + 2);
+        if seen > self.max_trailer_bytes {
+            return Err(Refused::BadLength);
+        }
+        self.buf.drain(..crlf + 2);
+        if crlf == 0 {
+            return Ok(false);
+        }
+        self.mode =
+            TcpBodyMode::Chunked(ChunkedState::Trailers { seen_bytes: seen });
+        Ok(true)
+    }
+}
+
+fn parse_chunk_size_line(buf: &[u8], crlf: usize) -> Result<usize, Refused> {
+    if crlf > MAX_CHUNK_LINE_BYTES {
+        return Err(Refused::BadLength);
+    }
+    let line = &buf[..crlf];
+    let size_part = line
+        .split(|b| *b == b';')
+        .next()
+        .unwrap_or(line)
+        .trim_ascii();
+    let size_str =
+        std::str::from_utf8(size_part).map_err(|_| Refused::BadLength)?;
+    if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Refused::BadLength);
+    }
+    usize::from_str_radix(size_str, 16).map_err(|_| Refused::TooLarge)
+}
+
+impl Stream for TcpBodyStream {
+    type Item = Result<Bytes, Refused>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.as_mut().get_mut().next_chunk())
+    }
 }
 
 fn read_exact_body(
@@ -1313,6 +1662,23 @@ impl App {
         body: Bytes,
         provide_ctx: impl FnOnce(),
     ) -> Reply {
+        self.handle_http_body(
+            method,
+            target,
+            headers,
+            ParsedBody::Buffered(body),
+            provide_ctx,
+        )
+    }
+
+    fn handle_http_body(
+        &self,
+        method: Method,
+        target: &str,
+        headers: HeaderMap,
+        body: ParsedBody,
+        provide_ctx: impl FnOnce(),
+    ) -> Reply {
         ensure_spawner();
         let lookup = if method == Method::HEAD {
             Method::GET
@@ -1328,16 +1694,23 @@ impl App {
         let path = split_path(target);
 
         if let Some(&handler) = self.server_fns.get(&(path, lookup.clone())) {
-            if body.len() > self.body.max_bytes {
-                return refusal(Refused::TooLarge);
-            }
+            let (axum_body, latch) = match body {
+                ParsedBody::Buffered(bytes) => {
+                    if bytes.len() > self.body.max_bytes {
+                        return refusal(Refused::TooLarge);
+                    }
+                    (AxumBody::from(bytes), None)
+                }
+                ParsedBody::Stream { body, latch, .. } => (body, Some(latch)),
+            };
             return block_on_local(self.run_wasix_server_fn(
                 handler,
                 lookup,
                 target,
                 path,
                 headers,
-                body,
+                axum_body,
+                latch,
                 provide_ctx,
             ));
         }
@@ -1443,14 +1816,21 @@ impl App {
         target: &str,
         path: &str,
         headers: HeaderMap,
-        body: Bytes,
+        body: AxumBody,
+        latch: Option<RefusedLatch>,
         provide_ctx: impl FnOnce(),
     ) -> Reply {
         let load_headers = lookup != Method::GET
             || self.headers == crate::RequestHeaders::Always
             || self.parts;
         let shared_headers = Arc::new(LazyWorkerHeaders::eager(headers));
-        let mut req = Request::new(AxumBody::from(body));
+        let mut req = Request::new(body);
+        if axum::body::HttpBody::size_hint(req.body())
+            .exact()
+            .is_none()
+        {
+            axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+        }
         if load_headers {
             *req.headers_mut() = shared_headers.get().clone();
         }
@@ -1482,6 +1862,11 @@ impl App {
 
         let response = OwnerFuture::new(&scope.owner, handler(req)).await;
         let (resp_parts, resp_body) = response.into_parts();
+        if let Some(refused) = latch.as_ref().and_then(RefusedLatch::get)
+            && !resp_parts.status.is_success()
+        {
+            return refusal(refused);
+        }
         let mut reply = Reply {
             status: resp_parts.status,
             headers: resp_parts.headers,
@@ -2124,5 +2509,174 @@ mod tests {
                 Bytes::from_static(b"<p>chunk2</p>"),
             ]
         );
+    }
+
+    fn echo_stream_handler(
+        req: Request<AxumBody>,
+    ) -> Pin<Box<dyn Future<Output = http::Response<AxumBody>> + Send + 'static>>
+    {
+        use http_body_util::BodyExt;
+        Box::pin(async move {
+            match req.into_body().collect().await {
+                Ok(c) => http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(AxumBody::from(c.to_bytes()))
+                    .unwrap(),
+                Err(_) => http::Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(AxumBody::from("err"))
+                    .unwrap(),
+            }
+        })
+    }
+
+    fn ignore_stream_handler(
+        _req: Request<AxumBody>,
+    ) -> Pin<Box<dyn Future<Output = http::Response<AxumBody>> + Send + 'static>>
+    {
+        Box::pin(async move {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(AxumBody::from("ignored"))
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn chunked_and_large_streaming_uploads() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig {
+            read_timeout: Some(Duration::from_secs(2)),
+            ..WasixConfig::default()
+        };
+
+        let server = thread::spawn(move || {
+            let mut app = App::new()
+                .max_body(256 * 1024)
+                .body_timeout(Duration::from_millis(250));
+            app.server_fns
+                .insert(("/upload", Method::POST), echo_stream_handler);
+            let mut buf = Vec::with_capacity(8192);
+            let mut out = Vec::with_capacity(8192);
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &app, &config, &mut buf, &mut out);
+            }
+        });
+
+        // 1) Multi-chunk upload with chunk extension + trailer + keep-alive reuse
+        {
+            let mut c = TcpStream::connect(addr).expect("connect 1");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            )
+            .unwrap();
+            let mut resp = [0u8; 1024];
+            let n = c.read(&mut resp).unwrap();
+            let text = std::str::from_utf8(&resp[..n]).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {text}");
+            assert!(text.contains("hello world"), "resp: {text}");
+            assert!(text.contains("connection: keep-alive"), "resp: {text}");
+        }
+
+        // 2) Large Content-Length > 64 KiB (96 KiB) streams cleanly
+        {
+            let payload = vec![b'x'; 96 * 1024];
+            let mut c = TcpStream::connect(addr).expect("connect 2");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(
+                c,
+                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            c.write_all(&payload).unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).unwrap();
+            assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            let sep = memchr::memmem::find(&resp, b"\r\n\r\n").unwrap();
+            assert_eq!(resp.len() - (sep + 4), 96 * 1024);
+        }
+
+        server.join().expect("server join");
+    }
+
+    #[test]
+    fn streaming_upload_rejects_conflicts_early_return_and_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let config = WasixConfig {
+            read_timeout: Some(Duration::from_secs(2)),
+            ..WasixConfig::default()
+        };
+
+        let server = thread::spawn(move || {
+            let mut app = App::new()
+                .max_body(256 * 1024)
+                .body_timeout(Duration::from_millis(250));
+            app.server_fns
+                .insert(("/upload", Method::POST), echo_stream_handler);
+            app.server_fns
+                .insert(("/early", Method::POST), ignore_stream_handler);
+            let mut buf = Vec::with_capacity(8192);
+            let mut out = Vec::with_capacity(8192);
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &app, &config, &mut buf, &mut out);
+            }
+        });
+
+        // 1) Conflicting Content-Length + Transfer-Encoding: chunked -> 400
+        {
+            let mut c = TcpStream::connect(addr).expect("connect 1");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "resp: {text}"
+            );
+        }
+
+        // 2) Early return without draining streaming body forces Connection: close
+        {
+            let mut c = TcpStream::connect(addr).expect("connect 2");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(
+                b"POST /early HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            )
+            .unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {text}");
+            assert!(text.contains("connection: close"), "resp: {text}");
+        }
+
+        // 3) Stalled chunked upload exceeds body_timeout -> 408 Request Timeout
+        {
+            let mut c = TcpStream::connect(addr).expect("connect 3");
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            )
+            .unwrap();
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+                "resp: {text}"
+            );
+        }
+
+        server.join().expect("server join");
     }
 }

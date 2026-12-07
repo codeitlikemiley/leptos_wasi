@@ -709,10 +709,13 @@ impl App {
         if let Some(handler) = self.server_fns.get(&(path, route)).copied() {
             let load_headers =
                 !get || self.headers == RequestHeaders::Always || self.parts;
+            let latch = request::RefusedLatch::new();
             let (body, req_headers, inline_html) = if !get && load_headers {
-                match request::read_post_headers_and_body(self.body) {
-                    Ok((headers, bytes, may_html)) => {
-                        (AxumBody::from(bytes), Some(headers), may_html)
+                match request::read_post_headers_and_axum_body(
+                    self.body, &latch,
+                ) {
+                    Ok((headers, body, may_html)) => {
+                        (body, Some(headers), may_html)
                     }
                     Err(refused) => return Some((refusal(refused), None)),
                 }
@@ -720,8 +723,8 @@ impl App {
                 let body = if get {
                     AxumBody::empty()
                 } else {
-                    match request::read_body(self.body) {
-                        Ok(bytes) => AxumBody::from(bytes),
+                    match request::read_axum_body(self.body, &latch) {
+                        Ok(body) => body,
                         Err(refused) => return Some((refusal(refused), None)),
                     }
                 };
@@ -731,6 +734,12 @@ impl App {
                 (body, headers, may_html)
             };
             let mut req = Request::new(body);
+            if axum::body::HttpBody::size_hint(req.body())
+                .exact()
+                .is_none()
+            {
+                axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+            }
             if let Some(headers) = req_headers {
                 *req.headers_mut() = headers;
             }
@@ -746,6 +755,11 @@ impl App {
             let response =
                 exec::drive(Some(&scope.owner), handler(req), || {})?;
             let (parts, body) = response.into_parts();
+            if let Some(refused) = latch.get()
+                && !parts.status.is_success()
+            {
+                return Some((refusal(refused), None));
+            }
             let mut reply = Reply {
                 status: parts.status,
                 headers: parts.headers,

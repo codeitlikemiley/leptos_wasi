@@ -1,18 +1,27 @@
 //! Every `wasi:http` call the adapter makes for the incoming request and
 //! its response lives in this file.
 
-use crate::request::{BodyPolicy, Refused, Source};
+use crate::{
+    exec,
+    request::{BodyChunkStream, BodyPolicy, Refused, Source},
+};
 use bytes::Bytes;
+use futures::Stream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use wasi::{
     clocks::monotonic_clock,
     http::types::{
-        ErrorCode, Fields, IncomingRequest, Method as WasiMethod, OutgoingBody,
-        OutgoingResponse, ResponseOutparam,
+        ErrorCode, Fields, IncomingBody, IncomingRequest, Method as WasiMethod,
+        OutgoingBody, OutgoingResponse, ResponseOutparam,
     },
     io::{
         poll,
-        streams::{OutputStream, StreamError},
+        streams::{InputStream, OutputStream, StreamError},
     },
 };
 
@@ -91,6 +100,114 @@ impl Source for IncomingRequest {
         }
         drop(stream);
         Ok(bytes.into())
+    }
+
+    fn body_stream(
+        &self,
+        policy: BodyPolicy,
+    ) -> Option<Result<BodyChunkStream, Refused>> {
+        let Ok(body) = self.consume() else {
+            return Some(Err(Refused::Failed));
+        };
+        let Ok(stream) = body.stream() else {
+            return Some(Err(Refused::Failed));
+        };
+        let deadline = policy.timeout.map(|timeout| {
+            let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+            monotonic_clock::now().saturating_add(nanos)
+        });
+        Some(Ok(Box::pin(SendWasiBodyStream(WasiInputBodyStream {
+            // Field drop order matters: pollables drop before `stream` before `_body`.
+            pending_wait: None,
+            pending_timer: None,
+            stream,
+            _body: body,
+            deadline,
+            done: false,
+        }))))
+    }
+}
+
+struct WasiInputBodyStream {
+    pending_wait: Option<exec::Wait>,
+    pending_timer: Option<exec::Wait>,
+    stream: InputStream,
+    _body: IncomingBody,
+    deadline: Option<u64>,
+    done: bool,
+}
+
+struct SendWasiBodyStream(WasiInputBodyStream);
+
+// SAFETY: `wasi` Preview 2 guests are single-threaded (`wasm32-wasip2` without
+// atomics); the stream is only polled inside `exec::drive` on the request thread.
+unsafe impl Send for SendWasiBodyStream {}
+
+impl Stream for SendWasiBodyStream {
+    type Item = Result<Bytes, Refused>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = &mut self.as_mut().get_mut().0;
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if let Some(timer) = this.pending_timer.as_mut()
+            && Pin::new(timer).poll(cx).is_ready()
+        {
+            this.done = true;
+            this.pending_wait = None;
+            this.pending_timer = None;
+            return Poll::Ready(Some(Err(Refused::TimedOut)));
+        }
+        if let Some(wait) = this.pending_wait.as_mut() {
+            if Pin::new(wait).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.pending_wait = None;
+        }
+        match this.stream.read(64 * 1024) {
+            Ok(chunk) if !chunk.is_empty() => {
+                Poll::Ready(Some(Ok(Bytes::from(chunk))))
+            }
+            Ok(_) => {
+                if let Some(dl) = this.deadline
+                    && monotonic_clock::now() >= dl
+                {
+                    this.done = true;
+                    this.pending_timer = None;
+                    return Poll::Ready(Some(Err(Refused::TimedOut)));
+                }
+                let mut wait = exec::wait(this.stream.subscribe());
+                let _ = Pin::new(&mut wait).poll(cx);
+                this.pending_wait = Some(wait);
+                if let Some(dl) = this.deadline
+                    && this.pending_timer.is_none()
+                {
+                    let mut timer =
+                        exec::wait(monotonic_clock::subscribe_instant(dl));
+                    if Pin::new(&mut timer).poll(cx).is_ready() {
+                        this.done = true;
+                        this.pending_wait = None;
+                        return Poll::Ready(Some(Err(Refused::TimedOut)));
+                    }
+                    this.pending_timer = Some(timer);
+                }
+                Poll::Pending
+            }
+            Err(StreamError::Closed) => {
+                this.done = true;
+                this.pending_timer = None;
+                Poll::Ready(None)
+            }
+            Err(StreamError::LastOperationFailed(_)) => {
+                this.done = true;
+                this.pending_timer = None;
+                Poll::Ready(Some(Err(Refused::Failed)))
+            }
+        }
     }
 }
 
