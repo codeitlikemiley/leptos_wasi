@@ -170,7 +170,7 @@ pub(crate) fn maybe_compress_parts(
     status: u16,
     response_headers: &mut Vec<u8>,
     response_body: &mut Vec<u8>,
-) -> bool {
+) -> Option<Encoding> {
     if request_method == b"HEAD"
         || status < 200
         || status == 204
@@ -178,7 +178,7 @@ pub(crate) fn maybe_compress_parts(
         || status == 304
         || response_body.len() < MIN_COMPRESS_BYTES
     {
-        return false;
+        return None;
     }
     let (
         has_content_encoding,
@@ -187,19 +187,15 @@ pub(crate) fn maybe_compress_parts(
         has_strong_etag,
     ) = inspect_response_headers(response_headers);
     if has_content_encoding || !compressible {
-        return false;
+        return None;
     }
     if !has_vary_accept_encoding {
         response_headers.extend_from_slice(b"vary: accept-encoding\r\n");
     }
-    let Some(encoding) = negotiate(request_headers) else {
-        return false;
-    };
-    let Some(compressed) = compress_bytes(response_body, encoding) else {
-        return false;
-    };
+    let encoding = negotiate(request_headers)?;
+    let compressed = compress_bytes(response_body, encoding)?;
     if compressed.len() >= response_body.len() {
-        return false;
+        return None;
     }
     if has_strong_etag {
         weaken_etag_in_place(response_headers);
@@ -208,7 +204,7 @@ pub(crate) fn maybe_compress_parts(
     response_headers.extend_from_slice(encoding.header_value().as_bytes());
     response_headers.extend_from_slice(b"\r\n");
     *response_body = compressed;
-    true
+    Some(encoding)
 }
 
 /// Conditionally compresses a full HTTP/1.1 formatted buffer (from the mailbox
@@ -219,33 +215,27 @@ pub(crate) fn maybe_compress_http1_buffer(
     request_method: &[u8],
     request_headers: &[u8],
     out: &mut Vec<u8>,
-) -> bool {
+) -> Option<Encoding> {
     if request_method == b"HEAD" {
-        return false;
+        return None;
     }
-    let Some(sep) = out.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
+    let sep = out.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = &out[..sep];
     let body = &out[sep + 4..];
     if body.len() < MIN_COMPRESS_BYTES {
-        return false;
+        return None;
     }
-    let Some(first_crlf) = head.windows(2).position(|w| w == b"\r\n") else {
-        return false;
-    };
+    let first_crlf = head.windows(2).position(|w| w == b"\r\n")?;
     let status_line = &head[..first_crlf];
-    let Some(status) = parse_status_line(status_line) else {
-        return false;
-    };
+    let status = parse_status_line(status_line)?;
     if status < 200 || status == 204 || status == 206 || status == 304 {
-        return false;
+        return None;
     }
     let raw_headers = &head[first_crlf + 2..];
     let (has_ce, has_vary_ae, compressible, has_strong_etag) =
         inspect_response_headers(raw_headers);
     if has_ce || !compressible {
-        return false;
+        return None;
     }
     let encoding = negotiate(request_headers);
     let compressed = encoding
@@ -256,7 +246,7 @@ pub(crate) fn maybe_compress_http1_buffer(
             let vary = b"\r\nvary: accept-encoding";
             out.splice(sep..sep, vary.iter().copied());
         }
-        return false;
+        return None;
     };
 
     let mut rebuilt = Vec::with_capacity(
@@ -296,7 +286,7 @@ pub(crate) fn maybe_compress_http1_buffer(
     let _ = write!(rebuilt, "content-length: {}\r\n\r\n", compressed.len());
     rebuilt.extend_from_slice(&compressed);
     *out = rebuilt;
-    true
+    Some(encoding)
 }
 
 fn parse_status_line(line: &[u8]) -> Option<u16> {
@@ -416,13 +406,10 @@ mod tests {
                 b"content-type: text/html; charset=utf-8\r\netag: \"v1\"\r\n"
                     .to_vec();
             let mut body = html.as_bytes().to_vec();
-            assert!(maybe_compress_parts(
-                b"GET",
-                ae,
-                200,
-                &mut headers,
-                &mut body
-            ));
+            assert!(
+                maybe_compress_parts(b"GET", ae, 200, &mut headers, &mut body)
+                    .is_some()
+            );
             let hdr_str = std::str::from_utf8(&headers).expect("utf8 headers");
             assert!(
                 hdr_str.contains(enc_header),
@@ -460,22 +447,31 @@ mod tests {
         // Small body skipped.
         let mut h = b"content-type: text/html\r\n".to_vec();
         let mut b = b"tiny".to_vec();
-        assert!(!maybe_compress_parts(b"GET", ae, 200, &mut h, &mut b));
+        assert!(
+            maybe_compress_parts(b"GET", ae, 200, &mut h, &mut b).is_none()
+        );
 
         // HEAD skipped.
         let mut b2 = big.clone();
-        assert!(!maybe_compress_parts(b"HEAD", ae, 200, &mut h, &mut b2));
+        assert!(
+            maybe_compress_parts(b"HEAD", ae, 200, &mut h, &mut b2).is_none()
+        );
 
         // Binary content-type skipped.
         let mut bin_h = b"content-type: image/png\r\n".to_vec();
         let mut b3 = big.clone();
-        assert!(!maybe_compress_parts(b"GET", ae, 200, &mut bin_h, &mut b3));
+        assert!(
+            maybe_compress_parts(b"GET", ae, 200, &mut bin_h, &mut b3)
+                .is_none()
+        );
 
         // Already compressed skipped.
         let mut ce_h =
             b"content-type: text/html\r\ncontent-encoding: gzip\r\n".to_vec();
         let mut b4 = big;
-        assert!(!maybe_compress_parts(b"GET", ae, 200, &mut ce_h, &mut b4));
+        assert!(
+            maybe_compress_parts(b"GET", ae, 200, &mut ce_h, &mut b4).is_none()
+        );
     }
 
     #[test]
@@ -487,11 +483,14 @@ mod tests {
             payload
         )
         .into_bytes();
-        assert!(maybe_compress_http1_buffer(
-            b"GET",
-            b"accept-encoding: gzip\r\n",
-            &mut wire
-        ));
+        assert_eq!(
+            maybe_compress_http1_buffer(
+                b"GET",
+                b"accept-encoding: gzip\r\n",
+                &mut wire
+            ),
+            Some(Encoding::Gzip)
+        );
         let sep = wire.windows(4).position(|w| w == b"\r\n\r\n").expect("sep");
         let head = std::str::from_utf8(&wire[..sep]).expect("utf8 head");
         let body = &wire[sep + 4..];
@@ -512,7 +511,9 @@ mod tests {
         // Eligible identity response in maybe_compress_parts gets Vary.
         let mut h = b"content-type: text/html\r\n".to_vec();
         let mut b = payload.as_bytes().to_vec();
-        assert!(!maybe_compress_parts(b"GET", b"", 200, &mut h, &mut b));
+        assert!(
+            maybe_compress_parts(b"GET", b"", 200, &mut h, &mut b).is_none()
+        );
         let h_str = std::str::from_utf8(&h).expect("utf8");
         assert!(h_str.contains("vary: accept-encoding"));
         assert!(!h_str.contains("content-encoding:"));
@@ -524,7 +525,7 @@ mod tests {
             payload
         )
         .into_bytes();
-        assert!(!maybe_compress_http1_buffer(b"GET", b"", &mut wire));
+        assert!(maybe_compress_http1_buffer(b"GET", b"", &mut wire).is_none());
         let sep = wire.windows(4).position(|w| w == b"\r\n\r\n").expect("sep");
         let head = std::str::from_utf8(&wire[..sep]).expect("utf8");
         assert!(head.contains("vary: accept-encoding"));
@@ -535,13 +536,16 @@ mod tests {
             b"content-type: text/html\r\ncontent-range: bytes 0-1899/5000\r\n"
                 .to_vec();
         let mut b206 = payload.as_bytes().to_vec();
-        assert!(!maybe_compress_parts(
-            b"GET",
-            b"accept-encoding: br, gzip\r\n",
-            206,
-            &mut h206,
-            &mut b206,
-        ));
+        assert!(
+            maybe_compress_parts(
+                b"GET",
+                b"accept-encoding: br, gzip\r\n",
+                206,
+                &mut h206,
+                &mut b206,
+            )
+            .is_none()
+        );
         assert!(
             !std::str::from_utf8(&h206)
                 .expect("utf8")

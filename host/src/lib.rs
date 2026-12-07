@@ -143,6 +143,10 @@ pub struct Options {
     pub tls_cert: Option<std::path::PathBuf>,
     /// Optional PEM-encoded TLS private key paired with [`Self::tls_cert`].
     pub tls_key: Option<std::path::PathBuf>,
+    /// Optional interval for polling TLS certificate/key files on disk and
+    /// hot-reloading on change (`--tls-reload-secs` / `LEAN_HOST_TLS_RELOAD_SECS`).
+    /// `SIGHUP` always triggers an immediate reload on Unix when TLS is enabled.
+    pub tls_reload_interval: Option<Duration>,
     /// Explicit guest environment variables (`wasi:cli/environment`). Empty by
     /// default so host process secrets are never leaked to guests.
     pub env: Vec<(String, String)>,
@@ -180,6 +184,7 @@ impl Default for Options {
             precompile_out: None,
             tls_cert: None,
             tls_key: None,
+            tls_reload_interval: None,
             env: Vec::new(),
             compress: false,
         }
@@ -338,6 +343,13 @@ impl Options {
         {
             self.tls_key = Some(std::path::PathBuf::from(val));
         }
+        if let Some(val) = get("LEAN_HOST_TLS_RELOAD_SECS")
+            && !val.is_empty()
+        {
+            let secs: u64 = val.parse().context("LEAN_HOST_TLS_RELOAD_SECS")?;
+            self.tls_reload_interval =
+                (secs > 0).then(|| Duration::from_secs(secs));
+        }
         if let Some(val) = get("LEAN_HOST_ENV") {
             for item in val
                 .lines()
@@ -436,6 +448,11 @@ impl Options {
                 }
                 "--tls-key" => {
                     self.tls_key = Some(std::path::PathBuf::from(value()?));
+                }
+                "--tls-reload-secs" => {
+                    let secs: u64 = value()?.parse()?;
+                    self.tls_reload_interval =
+                        (secs > 0).then(|| Duration::from_secs(secs));
                 }
                 "--env" => {
                     let (k, v) = parse_env_pair(&value()?)?;
@@ -761,7 +778,15 @@ impl Pool {
         match &self.routing {
             Routing::Single(tenant) => Ok(tenant),
             Routing::Multi(map) => match tenant::extract_host(headers) {
-                Ok(host) => map.get(&host).ok_or((404, "unknown tenant")),
+                Ok(host) => map
+                    .get(&host)
+                    .or_else(|| {
+                        let alt = host
+                            .strip_suffix('.')
+                            .map_or_else(|| format!("{host}."), str::to_owned);
+                        map.get(&alt)
+                    })
+                    .ok_or((404, "unknown tenant")),
                 Err(tenant::HostError::Missing) => {
                     Err((400, "missing Host header"))
                 }
@@ -867,7 +892,7 @@ impl Pool {
         let obs_start = (self.state.tracks_metrics()
             || self.options.log_format != k8s::LogFormat::Off)
             .then(std::time::Instant::now);
-        self.state.record_request();
+        self.state.record_request_protocol(writer.protocol());
         out.clear();
         let tenant = match self.resolve_tenant(request.headers) {
             Ok(tenant) => tenant,
@@ -1148,12 +1173,12 @@ impl Pool {
         }
         self.finish_observation(request, effective_status, obs_start);
         if self.options.compress {
-            if direct_reply {
+            let compressed_enc = if direct_reply {
                 compress::maybe_compress_http1_buffer(
                     request.method,
                     request.headers,
                     out,
-                );
+                )
             } else if !host.streaming {
                 compress::maybe_compress_parts(
                     request.method,
@@ -1161,7 +1186,12 @@ impl Pool {
                     host.status,
                     &mut host.response_headers,
                     &mut host.response_body,
-                );
+                )
+            } else {
+                None
+            };
+            if let Some(enc) = compressed_enc {
+                self.state.record_compression(enc);
             }
         }
         let h2_reply = if !direct_reply && writer.is_h2() {
@@ -1557,7 +1587,7 @@ async fn serve_streaming_request<R: AsyncRead + Unpin + 'static>(
     let tenant = match pool.resolve_tenant(&req.headers) {
         Ok(tenant) => tenant,
         Err((status, msg)) => {
-            pool.state.record_request();
+            pool.state.record_request_protocol(writer.protocol());
             pool.state.record_status(status);
             close_after_simple(
                 writer,
@@ -2118,15 +2148,41 @@ pub fn run(options: Options) -> Result<()> {
 fn spawn_supervisor(
     admin_listener: Option<(SocketAddr, std::net::TcpListener)>,
     signal_state: Arc<RuntimeState>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    tls_reloader: Option<(Arc<tls::DynamicCertResolver>, Option<Duration>)>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let handle = std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        else {
-            return;
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = ready_tx.send(Err(anyhow::anyhow!(
+                    "failed to create supervisor runtime: {err}"
+                )));
+                return;
+            }
         };
         rt.block_on(async move {
+            #[cfg(unix)]
+            let sighup_handle = if tls_reloader.is_some() {
+                match tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::hangup(),
+                ) {
+                    Ok(sig) => Some(sig),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "failed to register SIGHUP TLS reload handler: {err}"
+                        )));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = ready_tx.send(Ok(()));
+
             let admin_task = admin_listener.map(|(addr, listener)| {
                 let admin_state = Arc::clone(&signal_state);
                 tokio::spawn(async move {
@@ -2137,6 +2193,21 @@ fn spawn_supervisor(
                     }
                 })
             });
+            let reload_task = tls_reloader.map(|(reloader, interval)| {
+                let reload_state = Arc::clone(&signal_state);
+                tokio::spawn(async move {
+                    #[cfg(unix)]
+                    run_tls_reloader(
+                        reloader,
+                        interval,
+                        reload_state,
+                        sighup_handle,
+                    )
+                    .await;
+                    #[cfg(not(unix))]
+                    run_tls_reloader(reloader, interval, reload_state).await;
+                })
+            });
             tokio::select! {
                 () = k8s::wait_for_shutdown_signal() => {
                     signal_state.begin_drain();
@@ -2144,11 +2215,79 @@ fn spawn_supervisor(
                 }
                 () = signal_state.notified_finished() => {}
             }
+            if let Some(task) = reload_task {
+                task.abort();
+            }
             if let Some(task) = admin_task {
                 let _ = task.await;
             }
         });
-    })
+    });
+    ready_rx.recv().map_err(|_| {
+        anyhow::anyhow!("supervisor exited before registering signal handlers")
+    })??;
+    Ok(handle)
+}
+
+async fn run_tls_reloader(
+    reloader: Arc<tls::DynamicCertResolver>,
+    poll_interval: Option<Duration>,
+    state: Arc<RuntimeState>,
+    #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
+) {
+    let mut ticker = poll_interval.map(|dur| {
+        let mut t = tokio::time::interval(dur);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        t
+    });
+    if let Some(ref mut t) = ticker {
+        // Consume immediate first tick; initial certs were already loaded.
+        t.tick().await;
+    }
+    loop {
+        #[cfg(unix)]
+        let wait_sighup = async {
+            if let Some(ref mut sig) = sighup {
+                sig.recv().await
+            } else {
+                std::future::pending().await
+            }
+        };
+        #[cfg(not(unix))]
+        let wait_sighup = std::future::pending::<Option<()>>();
+
+        let wait_tick = async {
+            if let Some(ref mut t) = ticker {
+                t.tick().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            () = state.notified_finished() => break,
+            Some(()) = wait_sighup => {
+                match reloader.reload() {
+                    Ok(()) => state.record_tls_reload_ok(),
+                    Err(err) => {
+                        state.record_tls_reload_error();
+                        eprintln!("TLS cert reload (SIGHUP) failed, keeping previous certs: {err:#}");
+                    }
+                }
+            }
+            () = wait_tick => {
+                if let Some(res) = reloader.reload_if_changed() {
+                    match res {
+                        Ok(()) => state.record_tls_reload_ok(),
+                        Err(err) => {
+                            state.record_tls_reload_error();
+                            eprintln!("TLS cert auto-reload failed, keeping previous certs: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Runs the server using a caller-supplied [`RuntimeState`], enabling
@@ -2304,10 +2443,7 @@ pub fn run_with_source(
     for &epoch in epochs {
         engines.push((engine(&options, epoch)?, epoch));
     }
-    let tls_acceptor = tls::from_paths(
-        options.tls_cert.as_deref(),
-        options.tls_key.as_deref(),
-    )?;
+    let (tls_acceptor, tls_reloader) = load_tls_bundle(&options)?;
     let routing = build_routing_blueprint(&options, source, &engines)?;
     let admin_listener = match options.admin_addr {
         Some(addr) => {
@@ -2331,7 +2467,8 @@ pub fn run_with_source(
         }
     }
     let bound_workers = Arc::new(AtomicUsize::new(0));
-    let supervisor = spawn_supervisor(admin_listener, Arc::clone(state));
+    let supervisor =
+        spawn_supervisor(admin_listener, Arc::clone(state), tls_reloader)?;
     let access_logger = (options.log_format == k8s::LogFormat::Json)
         .then(|| k8s::AccessLogger::spawn_stderr(Arc::clone(state)));
 
@@ -2383,6 +2520,33 @@ pub fn run_with_source(
         return Err(err);
     }
     Ok(())
+}
+
+type TlsReloaderConfig = (Arc<tls::DynamicCertResolver>, Option<Duration>);
+
+fn load_tls_bundle(
+    options: &Options,
+) -> Result<(Option<TlsAcceptor>, Option<TlsReloaderConfig>)> {
+    let tenant_certs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> =
+        options
+            .tenants
+            .iter()
+            .filter_map(|t| {
+                Some((t.host.clone(), t.tls_cert.clone()?, t.tls_key.clone()?))
+            })
+            .collect();
+    let tls_bundle = tls::from_config(
+        options.tls_cert.as_deref(),
+        options.tls_key.as_deref(),
+        &tenant_certs,
+    )?;
+    Ok(match tls_bundle {
+        Some(bundle) => (
+            Some(bundle.acceptor),
+            Some((bundle.reloader, options.tls_reload_interval)),
+        ),
+        None => (None, None),
+    })
 }
 
 #[cfg(test)]
@@ -2636,6 +2800,8 @@ mod tests {
                     max_memory: Some(64 << 20),
                     instances_per_thread: Some(4),
                     env: Vec::new(),
+                    tls_cert: None,
+                    tls_key: None,
                 },
                 TenantConfig {
                     host: "app-b.local".into(),
@@ -2644,6 +2810,8 @@ mod tests {
                     max_memory: Some(128 << 20),
                     instances_per_thread: Some(4),
                     env: Vec::new(),
+                    tls_cert: None,
+                    tls_key: None,
                 },
                 TenantConfig {
                     host: "[0:0:0:0:0:0:0:1]".into(),
@@ -2652,6 +2820,8 @@ mod tests {
                     max_memory: Some(64 << 20),
                     instances_per_thread: Some(2),
                     env: Vec::new(),
+                    tls_cert: None,
+                    tls_key: None,
                 },
             ],
             ..Options::default()
@@ -3403,6 +3573,8 @@ mod tests {
                     instances_per_thread: None,
                     max_memory: None,
                     env: Vec::new(),
+                    tls_cert: None,
+                    tls_key: None,
                 },
                 TenantConfig {
                     host: "beta.example".into(),
@@ -3411,6 +3583,8 @@ mod tests {
                     instances_per_thread: None,
                     max_memory: None,
                     env: Vec::new(),
+                    tls_cert: None,
+                    tls_key: None,
                 },
             ],
             shutdown_timeout: Duration::from_secs(5),
@@ -3665,5 +3839,179 @@ mod tests {
         assert!(
             merged.contains(&("API_KEY".to_owned(), "secret-123".to_owned()))
         );
+    }
+
+    fn first_cert_der(path: &std::path::Path) -> Vec<u8> {
+        use rustls_pki_types::pem::PemObject;
+        rustls_pki_types::CertificateDer::pem_file_iter(path)
+            .expect("read cert")
+            .next()
+            .expect("one cert")
+            .expect("parse cert")
+            .as_ref()
+            .to_vec()
+    }
+
+    fn peer_cert_for_sni(addr: SocketAddr, sni: &str) -> Vec<u8> {
+        use rustls_pki_types::pem::PemObject;
+        let output = std::process::Command::new("openssl")
+            .args([
+                "s_client",
+                "-connect",
+                &addr.to_string(),
+                "-servername",
+                sni,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run openssl s_client");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let start = stdout
+            .find("-----BEGIN CERTIFICATE-----")
+            .expect("cert begin in s_client output");
+        let end = stdout
+            .find("-----END CERTIFICATE-----")
+            .expect("cert end in s_client output")
+            + "-----END CERTIFICATE-----".len();
+        rustls_pki_types::CertificateDer::from_pem_slice(
+            stdout[start..end].as_bytes(),
+        )
+        .expect("parse presented cert")
+        .as_ref()
+        .to_vec()
+    }
+
+    fn https_get_with_sni(addr: SocketAddr, sni: &str) -> String {
+        let resolve = format!("{sni}:{}:127.0.0.1", addr.port());
+        let url = format!("https://{sni}:{}/", addr.port());
+        let out = std::process::Command::new("curl")
+            .args([
+                "-sSk",
+                "--http1.1",
+                "-i",
+                "--max-time",
+                "5",
+                "--resolve",
+                &resolve,
+                &url,
+            ])
+            .output()
+            .expect("invoke curl for HTTPS SNI request");
+        assert!(
+            out.status.success(),
+            "curl failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn tls_sni_selects_per_tenant_cert_and_auto_reloads_on_rotation() {
+        let default_cert = tls::tests::generate_ephemeral_cert("live-default");
+        let alpha_v1 = tls::tests::generate_ephemeral_cert_for_host(
+            "live-alpha-v1",
+            "alpha.example",
+        );
+        let alpha_v2 = tls::tests::generate_ephemeral_cert_for_host(
+            "live-alpha-v2",
+            "alpha.example",
+        );
+        let beta_cert = tls::tests::generate_ephemeral_cert_for_host(
+            "live-beta",
+            "beta.example",
+        );
+
+        let probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: false,
+            tenants: vec![
+                TenantConfig {
+                    host: "alpha.example.".into(),
+                    module: "static".into(),
+                    assets: Vec::new(),
+                    instances_per_thread: None,
+                    max_memory: None,
+                    env: Vec::new(),
+                    tls_cert: Some(alpha_v1.cert_path.clone()),
+                    tls_key: Some(alpha_v1.key_path.clone()),
+                },
+                TenantConfig {
+                    host: "beta.example".into(),
+                    module: "static".into(),
+                    assets: Vec::new(),
+                    instances_per_thread: None,
+                    max_memory: None,
+                    env: Vec::new(),
+                    tls_cert: Some(beta_cert.cert_path.clone()),
+                    tls_key: Some(beta_cert.key_path.clone()),
+                },
+            ],
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(default_cert.cert_path.clone()),
+            tls_key: Some(default_cert.key_path.clone()),
+            tls_reload_interval: Some(Duration::from_millis(100)),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.is_ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TLS SNI server did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let alpha_v1_der = first_cert_der(&alpha_v1.cert_path);
+        let alpha_v2_der = first_cert_der(&alpha_v2.cert_path);
+        let beta_der = first_cert_der(&beta_cert.cert_path);
+
+        assert_eq!(peer_cert_for_sni(addr, "alpha.example"), alpha_v1_der);
+        assert_eq!(peer_cert_for_sni(addr, "beta.example"), beta_der);
+
+        // Verify HTTPS HTTP/1.1 request to dotless `alpha.example` routes to
+        // the `alpha.example.` tenant (200 OK, not 404 unknown tenant).
+        let resp_str = https_get_with_sni(addr, "alpha.example");
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK for alpha.example over TLS, got: {resp_str:?}"
+        );
+
+        // Rotate alpha's cert+key on disk and wait for the 100ms auto-reloader.
+        std::fs::copy(&alpha_v2.cert_path, &alpha_v1.cert_path)
+            .expect("rotate alpha cert");
+        std::fs::copy(&alpha_v2.key_path, &alpha_v1.key_path)
+            .expect("rotate alpha key");
+        let reload_deadline =
+            std::time::Instant::now() + Duration::from_secs(3);
+        while !state
+            .render_prometheus()
+            .contains("lean_host_tls_cert_reloads_total{result=\"ok\"} 1")
+        {
+            assert!(
+                std::time::Instant::now() < reload_deadline,
+                "auto-reload did not observe rotated cert: {}",
+                state.render_prometheus()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(peer_cert_for_sni(addr, "alpha.example"), alpha_v2_der);
+        assert_eq!(peer_cert_for_sni(addr, "beta.example"), beta_der);
+
+        state.begin_drain();
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean TLS SNI exit");
     }
 }

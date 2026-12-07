@@ -327,6 +327,30 @@ Interleaved 3-round A/B check across all 7 `benchmarks/compare` endpoints (100% 
 
 With `--compress` enabled on `benchmarks/compare`, `GET /` compresses dynamically to 1,465 bytes (`content-encoding: br`, `vary: accept-encoding`) or 1,696 bytes (`gzip`), and `GET /about` compresses to 718 bytes (`br`).
 
+### Host-accelerated crypto (`lean:crypto/v1`) vs pure-Wasm software crypto
+
+Interleaved 3-round A/B benchmark of [`benchmarks/crypto`](../benchmarks/crypto) on `lean-wasmtime-host` (4 CPUs `0-3`, `-c 32`, `--no-epoch`, `--env SESSION_SECRET=...`, 100% HTTP 200, 0 errors), comparing the same `wasm32-wasip2` guest built with `--features crypto` (pure-Rust Wasm) vs `--features host-crypto` (native `ring` / AES-NI / SHA-NI via `lean:crypto/v1`):
+
+| Workload | Software Wasm (req/s / p99) | Host `lean:crypto/v1` (req/s / p99) | Speedup |
+|---|---:|---:|---:|
+| `/session/gcm` (4 KiB AES-256-GCM seal + open + CSPRNG nonce) | 13,901 / 4.50 ms | 247,940 / 0.23 ms | **17.84×** |
+| `/session/cbc` (4 KiB AES-256-CBC + HMAC-SHA256 + CSPRNG IV) | 13,462 / 3.24 ms | 89,291 / 0.68 ms | **6.63×** |
+| `/session/sha256` (64 KiB SHA-256 digest) | 12,466 / 4.22 ms | 20,297 / 3.94 ms | **1.63×** |
+
+### TLS SNI, hot-reload & observability regression check (`ultra` `91b12b2` vs candidate)
+
+Interleaved 3-round A/B check across all 7 `benchmarks/compare` endpoints (100% HTTP 200, 0 errors) confirming zero hot-path regression from `DynamicCertResolver` (per-tenant SNI + hot-reload) and `track_metrics`-gated protocol/compression/reload counters:
+
+| Endpoint | 4-CPU HTTP/1.1 (`-c 64`) | 4-CPU HTTPS H1 (`-c 64`) | 1-CPU HTTPS H2 (`-c 4 -p 4`, zero skew) |
+|---|---:|---:|---:|
+| counter page (`GET /`) | 61,536 (−2.06%) | 54,730 (+1.92%) | 38,214 (+0.07%) |
+| about page (`GET /about`) | 113,852 (−0.31%) | 99,197 (+0.69%) | 48,810 (+0.89%) |
+| islands-router nav (`GET /about`) | 111,995 (−0.86%) | 96,313 (−2.58%) | 47,758 (+1.21%) |
+| `POST /api/get_count` | 294,579 (−1.40%) | 247,311 (+5.94%) | 92,287 (−1.38%) |
+| `POST /api/increment_count` | 245,857 (−0.47%) | 211,892 (−0.06%) | 79,920 (+1.90%) |
+| `GET /api/hello` (JSON) | 371,832 (+1.16%) | 308,710 (+3.76%) | 111,949 (+0.75%) |
+| static `counter.js` | 323,643 (−1.58%) | 95,540 (−0.20%) | 55,967 (+0.23%) |
+
 ## Reproduce
 
 - Same-app comparison: [`benchmarks/compare/README.md`](../benchmarks/compare/README.md)

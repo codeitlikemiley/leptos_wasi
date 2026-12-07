@@ -139,7 +139,7 @@ module_inception = "allow"               # a leaf module named after its main it
 enum_glob_use = "allow"                  # use Enum::* inside a function that matches on it
 
 [workspace]
-members = [".", "benchmarks/guest"]
+members = [".", "benchmarks/guest", "benchmarks/crypto"]
 exclude = ["vendor"]
 
 [patch.crates-io]

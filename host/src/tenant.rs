@@ -21,6 +21,10 @@ pub struct TenantConfig {
     /// Optional per-tenant guest environment variables (`KEY=VAL`), merged on
     /// top of global [`crate::Options::env`].
     pub env: Vec<(String, String)>,
+    /// Optional per-tenant PEM certificate chain for TLS SNI selection.
+    pub tls_cert: Option<std::path::PathBuf>,
+    /// Optional per-tenant PEM private key for TLS SNI selection.
+    pub tls_key: Option<std::path::PathBuf>,
 }
 
 /// Errors returned when validating an incoming HTTP/1.1 `Host` header in
@@ -59,71 +63,102 @@ pub(crate) fn parse_tenant_spec(raw: &str) -> Result<TenantConfig> {
         max_memory: None,
         instances_per_thread: None,
         env: Vec::new(),
+        tls_cert: None,
+        tls_key: None,
     };
     for opt in parts {
         if opt.trim().is_empty() {
             continue;
         }
-        let opt_trimmed_start = opt.trim_start();
-        let (key, val) =
-            opt_trimmed_start.split_once('=').with_context(|| {
-                format!("invalid tenant option for host {:?}", config.host)
-            })?;
-        match key.trim() {
-            "assets" => {
-                let val = val.trim();
-                if !val.contains('=') {
-                    bail!(
-                        "tenant assets option for host {:?} must be <prefix>=<dir>",
-                        config.host
-                    );
-                }
-                config.assets.push(val.to_owned());
-            }
-            "max-memory-mib" => {
-                let val = val.trim();
-                let mib: usize = val.parse().with_context(|| {
-                    format!("invalid max-memory-mib {val:?}")
-                })?;
-                if mib == 0 {
-                    bail!("tenant max-memory-mib must be at least 1");
-                }
-                config.max_memory = Some(mib << 20);
-            }
-            "instances" => {
-                let val = val.trim();
-                let n: usize = val
-                    .parse()
-                    .with_context(|| format!("invalid instances {val:?}"))?;
-                if n == 0 {
-                    bail!("tenant instances must be at least 1");
-                }
-                config.instances_per_thread = Some(n);
-            }
-            "env" => {
-                let (env_key, env_val) =
-                    val.split_once('=').with_context(|| {
-                        format!(
-                            "tenant env option for host {:?} must be KEY=VALUE",
-                            config.host
-                        )
-                    })?;
-                let env_key = env_key.trim();
-                if env_key.is_empty() || env_key.contains('\0') {
-                    bail!(
-                        "tenant env option for host {:?} has invalid key",
-                        config.host
-                    );
-                }
-                config.env.push((env_key.to_owned(), env_val.to_owned()));
-            }
-            other => bail!(
-                "unknown tenant option {other:?} for host {:?}",
-                config.host
-            ),
-        }
+        apply_tenant_option(&mut config, opt)?;
+    }
+    if config.tls_cert.is_some() != config.tls_key.is_some() {
+        bail!(
+            "tenant {:?} must specify both tls-cert and tls-key",
+            config.host
+        );
     }
     Ok(config)
+}
+
+fn apply_tenant_option(config: &mut TenantConfig, opt: &str) -> Result<()> {
+    let opt_trimmed_start = opt.trim_start();
+    let (key, val) = opt_trimmed_start.split_once('=').with_context(|| {
+        format!("invalid tenant option for host {:?}", config.host)
+    })?;
+    match key.trim() {
+        "assets" => {
+            let val = val.trim();
+            if !val.contains('=') {
+                bail!(
+                    "tenant assets option for host {:?} must be <prefix>=<dir>",
+                    config.host
+                );
+            }
+            config.assets.push(val.to_owned());
+        }
+        "max-memory-mib" => {
+            let val = val.trim();
+            let mib: usize = val
+                .parse()
+                .with_context(|| format!("invalid max-memory-mib {val:?}"))?;
+            if mib == 0 {
+                bail!("tenant max-memory-mib must be at least 1");
+            }
+            config.max_memory = Some(mib << 20);
+        }
+        "instances" => {
+            let val = val.trim();
+            let n: usize = val
+                .parse()
+                .with_context(|| format!("invalid instances {val:?}"))?;
+            if n == 0 {
+                bail!("tenant instances must be at least 1");
+            }
+            config.instances_per_thread = Some(n);
+        }
+        "env" => {
+            let (env_key, env_val) =
+                val.split_once('=').with_context(|| {
+                    format!(
+                        "tenant env option for host {:?} must be KEY=VALUE",
+                        config.host
+                    )
+                })?;
+            let env_key = env_key.trim();
+            if env_key.is_empty() || env_key.contains('\0') {
+                bail!(
+                    "tenant env option for host {:?} has invalid key",
+                    config.host
+                );
+            }
+            config.env.push((env_key.to_owned(), env_val.to_owned()));
+        }
+        "tls-cert" => {
+            let val = val.trim();
+            if val.is_empty() {
+                bail!(
+                    "tenant tls-cert option for host {:?} must be non-empty",
+                    config.host
+                );
+            }
+            config.tls_cert = Some(std::path::PathBuf::from(val));
+        }
+        "tls-key" => {
+            let val = val.trim();
+            if val.is_empty() {
+                bail!(
+                    "tenant tls-key option for host {:?} must be non-empty",
+                    config.host
+                );
+            }
+            config.tls_key = Some(std::path::PathBuf::from(val));
+        }
+        other => {
+            bail!("unknown tenant option {other:?} for host {:?}", config.host)
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a `Host` header or configured tenant hostname:
@@ -273,5 +308,23 @@ mod tests {
         assert!(parse_tenant_spec("a.local=/a.wasm,instances=0").is_err());
         assert!(parse_tenant_spec("a.local=/a.wasm,max-memory-mib=0").is_err());
         assert!(parse_tenant_spec("a.local=/a.wasm,bogus=1").is_err());
+        assert!(
+            parse_tenant_spec("a.local=/a.wasm,tls-cert=/etc/a.crt").is_err()
+        );
+        assert!(
+            parse_tenant_spec("a.local=/a.wasm,tls-key=/etc/a.key").is_err()
+        );
+        let tls_cfg = parse_tenant_spec(
+            "a.local=/a.wasm,tls-cert=/etc/a.crt,tls-key=/etc/a.key",
+        )
+        .expect("tenant tls pair");
+        assert_eq!(
+            tls_cfg.tls_cert.as_deref(),
+            Some(std::path::Path::new("/etc/a.crt"))
+        );
+        assert_eq!(
+            tls_cfg.tls_key.as_deref(),
+            Some(std::path::Path::new("/etc/a.key"))
+        );
     }
 }

@@ -58,6 +58,25 @@ spec:
               value: "public, max-age=0, must-revalidate"
             - name: LEAN_HOST_MODULE
               value: "/app/app.cwasm"
+            # Optional: enable dynamic br/gzip compression for SSR HTML/JSON (>1 KiB).
+            # - name: LEAN_HOST_COMPRESS
+            #   value: "true"
+            # Optional: explicit guest environment variables (host secrets are never leaked).
+            # - name: LEAN_HOST_ENV
+            #   value: "APP_ENV=production"
+            # - name: LEAN_HOST_ENV_PASS
+            #   value: "DATABASE_URL,SESSION_SECRET"
+            # Optional: direct TLS (HTTP/2 + HTTP/1.1 ALPN) with cert-manager secret hot-reload.
+            # - name: LEAN_HOST_TLS_CERT
+            #   value: "/etc/tls/tls.crt"
+            # - name: LEAN_HOST_TLS_KEY
+            #   value: "/etc/tls/tls.key"
+            # - name: LEAN_HOST_TLS_RELOAD_SECS
+            #   value: "30"
+          # volumeMounts:
+          #   - name: tls-cert
+          #     mountPath: /etc/tls
+          #     readOnly: true
           resources:
             requests:
               cpu: "500m"
@@ -89,3 +108,7 @@ spec:
               port: admin
             periodSeconds: 10
             failureThreshold: 3
+      # volumes:
+      #   - name: tls-cert
+      #     secret:
+      #       secretName: leptos-lean-host-tls

@@ -73,6 +73,10 @@ The main runtime options have `LEAN_HOST_*` environment equivalents suitable for
 | `LEAN_HOST_ADMIN_ADDR` | none | Admin listener for `/healthz`, `/livez`, `/readyz`, `/metrics` (always cleartext HTTP/1.1); also enables per-request Prometheus counters/histograms. |
 | `LEAN_HOST_TLS_CERT` | none | Optional PEM TLS certificate chain path (e.g. mounted from a Kubernetes `tls` Secret). Must be paired with `LEAN_HOST_TLS_KEY`. |
 | `LEAN_HOST_TLS_KEY` | none | Optional PEM TLS private key path. Must be paired with `LEAN_HOST_TLS_CERT`. Leave both unset when terminating TLS at Ingress/Gateway. |
+| `LEAN_HOST_TLS_RELOAD_SECS` | none | Optional interval (seconds) to poll TLS cert/key files for changes and atomically hot-reload without dropping connections (for cert-manager Secret mounts). `SIGHUP` also triggers immediate reload on Unix. |
+| `LEAN_HOST_COMPRESS` | `false` | Opt-in dynamic `br`/`gzip` compression for buffered text/HTML/JSON responses ≥ 1 KiB. |
+| `LEAN_HOST_ENV` | none | Semicolon- or newline-delimited `KEY=VALUE` pairs exposed to guests via `wasi:cli/environment`. |
+| `LEAN_HOST_ENV_PASS` | none | Comma-separated allowlist of host environment variable names forwarded to guests (rejects `LEAN_HOST_*`). |
 | `LEAN_HOST_LOG_FORMAT` | `off` | `json` emits one structured access-log line per completed request to `stderr`; `off` has zero request-path logging overhead. |
 | `LEAN_HOST_THREADS` | `4` | Worker threads; `auto` detects cgroup CPU quota/cpuset. |
 | `LEAN_HOST_INSTANCES_PER_THREAD` | `64` | Maximum concurrent guest instances per worker thread. |
@@ -98,6 +102,10 @@ The main runtime options have `LEAN_HOST_*` environment equivalents suitable for
 - `lean_host_in_flight_requests`
 - `lean_host_streaming_uploads_active`
 - `lean_host_requests_total`
+- `lean_host_requests_by_protocol_total{protocol="http1|https1|h2"}`
+- `lean_host_compressed_responses_total{encoding="br|gzip"}`
+- `lean_host_tls_cert_reloads_total{result="ok|error"}`
+- `lean_host_tls_cert_reload_timestamp_seconds`
 - `lean_host_responses_4xx_total`
 - `lean_host_responses_5xx_total`
 - `lean_host_access_logs_dropped_total`
@@ -138,7 +146,7 @@ Streamed SSR, server-sent events (`text/event-stream`), multipart responses, and
 A single host process can serve multiple trusted applications by hostname. Tenant syntax is:
 
 ```text
-<host>=<module>[,assets=<prefix>=<dir>][,max-memory-mib=<N>][,instances=<N>]
+<host>=<module>[,assets=<prefix>=<dir>][,max-memory-mib=<N>][,instances=<N>][,env=<KEY>=<VALUE>][,tls-cert=<path>,tls-key=<path>]
 ```
 
 Example pod environment:

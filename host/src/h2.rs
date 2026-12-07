@@ -828,7 +828,8 @@ async fn serve_stream(
     let converted = match convert_request(&parts, pool.options.max_body) {
         Ok(converted) => converted,
         Err(status) => {
-            pool.state.record_request();
+            pool.state
+                .record_request_protocol(crate::k8s::RequestProtocol::H2);
             pool.state.record_status(status);
             send_simple_h2(
                 respond,
@@ -863,7 +864,8 @@ async fn serve_stream(
     let tenant = match pool.resolve_tenant(&converted.headers) {
         Ok(tenant) => tenant,
         Err((status, msg)) => {
-            pool.state.record_request();
+            pool.state
+                .record_request_protocol(crate::k8s::RequestProtocol::H2);
             pool.state.record_status(status);
             let writer = ConnWriter::H2(Box::new(H2Responder::new(
                 respond,
@@ -981,19 +983,22 @@ async fn serve_buffered_post(
     {
         Ok(body) => body,
         Err(StreamBodyError::TooLarge) => {
-            pool.state.record_request();
+            pool.state
+                .record_request_protocol(crate::k8s::RequestProtocol::H2);
             pool.state.record_status(413);
             let _ = crate::simple(writer, out, 413, "payload too large").await;
             return;
         }
         Err(StreamBodyError::TimedOut) => {
-            pool.state.record_request();
+            pool.state
+                .record_request_protocol(crate::k8s::RequestProtocol::H2);
             pool.state.record_status(408);
             let _ = crate::simple(writer, out, 408, "request timeout").await;
             return;
         }
         Err(StreamBodyError::BadFraming) => {
-            pool.state.record_request();
+            pool.state
+                .record_request_protocol(crate::k8s::RequestProtocol::H2);
             pool.state.record_status(400);
             let _ = crate::simple(writer, out, 400, "bad request").await;
             return;
