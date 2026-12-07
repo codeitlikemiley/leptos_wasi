@@ -991,7 +991,9 @@ impl App {
         }
 
         if lookup == Method::GET {
-            if let Some(reply) = self.handle_p3_static_get(path, &target) {
+            if let Some(reply) =
+                self.handle_p3_static_get(path, &target, &request)
+            {
                 return reply_to_p3_response(reply, body_mode, None);
             }
             let nav = self.p3_page_nav(&request);
@@ -1034,7 +1036,12 @@ impl App {
         )
     }
 
-    fn handle_p3_static_get(&self, path: &str, target: &str) -> Option<Reply> {
+    fn handle_p3_static_get(
+        &self,
+        path: &str,
+        target: &str,
+        request: &P3Request,
+    ) -> Option<Reply> {
         #[cfg(feature = "external-hydration")]
         if let Some(body) = leptos::hydration::external_hydration_script(path) {
             let mut reply = Reply::new(
@@ -1053,6 +1060,11 @@ impl App {
             if let Some(rest) = path.strip_prefix(prefix)
                 && let Some(rest) = rest.strip_prefix('/')
             {
+                if assets.needs_headers(rest) {
+                    let headers =
+                        header_map_from_p3_headers(&request.get_headers());
+                    return Some(assets.serve_with_headers(rest, &headers));
+                }
                 return Some(assets.serve(rest));
             }
         }

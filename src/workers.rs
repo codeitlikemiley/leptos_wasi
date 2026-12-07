@@ -447,6 +447,9 @@ fn reply_to_http(
     };
     let mut response = Response::new(worker_body);
     *response.status_mut() = reply.status;
+    if reply.headers.contains_key(header::CONTENT_ENCODING) {
+        response.extensions_mut().insert(worker::EncodeBody::Manual);
+    }
     *response.headers_mut() = reply.headers;
     response
 }
@@ -712,7 +715,16 @@ impl App {
             return reply_to_web_response(reply, body_mode, None);
         }
 
-        if let Some(reply) = self.handle_static_get(path, target) {
+        if let Some(reply) =
+            self.handle_static_get_with(path, target, |assets, rest| {
+                if assets.needs_headers(rest) {
+                    let map = extract_web_asset_headers(&request);
+                    assets.serve_with_headers(rest, &map)
+                } else {
+                    assets.serve(rest)
+                }
+            })
+        {
             return reply_to_web_response(reply, body_mode, None);
         }
 
@@ -894,7 +906,24 @@ impl App {
             return reply_to_http(reply, body_mode, None);
         }
 
-        if let Some(reply) = self.handle_static_get(path, target) {
+        let has_cf = req_parts.extensions.get::<worker::Cf>().is_some();
+        if let Some(reply) =
+            self.handle_static_get_with(path, target, |assets, rest| {
+                if has_cf {
+                    // Cloudflare rewrites Accept-Encoding to "br, gzip" and
+                    // worker 0.9 does not expose cf.clientAcceptEncoding on
+                    // worker::Cf, so strip Accept-Encoding rather than
+                    // serving Brotli to a gzip-only client.
+                    let mut filtered = HeaderMap::with_capacity(1);
+                    for val in headers.get_all(header::IF_NONE_MATCH) {
+                        filtered.append(header::IF_NONE_MATCH, val.clone());
+                    }
+                    assets.serve_with_headers(rest, &filtered)
+                } else {
+                    assets.serve_with_headers(rest, &headers)
+                }
+            })
+        {
             return reply_to_http(reply, body_mode, None);
         }
 
@@ -921,7 +950,12 @@ impl App {
         reply_to_http(reply, body_mode, scope)
     }
 
-    fn handle_static_get(&self, path: &str, target: &str) -> Option<Reply> {
+    fn handle_static_get_with(
+        &self,
+        path: &str,
+        target: &str,
+        serve_asset: impl FnOnce(&crate::Assets, &str) -> Reply,
+    ) -> Option<Reply> {
         #[cfg(feature = "external-hydration")]
         if let Some(body) = leptos::hydration::external_hydration_script(path) {
             let mut reply = Reply::new(
@@ -940,7 +974,7 @@ impl App {
             if let Some(rest) = path.strip_prefix(prefix)
                 && let Some(rest) = rest.strip_prefix('/')
             {
-                return Some(assets.serve(rest));
+                return Some(serve_asset(assets, rest));
             }
         }
 
@@ -1687,6 +1721,45 @@ fn reply_to_web_response(
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn extract_web_asset_headers(request: &worker::web_sys::Request) -> HeaderMap {
+    use worker::wasm_bindgen::JsValue;
+
+    let web_headers = request.headers();
+    let mut map = HeaderMap::with_capacity(2);
+    if let Ok(Some(val)) = web_headers.get("if-none-match")
+        && let Ok(hv) = HeaderValue::from_str(&val)
+    {
+        map.insert(header::IF_NONE_MATCH, hv);
+    }
+    // Cloudflare rewrites Accept-Encoding to "br, gzip" and preserves the
+    // original client header in request.cf.clientAcceptEncoding. When request.cf
+    // is present, use clientAcceptEncoding exclusively (absent = identity only);
+    // only fall back to Accept-Encoding on synthetic requests without request.cf.
+    let cf = worker::js_sys::Reflect::get(
+        request.as_ref(),
+        &JsValue::from_str("cf"),
+    )
+    .ok()
+    .filter(JsValue::is_object);
+    let accept_encoding = if let Some(cf) = cf {
+        worker::js_sys::Reflect::get(
+            &cf,
+            &JsValue::from_str("clientAcceptEncoding"),
+        )
+        .ok()
+        .and_then(|v| v.as_string())
+    } else {
+        web_headers.get("accept-encoding").ok().flatten()
+    };
+    if let Some(val) = accept_encoding
+        && let Ok(hv) = HeaderValue::from_str(&val)
+    {
+        map.insert(header::ACCEPT_ENCODING, hv);
+    }
+    map
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 fn build_web_response_init(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1700,6 +1773,13 @@ fn build_web_response_init(
     let init = worker::web_sys::ResponseInit::new();
     init.set_status(status.as_u16());
     init.set_headers(&web_headers);
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        let _ = worker::js_sys::Reflect::set(
+            init.as_ref(),
+            &worker::wasm_bindgen::JsValue::from_str("encodeBody"),
+            &worker::wasm_bindgen::JsValue::from_str("manual"),
+        );
+    }
     Ok(init)
 }
 
@@ -2023,5 +2103,51 @@ mod tests {
         });
         assert!(saw_err, "expected mid-stream error");
         assert_eq!(latch2.get(), Some(Refused::TooLarge));
+    }
+
+    #[test]
+    fn precompressed_worker_asset_sets_manual_encode_body() {
+        let app = App::new().assets(
+            "/pkg",
+            crate::Assets::embedded(&[
+                ("app.js", b"console.log('raw')"),
+                ("app.js.br", b"BR_BYTES"),
+                ("plain.css", b"body{}"),
+            ]),
+        );
+
+        let req_br = Request::builder()
+            .method(Method::GET)
+            .uri("/pkg/app.js")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp_br =
+            futures::executor::block_on(app.handle_http_request(req_br, || {}));
+        assert_eq!(resp_br.status(), StatusCode::OK);
+        assert_eq!(resp_br.headers()[header::CONTENT_ENCODING], "br");
+        assert_eq!(resp_br.headers()[header::VARY], "accept-encoding");
+        assert!(matches!(
+            resp_br.extensions().get::<worker::EncodeBody>(),
+            Some(worker::EncodeBody::Manual)
+        ));
+
+        let req_plain = Request::builder()
+            .method(Method::GET)
+            .uri("/pkg/plain.css")
+            .header(header::ACCEPT_ENCODING, "br")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let resp_plain = futures::executor::block_on(
+            app.handle_http_request(req_plain, || {}),
+        );
+        assert_eq!(resp_plain.status(), StatusCode::OK);
+        assert!(!resp_plain.headers().contains_key(header::CONTENT_ENCODING));
+        assert!(
+            resp_plain
+                .extensions()
+                .get::<worker::EncodeBody>()
+                .is_none()
+        );
     }
 }
