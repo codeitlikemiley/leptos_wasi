@@ -6,6 +6,9 @@ with islands, split browser wasm and embedded assets.
 
 ## Requirements
 
+Run [`scripts/setup-dev.sh`](../scripts/setup-dev.sh) on a fresh Linux machine
+or Devin session to install these pinned tools, or install them manually:
+
 - Rust, the version pinned in [`rust-toolchain.toml`](../rust-toolchain.toml),
   with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 - [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) 1.243 or

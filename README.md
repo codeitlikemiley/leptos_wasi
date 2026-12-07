@@ -225,6 +225,23 @@ Operational caveats:
 You need Rust (the version in `rust-toolchain.toml`) with the `wasm32-wasip2`
 target, and [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools).
 
+On a fresh Linux machine or Devin session, install the pinned toolchain and
+warm the Rust dependency cache with:
+
+```sh
+./scripts/setup-dev.sh
+```
+
+Then build and open the styled counter demo on the custom host:
+
+```sh
+./scripts/run-counter-demo.sh
+```
+
+It serves `http://127.0.0.1:8090` by default; set `PORT` to change the port.
+The counter demo uses Tailwind through `cargo-leptos`; the smaller
+`examples/islands` fixture intentionally has no stylesheet.
+
 **1. Write the app.** Add the adapter, and patch the router so routed pages
 render faster:
 
