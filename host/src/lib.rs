@@ -4418,4 +4418,113 @@ mod tests {
             .expect("server thread")
             .expect("clean HTTP/3 exit");
     }
+
+    #[test]
+    fn http3_expect_continue_and_absolute_read_deadline() {
+        let cert = tls::tests::generate_ephemeral_cert("h3-continue");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind probe port");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            http3: true,
+            read_timeout: Duration::from_millis(300),
+            shutdown_timeout: Duration::from_secs(2),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.is_ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "HTTP/3 server did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test rt");
+        rt.block_on(async {
+            let (_ep, mut send_req) =
+                h3_connect(addr, "localhost", &cert.cert_path).await;
+
+            // 1. Expect: 100-continue — wait for 100 Continue before sending body.
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/upload")
+                .header(http::header::EXPECT, "100-continue")
+                .header(http::header::CONTENT_LENGTH, "5")
+                .body(())
+                .expect("build expect-continue req");
+            let mut stream = send_req
+                .send_request(req)
+                .await
+                .expect("send expect-continue headers");
+            // Wait for interim 100 Continue response before writing body.
+            let interim = tokio::time::timeout(
+                Duration::from_millis(250),
+                stream.recv_response(),
+            )
+            .await
+            .expect("timed out waiting for 100 Continue")
+            .expect("recv 100 Continue");
+            assert_eq!(interim.status(), http::StatusCode::CONTINUE);
+            stream
+                .send_data(bytes::Bytes::from_static(b"hello"))
+                .await
+                .expect("send body after 100 Continue");
+            stream.finish().await.expect("finish body");
+            let final_resp = stream
+                .recv_response()
+                .await
+                .expect("recv final 200 after 100 Continue");
+            assert_eq!(final_resp.status(), http::StatusCode::OK);
+
+            // 2. Absolute upload read deadline — slow chunks spaced past
+            //    read_timeout (300 ms) must return 408 rather than renewing.
+            let slow_req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://localhost/slow")
+                .header(http::header::CONTENT_LENGTH, "10")
+                .body(())
+                .expect("build slow req");
+            let mut slow_stream = send_req
+                .send_request(slow_req)
+                .await
+                .expect("send slow req");
+            for _ in 0..4 {
+                if slow_stream
+                    .send_data(bytes::Bytes::from_static(b"ab"))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let slow_resp = slow_stream
+                .recv_response()
+                .await
+                .expect("recv 408 on slow upload");
+            assert_eq!(slow_resp.status(), http::StatusCode::REQUEST_TIMEOUT);
+        });
+
+        state.begin_drain();
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean HTTP/3 exit");
+    }
 }

@@ -73,9 +73,12 @@ impl H3Responder {
                 "h3 response already sent",
             ));
         };
-        let extra_len = declared_length
-            .or_else(|| u64::try_from(body.len()).ok())
-            .filter(|_| status != 204 && status != 304);
+        let extra_len = if self.body_mode == BodyMode::HeadOnly {
+            declared_length
+        } else {
+            u64::try_from(body.len()).ok()
+        }
+        .filter(|_| status != 204 && status != 304);
         let response = build_response(status, headers_raw, extra_len)?;
         send_response_timed(&mut stream, response, self.write_timeout).await?;
         let send_body = self.body_mode == BodyMode::WithBody
@@ -275,6 +278,7 @@ async fn serve_quic_connection(
     else {
         return;
     };
+    let quic_conn = conn.clone();
     let max_field_section = u64::try_from(MAX_HEAD).unwrap_or(u64::MAX);
     let Ok(mut h3_conn) = h3::server::builder()
         .max_field_section_size(max_field_section)
@@ -287,6 +291,7 @@ async fn serve_quic_connection(
     let active_streams = Rc::new(Cell::new(0usize));
     let idle_notify = Rc::new(Notify::new());
     let mut graceful = false;
+    let mut had_streams = false;
 
     loop {
         let next = if active_streams.get() == 0 {
@@ -319,6 +324,7 @@ async fn serve_quic_connection(
             break;
         };
 
+        had_streams = true;
         active_streams.set(active_streams.get().saturating_add(1));
         let stream_guard = StreamCountGuard {
             active: Rc::clone(&active_streams),
@@ -353,6 +359,33 @@ async fn serve_quic_connection(
         }
     })
     .await;
+    // Keep `h3_conn` alive after request tasks finish so Quinn can flush any
+    // queued response frames before the QUIC connection is closed.
+    if graceful && had_streams {
+        let _ = tokio::time::timeout_at(drain_deadline, async {
+            tokio::select! {
+                _ = quic_conn.closed() => {}
+                () = async {
+                    while let Ok(Some(_)) = h3_conn.accept().await {}
+                } => {}
+            }
+        })
+        .await;
+    }
+}
+
+async fn send_continue_h3(
+    stream: &mut H3SendStream,
+    write_timeout: Duration,
+) -> bool {
+    let Ok(response) =
+        Response::builder().status(StatusCode::CONTINUE).body(())
+    else {
+        return false;
+    };
+    send_response_timed(stream, response, write_timeout)
+        .await
+        .is_ok()
 }
 
 async fn send_simple_h3(
@@ -403,16 +436,27 @@ fn should_stream_body(
     }
 }
 
+struct NotifyOnDrop(std::sync::Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
 async fn pump_h3_body(
     mut recv: H3RecvStream,
     tx: mpsc::Sender<Result<Vec<u8>, StreamBodyError>>,
-    read_timeout: Duration,
+    notify: std::sync::Arc<Notify>,
+    read_deadline: tokio::time::Instant,
     max_stream_body: usize,
     declared_length: Option<usize>,
 ) {
+    let _wake_on_exit = NotifyOnDrop(std::sync::Arc::clone(&notify));
     let mut total = 0usize;
     loop {
-        let next = tokio::time::timeout(read_timeout, recv.recv_data()).await;
+        let next =
+            tokio::time::timeout_at(read_deadline, recv.recv_data()).await;
         match next {
             Ok(Ok(Some(mut chunk))) => {
                 let len = chunk.remaining();
@@ -423,6 +467,7 @@ async fn pump_h3_body(
                 if total > max_stream_body {
                     recv.stop_sending(Code::H3_MESSAGE_ERROR);
                     let _ = tx.send(Err(StreamBodyError::TooLarge)).await;
+                    notify.notify_waiters();
                     return;
                 }
                 if let Some(expected) = declared_length
@@ -430,12 +475,27 @@ async fn pump_h3_body(
                 {
                     recv.stop_sending(Code::H3_MESSAGE_ERROR);
                     let _ = tx.send(Err(StreamBodyError::BadFraming)).await;
+                    notify.notify_waiters();
                     return;
                 }
                 let bytes = chunk.copy_to_bytes(len);
-                if tx.send(Ok(bytes.to_vec())).await.is_err() {
-                    recv.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    return;
+                match tokio::time::timeout_at(
+                    read_deadline,
+                    tx.send(Ok(bytes.to_vec())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => notify.notify_waiters(),
+                    Ok(Err(_)) => {
+                        recv.stop_sending(Code::H3_REQUEST_CANCELLED);
+                        return;
+                    }
+                    Err(_) => {
+                        recv.stop_sending(Code::H3_REQUEST_CANCELLED);
+                        let _ = tx.try_send(Err(StreamBodyError::TimedOut));
+                        notify.notify_waiters();
+                        return;
+                    }
                 }
             }
             Ok(Ok(None)) => {
@@ -443,16 +503,18 @@ async fn pump_h3_body(
                     && total < expected
                 {
                     let _ = tx.send(Err(StreamBodyError::Disconnected)).await;
+                    notify.notify_waiters();
                 }
                 return;
             }
             Ok(Err(_)) => {
                 let _ = tx.send(Err(StreamBodyError::Disconnected)).await;
+                notify.notify_waiters();
                 return;
             }
             Err(_) => {
-                recv.stop_sending(Code::H3_REQUEST_CANCELLED);
                 let _ = tx.send(Err(StreamBodyError::TimedOut)).await;
+                notify.notify_waiters();
                 return;
             }
         }
@@ -461,7 +523,7 @@ async fn pump_h3_body(
 
 async fn read_buffered_h3_body(
     recv: &mut H3RecvStream,
-    read_timeout: Duration,
+    read_deadline: tokio::time::Instant,
     max_body: usize,
     declared_length: Option<usize>,
 ) -> std::result::Result<Vec<u8>, u16> {
@@ -470,7 +532,8 @@ async fn read_buffered_h3_body(
     }
     let mut body = Vec::with_capacity(declared_length.unwrap_or(0).min(65536));
     loop {
-        let next = tokio::time::timeout(read_timeout, recv.recv_data()).await;
+        let next =
+            tokio::time::timeout_at(read_deadline, recv.recv_data()).await;
         match next {
             Ok(Ok(Some(mut chunk))) => {
                 let len = chunk.remaining();
@@ -500,7 +563,6 @@ async fn read_buffered_h3_body(
             }
             Ok(Err(_)) => return Err(400),
             Err(_) => {
-                recv.stop_sending(Code::H3_REQUEST_CANCELLED);
                 return Err(408);
             }
         }
@@ -510,9 +572,10 @@ async fn read_buffered_h3_body(
 async fn serve_streamed_h3(
     pool: &Pool,
     converted: &crate::h2::ConvertedRequest<'_>,
-    send_stream: H3SendStream,
+    mut send_stream: H3SendStream,
     recv_stream: H3RecvStream,
     body_mode: BodyMode,
+    read_deadline: tokio::time::Instant,
     out: &mut Vec<u8>,
 ) {
     let tenant = match pool.resolve_tenant(&converted.headers) {
@@ -541,15 +604,21 @@ async fn serve_streamed_h3(
             crate::simple(writer, out, 503, "streaming capacity reached").await;
         return;
     };
+    if converted.expect_continue
+        && !send_continue_h3(&mut send_stream, pool.options.read_timeout).await
+    {
+        return;
+    }
     let _upload_guard = pool.state.track_streaming_upload();
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    let pump_timeout = pool.options.read_timeout;
+    let notify = std::sync::Arc::new(Notify::new());
     let max_body = pool.options.max_body;
     let declared_length = converted.content_length;
     tokio::task::spawn_local(pump_h3_body(
         recv_stream,
         tx,
-        pump_timeout,
+        std::sync::Arc::clone(&notify),
+        read_deadline,
         max_body,
         declared_length,
     ));
@@ -566,11 +635,29 @@ async fn serve_streamed_h3(
     };
     let stream_ctx = StreamContext {
         body: RequestBodyStream::new(rx),
-        notify: std::sync::Arc::new(Notify::new()),
+        notify,
     };
     let _ = pool
         .serve_with_body(&req, Some(stream_ctx), writer, out)
         .await;
+}
+
+async fn approve_buffered_continue_h3(
+    pool: &Pool,
+    headers: &[u8],
+    send_stream: &mut H3SendStream,
+    recv_stream: &mut H3RecvStream,
+) -> bool {
+    if let Err((status, msg)) = pool.resolve_tenant(headers) {
+        pool.state
+            .record_request_protocol(crate::k8s::RequestProtocol::H3);
+        pool.state.record_status(status);
+        recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+        send_simple_h3(send_stream, status, msg, pool.options.read_timeout)
+            .await;
+        return false;
+    }
+    send_continue_h3(send_stream, pool.options.read_timeout).await
 }
 
 async fn serve_stream(
@@ -579,11 +666,10 @@ async fn serve_stream(
     _active_guard: crate::k8s::InFlightGuard,
     _stream_guard: StreamCountGuard,
 ) {
-    let Ok(Ok((request, stream))) = tokio::time::timeout(
-        pool.options.read_timeout,
-        resolver.resolve_request(),
-    )
-    .await
+    let read_deadline = tokio::time::Instant::now() + pool.options.read_timeout;
+    let Ok(Ok((request, stream))) =
+        tokio::time::timeout_at(read_deadline, resolver.resolve_request())
+            .await
     else {
         return;
     };
@@ -625,15 +711,28 @@ async fn serve_stream(
             send_stream,
             recv_stream,
             body_mode,
+            read_deadline,
             &mut out,
         )
         .await;
         return;
     }
 
+    if converted.expect_continue
+        && !approve_buffered_continue_h3(
+            &pool,
+            &converted.headers,
+            &mut send_stream,
+            &mut recv_stream,
+        )
+        .await
+    {
+        return;
+    }
+
     let body = match read_buffered_h3_body(
         &mut recv_stream,
-        pool.options.read_timeout,
+        read_deadline,
         pool.options.max_body,
         converted.content_length,
     )
