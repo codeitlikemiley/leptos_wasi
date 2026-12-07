@@ -12,6 +12,7 @@
 //! and future `containerd-shim-wasm` shims can share the exact same runtime.
 
 mod assets;
+mod h2;
 mod imports;
 pub mod k8s;
 mod mailbox;
@@ -1000,33 +1001,47 @@ impl Pool {
             let streaming = host.streaming;
             drop(guest);
             if streaming {
+                writer.h2_reset(::h2::Reason::INTERNAL_ERROR);
                 return None;
             }
             return simple(writer, out, status, message).await;
         }
         self.finish_observation(request, effective_status, obs_start);
-        if !direct_reply {
-            if host.streaming {
-                // A `HEAD` head was sent without `transfer-encoding`.
-                if host.method != b"HEAD" {
-                    write_chunk(out, &host.response_body);
-                    out.extend_from_slice(b"0\r\n\r\n");
-                }
+        let h2_stream_tail =
+            if !direct_reply && host.streaming && writer.is_h2() {
+                Some(std::mem::take(&mut host.response_body))
             } else {
-                if !body_eof {
-                    host.response_headers
-                        .extend_from_slice(b"connection: close\r\n");
+                if !direct_reply {
+                    if host.streaming {
+                        // A `HEAD` head was sent without `transfer-encoding`.
+                        if host.method != b"HEAD" {
+                            write_chunk(out, &host.response_body);
+                            out.extend_from_slice(b"0\r\n\r\n");
+                        }
+                    } else {
+                        if !body_eof && !writer.is_h2() {
+                            host.response_headers
+                                .extend_from_slice(b"connection: close\r\n");
+                        }
+                        host.write_head(out, Framing::Length);
+                        out.extend_from_slice(&host.response_body);
+                    }
                 }
-                host.write_head(out, Framing::Length);
-                out.extend_from_slice(&host.response_body);
-            }
-        }
+                None
+            };
         guest.uses += 1;
         if guest.uses < self.options.max_reuse {
             guest.store.data_mut().table.clear();
             lane.idle.borrow_mut().push(guest);
         }
-        writer.write_all(out).await.ok()?;
+        if let Some(tail) = h2_stream_tail {
+            writer
+                .h2_send_chunk(&tail, h2::StreamEnd::Final)
+                .await
+                .ok()?;
+        } else {
+            writer.write_all(out).await.ok()?;
+        }
         if !body_eof {
             writer.shutdown(self.options.read_timeout).await;
             return None;
@@ -1486,8 +1501,12 @@ async fn tls_connection(
     let Ok(Ok(tls_stream)) = handshake else {
         return;
     };
-    let (reader, writer) = tokio::io::split(tls_stream);
-    connection(pool, reader, ConnWriter::Tls(writer)).await;
+    if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+        h2::serve_connection(pool, tls_stream).await;
+    } else {
+        let (reader, writer) = tokio::io::split(tls_stream);
+        connection(pool, reader, ConnWriter::Tls(writer)).await;
+    }
 }
 
 async fn accept_tls_loop(
@@ -2709,7 +2728,10 @@ mod tests {
         assert!(err.to_string().contains("--tls-key"), "got: {err}");
     }
 
-    fn tls_test_connector(cert_path: &Path) -> tokio_rustls::TlsConnector {
+    fn tls_test_connector(
+        cert_path: &Path,
+        alpn: &[&[u8]],
+    ) -> tokio_rustls::TlsConnector {
         use rustls_pki_types::CertificateDer;
         use rustls_pki_types::pem::PemObject;
 
@@ -2726,7 +2748,8 @@ mod tests {
                 .expect("protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-        client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        client_cfg.alpn_protocols =
+            alpn.iter().map(|proto| proto.to_vec()).collect();
         tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
     }
 
@@ -2797,7 +2820,7 @@ mod tests {
 
         // 3. Valid TLS connection: verify ALPN http/1.1, GET, keep-alive HEAD,
         //    fixed POST, and chunked POST on the same connection.
-        let connector = tls_test_connector(&cert.cert_path);
+        let connector = tls_test_connector(&cert.cert_path, &[b"http/1.1"]);
         let tcp = TcpStream::connect(addr).await.expect("tls tcp connect");
         let mut tls_stream = connector
             .connect(ServerName::try_from("localhost").expect("sni"), tcp)
@@ -2887,7 +2910,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let connector = tls_test_connector(&cert.cert_path);
+        let connector = tls_test_connector(&cert.cert_path, &[b"http/1.1"]);
         let tcp = TcpStream::connect(addr).await.expect("tls tcp connect");
         let mut tls_stream = connector
             .connect(ServerName::try_from("localhost").expect("sni"), tcp)
@@ -2978,7 +3001,8 @@ mod tests {
 
                 // Start a second HTTPS client while saturated; it must wait in
                 // the kernel listen backlog rather than being accepted & dropped.
-                let connector = tls_test_connector(&cert.cert_path);
+                let connector =
+                    tls_test_connector(&cert.cert_path, &[b"http/1.1"]);
                 let queued = tokio::spawn(async move {
                     let tcp =
                         TcpStream::connect(addr).await.expect("queued connect");
@@ -3018,5 +3042,295 @@ mod tests {
                     .expect("accept loop ok");
             })
             .await;
+    }
+
+    async fn read_h2_response(mut recv: ::h2::RecvStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(chunk) = recv.data().await {
+            let chunk = chunk.expect("h2 data chunk");
+            let len = chunk.len();
+            out.extend_from_slice(&chunk);
+            if len > 0 {
+                let _ = recv.flow_control().release_capacity(len);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn tls_h2_multiplexed_get_head_errors_and_graceful_drain() {
+        use rustls_pki_types::ServerName;
+
+        let cert = tls::tests::generate_ephemeral_cert("h2-mux");
+        let addr = reserve_loopback_port();
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            max_body: 64,
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Enabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let connector =
+            tls_test_connector(&cert.cert_path, &[b"h2", b"http/1.1"]);
+        let tcp = TcpStream::connect(addr).await.expect("h2 tcp connect");
+        let tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("h2 tls handshake");
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(b"h2".as_slice()),
+            "must negotiate h2 ALPN when client offers h2"
+        );
+
+        let (mut client, h2_conn) = ::h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 client handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        let get_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://localhost/")
+            .body(())
+            .expect("get req");
+        let head_req = http::Request::builder()
+            .method(http::Method::HEAD)
+            .uri("https://localhost/")
+            .body(())
+            .expect("head req");
+        let (get_resp, _) = client.send_request(get_req, true).expect("get");
+        let (head_resp, _) = client.send_request(head_req, true).expect("head");
+
+        let (get_reply, head_reply) = tokio::join!(get_resp, head_resp);
+        let get_reply = get_reply.expect("get response");
+        assert_eq!(get_reply.status(), http::StatusCode::OK);
+        assert!(!get_reply.headers().contains_key(http::header::CONNECTION));
+        assert!(
+            !get_reply
+                .headers()
+                .contains_key(http::header::TRANSFER_ENCODING)
+        );
+        let get_body = read_h2_response(get_reply.into_body()).await;
+        assert_eq!(get_body, b"Hello, World!");
+
+        let head_reply = head_reply.expect("head response");
+        assert_eq!(head_reply.status(), http::StatusCode::OK);
+        assert_eq!(
+            head_reply.headers().get(http::header::CONTENT_LENGTH),
+            Some(&http::HeaderValue::from_static("13"))
+        );
+        let head_body = read_h2_response(head_reply.into_body()).await;
+        assert_eq!(head_body, b"");
+
+        // Oversized content-length returns 413 cleanly over H2.
+        let big_req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/upload")
+            .header(http::header::CONTENT_LENGTH, "1024")
+            .body(())
+            .expect("big req");
+        let (big_resp, _big_send) =
+            client.send_request(big_req, false).expect("big");
+        let big_reply = big_resp.await.expect("413 response");
+        assert_eq!(big_reply.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Mismatched :authority and host returns 400 per RFC 9113.
+        let bad_host = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://localhost/")
+            .header(http::header::HOST, "other.example")
+            .body(())
+            .expect("bad host req");
+        let (bad_resp, _) = client.send_request(bad_host, true).expect("bad");
+        let bad_res = bad_resp.await.expect("400 response");
+        assert_eq!(bad_res.status(), http::StatusCode::BAD_REQUEST);
+
+        state.begin_drain();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean H2 drain exit");
+    }
+
+    #[tokio::test]
+    async fn tls_h2_multi_tenant_routes_via_authority() {
+        use rustls_pki_types::ServerName;
+
+        let dir = std::env::temp_dir()
+            .join(format!("lean-host-h2-tenant-{}", std::process::id()));
+        let alpha_dir = dir.join("alpha");
+        let beta_dir = dir.join("beta");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&alpha_dir).expect("alpha dir");
+        std::fs::create_dir_all(&beta_dir).expect("beta dir");
+        std::fs::write(alpha_dir.join("hello.txt"), b"from-alpha")
+            .expect("alpha file");
+        std::fs::write(beta_dir.join("hello.txt"), b"from-beta")
+            .expect("beta file");
+
+        let cert = tls::tests::generate_ephemeral_cert("h2-tenant");
+        let addr = reserve_loopback_port();
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: false,
+            tenants: vec![
+                TenantConfig {
+                    host: "alpha.example".into(),
+                    module: "static".into(),
+                    assets: vec![format!("/pkg={}", alpha_dir.display())],
+                    instances_per_thread: None,
+                    max_memory: None,
+                },
+                TenantConfig {
+                    host: "beta.example".into(),
+                    module: "static".into(),
+                    assets: vec![format!("/pkg={}", beta_dir.display())],
+                    instances_per_thread: None,
+                    max_memory: None,
+                },
+            ],
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Disabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let connector = tls_test_connector(&cert.cert_path, &[b"h2"]);
+        let tcp = TcpStream::connect(addr).await.expect("h2 tenant connect");
+        let tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("h2 tenant handshake");
+        let (mut client, h2_conn) = ::h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 client handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        for (authority, expected_status, expected_body) in [
+            (
+                "alpha.example",
+                http::StatusCode::OK,
+                b"from-alpha".as_slice(),
+            ),
+            (
+                "beta.example",
+                http::StatusCode::OK,
+                b"from-beta".as_slice(),
+            ),
+            (
+                "unknown.example",
+                http::StatusCode::NOT_FOUND,
+                b"unknown tenant".as_slice(),
+            ),
+        ] {
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(format!("https://{authority}/pkg/hello.txt"))
+                .body(())
+                .expect("tenant req");
+            let (resp, _) = client.send_request(req, true).expect("send");
+            let res = resp.await.expect("resp");
+            assert_eq!(res.status(), expected_status, "authority={authority}");
+            let body = read_h2_response(res.into_body()).await;
+            assert_eq!(body, expected_body, "authority={authority}");
+        }
+
+        state.begin_drain();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean tenant drain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls_h2_idle_expiry_closes_cleanly() {
+        use rustls_pki_types::ServerName;
+
+        let cert = tls::tests::generate_ephemeral_cert("h2-idle");
+        let addr = reserve_loopback_port();
+        let options = Options {
+            addr,
+            threads: 1,
+            static_mode: true,
+            idle_timeout: Some(Duration::from_millis(80)),
+            shutdown_timeout: Duration::from_secs(5),
+            tls_cert: Some(cert.cert_path.clone()),
+            tls_key: Some(cert.key_path.clone()),
+            ..Options::default()
+        };
+        let state = RuntimeState::new(1, k8s::MetricsMode::Disabled);
+        let server_state = Arc::clone(&state);
+        let handle =
+            std::thread::spawn(move || run_with_state(options, &server_state));
+        while !state.is_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let connector = tls_test_connector(&cert.cert_path, &[b"h2"]);
+        let tcp = TcpStream::connect(addr).await.expect("h2 idle connect");
+        let tls_stream = connector
+            .connect(ServerName::try_from("localhost").expect("sni"), tcp)
+            .await
+            .expect("h2 idle handshake");
+        let (mut client, h2_conn) = ::h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 client handshake");
+        let conn_task = tokio::spawn(h2_conn);
+
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://localhost/")
+            .body(())
+            .expect("req");
+        let (resp, _) = client.send_request(req, true).expect("send");
+        let res = resp.await.expect("resp");
+        assert_eq!(res.status(), http::StatusCode::OK);
+        assert_eq!(read_h2_response(res.into_body()).await, b"Hello, World!");
+
+        // Dropping client handle lets h2_conn observe server-initiated GOAWAY
+        // once the 80 ms idle timeout expires.
+        drop(client);
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .expect("H2 idle close should not hang")
+            .expect("h2 conn join");
+        assert!(
+            closed.is_ok(),
+            "expected clean H2 GOAWAY close, got {closed:?}"
+        );
+
+        state.begin_drain();
+        handle
+            .join()
+            .expect("server thread")
+            .expect("clean H2 idle drain");
     }
 }

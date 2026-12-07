@@ -92,16 +92,22 @@ See [`deploy/k8s/README.md`](../deploy/k8s/README.md) for the distroless OCI
   to `transfer-encoding: chunked` and the written part is sent before
   waiting. Streamed `HEAD` responses keep the connection open.
 
-## TLS
+## TLS & HTTP/2
 
 - TLS is opt-in and disabled by default: cleartext connections run directly on
   TCP with no TLS state, handshake future, or trait-object dispatch.
 - Setting both `--tls-cert` and `--tls-key` (or `LEAN_HOST_TLS_CERT` and
-  `LEAN_HOST_TLS_KEY`) switches `--addr` to exclusive HTTPS (HTTP/1.1 with
-  ALPN `http/1.1`, powered by `rustls` + `ring`). Half-configured flags,
-  unreadable/malformed PEM files, or mismatched key pairs fail fast at startup.
+  `LEAN_HOST_TLS_KEY`) switches `--addr` to exclusive HTTPS (ALPN `h2` with
+  automatic `http/1.1` fallback, powered by `rustls` + `ring` and `h2`).
+  Half-configured flags, unreadable/malformed PEM files, or mismatched key
+  pairs fail fast at startup.
+- HTTP/2 connections enforce per-connection stream concurrency (`128`), header
+  list size, flow-control windows (`1 MiB` stream / `2 MiB` connection),
+  request-body limits (`--max-body`), `:authority` → `Host` multi-tenant
+  routing, streaming SSR/SSE responses, and graceful `GOAWAY` drain.
 - TLS handshakes run inside per-connection tasks bounded by `--read-timeout-ms`
-  and respect graceful `SIGTERM` drain, so stalled clients cannot wedge accept
+  and a per-worker concurrency limit (queuing bursts in the kernel backlog) and
+  respect graceful `SIGTERM` drain, so stalled clients cannot wedge accept
   loops.
 - `--admin-addr` always remains cleartext HTTP/1.1 so kubelet probes and
   Prometheus scrapes require no TLS configuration.
@@ -205,6 +211,7 @@ The host answers a few imports the Rust standard library and Leptos call:
 ## Limits
 
 - Only modules built with this adapter. Unknown imports trap when called.
-- No TLS or HTTP/2 on the server side; put it behind a proxy.
+- Cleartext mode speaks HTTP/1.1 only (h2c is not supported); HTTP/2 is
+  enabled automatically when TLS is configured via `--tls-cert` / `--tls-key`.
 - The core module is not portable: it runs only on this host. Keep the
   component for `wasmtime serve`, Spin or other hosts.
