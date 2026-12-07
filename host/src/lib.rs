@@ -77,6 +77,8 @@ pub struct Options {
     /// Optional Kubernetes admin address serving `/healthz`, `/readyz`,
     /// and Prometheus `/metrics`.
     pub admin_addr: Option<SocketAddr>,
+    /// Optional per-request access log format (default: [`k8s::LogFormat::Off`]).
+    pub log_format: k8s::LogFormat,
     /// Number of `SO_REUSEPORT` worker threads (or cgroup-aware `auto`).
     pub threads: usize,
     /// Max concurrent Wasm instances per worker thread.
@@ -124,6 +126,7 @@ impl Default for Options {
                 .parse()
                 .expect("hardcoded default SocketAddr is valid"),
             admin_addr: None,
+            log_format: k8s::LogFormat::Off,
             threads: 4,
             instances_per_thread: 64,
             max_reuse: 20_000,
@@ -213,6 +216,12 @@ impl Options {
             self.admin_addr =
                 Some(val.parse().context("LEAN_HOST_ADMIN_ADDR")?);
         }
+        if let Some(val) = get("LEAN_HOST_LOG_FORMAT")
+            && !val.is_empty()
+        {
+            self.log_format =
+                parse_log_format(&val).context("LEAN_HOST_LOG_FORMAT")?;
+        }
         if let Some(val) = get("LEAN_HOST_THREADS") {
             self.threads = parse_threads(&val).context("LEAN_HOST_THREADS")?;
         }
@@ -282,6 +291,9 @@ impl Options {
             match arg.as_str() {
                 "--addr" => self.addr = value()?.parse()?,
                 "--admin-addr" => self.admin_addr = Some(value()?.parse()?),
+                "--log-format" => {
+                    self.log_format = parse_log_format(&value()?)?;
+                }
                 "--threads" => self.threads = parse_threads(&value()?)?,
                 "--instances-per-thread" => {
                     self.instances_per_thread = value()?.parse()?;
@@ -369,6 +381,16 @@ impl Options {
     }
 }
 
+fn parse_log_format(raw: &str) -> Result<k8s::LogFormat> {
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return Ok(k8s::LogFormat::Off);
+    }
+    if raw.eq_ignore_ascii_case("json") {
+        return Ok(k8s::LogFormat::Json);
+    }
+    bail!("unsupported log format {raw:?}; expected \"off\" or \"json\"")
+}
+
 fn parse_threads(raw: &str) -> Result<usize> {
     if raw.eq_ignore_ascii_case("auto") {
         return Ok(k8s::detect_threads());
@@ -405,6 +427,7 @@ struct Pool {
     slots: Semaphore,
     stream_slots: Semaphore,
     state: Arc<RuntimeState>,
+    access_logger: Option<k8s::AccessLogger>,
 }
 
 struct StreamContext {
@@ -503,6 +526,31 @@ impl Pool {
         self.serve_with_body(request, None, writer, out).await
     }
 
+    fn finish_observation(
+        &self,
+        request: &Request<'_>,
+        status: u16,
+        obs_start: Option<std::time::Instant>,
+    ) {
+        let Some(started) = obs_start else {
+            return;
+        };
+        let elapsed = started.elapsed();
+        self.state.record_status(status);
+        self.state.record_duration(elapsed);
+        if let Some(logger) = &self.access_logger {
+            let traceparent = k8s::extract_traceparent(request.headers);
+            let line = k8s::format_json_access_log(
+                request.method,
+                request.target,
+                status,
+                elapsed,
+                traceparent,
+            );
+            logger.try_log(line);
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one request's lifecycle: checkout, call, timeout, recycle"
@@ -514,6 +562,9 @@ impl Pool {
         mut writer: OwnedWriteHalf,
         out: &mut Vec<u8>,
     ) -> Option<OwnedWriteHalf> {
+        let obs_start = (self.state.tracks_metrics()
+            || self.options.log_format != k8s::LogFormat::Off)
+            .then(std::time::Instant::now);
         self.state.record_request();
         out.clear();
         if !self.assets.is_empty()
@@ -524,6 +575,8 @@ impl Pool {
                 out,
             )
         {
+            let status = parse_reply_status(out).unwrap_or(200);
+            self.finish_observation(request, status, obs_start);
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         }
@@ -532,6 +585,7 @@ impl Pool {
             out.extend_from_slice(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!",
             );
+            self.finish_observation(request, 200, obs_start);
             writer.write_all(out).await.ok()?;
             return stream.is_none().then_some(writer);
         };
@@ -543,7 +597,7 @@ impl Pool {
                 Ok(guest) => guest,
                 Err(error) => {
                     eprintln!("instantiation failed: {error:?}");
-                    self.state.record_5xx();
+                    self.finish_observation(request, 503, obs_start);
                     let next =
                         simple(writer, out, 503, "instance unavailable").await;
                     return stream.is_none().then_some(next).flatten();
@@ -736,11 +790,12 @@ impl Pool {
                     lane.idle.borrow_mut().push(guest);
                 }
             }
+            self.finish_observation(request, status, obs_start);
             let _ = simple(writer, out, status, imports::reason(status)).await;
             return None;
         }
         if let Some((status, message)) = failure {
-            self.state.record_5xx();
+            self.finish_observation(request, status, obs_start);
             // The instance may be mid-call or corrupt: never reuse it.
             let streaming = host.streaming;
             drop(guest);
@@ -749,10 +804,8 @@ impl Pool {
             }
             return simple(writer, out, status, message).await;
         }
+        self.finish_observation(request, effective_status, obs_start);
         if !direct_reply {
-            if host.status >= 500 {
-                self.state.record_5xx();
-            }
             if host.streaming {
                 // A `HEAD` head was sent without `transfer-encoding`.
                 if host.method != b"HEAD" {
@@ -1089,6 +1142,7 @@ async fn serve_streaming_request(
         let _ = simple(writer, out, 503, "streaming capacity reached").await;
         return None;
     };
+    let _upload_guard = pool.state.track_streaming_upload();
     if req.expect_continue
         && writer
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -1319,6 +1373,7 @@ fn worker(
     assets: Assets,
     state: Arc<RuntimeState>,
     bound_workers: Arc<AtomicUsize>,
+    access_logger: Option<k8s::AccessLogger>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1352,6 +1407,7 @@ fn worker(
             assets,
             client,
             state: Arc::clone(&state),
+            access_logger,
         });
         loop {
             tokio::select! {
@@ -1580,6 +1636,10 @@ pub fn run_with_state(
 /// # Panics
 ///
 /// Panics if a worker thread panics unexpectedly.
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level startup, worker pool, and shutdown orchestration"
+)]
 pub fn run_with_source(
     options: Options,
     source: Option<&ModuleSource>,
@@ -1637,32 +1697,44 @@ pub fn run_with_source(
     }
     let bound_workers = Arc::new(AtomicUsize::new(0));
     let supervisor = spawn_supervisor(admin_listener, Arc::clone(state));
+    let access_logger = (options.log_format == k8s::LogFormat::Json)
+        .then(|| k8s::AccessLogger::spawn_stderr(Arc::clone(state)));
 
     let options = Arc::new(options);
-    let workers: Vec<_> = (0..options.threads)
-        .map(|_| {
-            let (lanes, options, assets, state, bound_workers) = (
-                lanes.clone(),
-                (*options).clone(),
-                assets.clone(),
-                Arc::clone(state),
-                Arc::clone(&bound_workers),
-            );
-            std::thread::spawn(move || {
-                let result = worker(
+    let workers: Vec<_> =
+        (0..options.threads)
+            .map(|_| {
+                let (
                     lanes,
                     options,
                     assets,
-                    Arc::clone(&state),
+                    state,
                     bound_workers,
+                    access_logger,
+                ) = (
+                    lanes.clone(),
+                    (*options).clone(),
+                    assets.clone(),
+                    Arc::clone(state),
+                    Arc::clone(&bound_workers),
+                    access_logger.clone(),
                 );
-                if result.is_err() {
-                    state.begin_drain();
-                }
-                result
+                std::thread::spawn(move || {
+                    let result = worker(
+                        lanes,
+                        options,
+                        assets,
+                        Arc::clone(&state),
+                        bound_workers,
+                        access_logger,
+                    );
+                    if result.is_err() {
+                        state.begin_drain();
+                    }
+                    result
+                })
             })
-        })
-        .collect();
+            .collect();
     let mut first_err = None;
     for worker in workers {
         if let Err(err) = worker.join().expect("worker thread")
@@ -1842,6 +1914,7 @@ mod tests {
         let envs = vec![
             "LEAN_HOST_ADDR=0.0.0.0:8080".to_owned(),
             "LEAN_HOST_ADMIN_ADDR=0.0.0.0:9090".to_owned(),
+            "LEAN_HOST_LOG_FORMAT=json".to_owned(),
             "LEAN_HOST_THREADS=2".to_owned(),
             "LEAN_HOST_ASSETS=/pkg=/site/pkg".to_owned(),
         ];
@@ -1852,6 +1925,7 @@ mod tests {
         .expect("env + args should parse");
         assert_eq!(options.addr.port(), 8080);
         assert_eq!(options.admin_addr.map(|a| a.port()), Some(9090));
+        assert_eq!(options.log_format, k8s::LogFormat::Json);
         assert_eq!(options.threads, 3, "CLI args should override env");
         assert_eq!(options.assets, vec!["/pkg=/site/pkg"]);
         assert_eq!(options.module.as_deref(), Some("/core.wasm"));

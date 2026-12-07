@@ -17,6 +17,27 @@ const MAX_ADMIN_CONNECTIONS: usize = 64;
 const MAX_ADMIN_CONNECTIONS_PER_IP: usize = 8;
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+const HISTOGRAM_BOUNDS_US: [u64; 12] = [
+    500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000,
+    500_000, 1_000_000, 5_000_000,
+];
+const HISTOGRAM_LABELS: [&str; 12] = [
+    "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1",
+    "0.25", "0.5", "1", "5",
+];
+
+/// Format for optional per-request access logs written to `stderr`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogFormat {
+    /// Disable access logging (zero overhead on the request path).
+    #[default]
+    Off,
+    /// Emit one structured JSON line per completed request (including
+    /// `traceparent` when present on the request).
+    Json,
+}
+
 /// Whether Prometheus counters (`requests_total`, `responses_5xx_total`) are
 /// tracked per request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +56,14 @@ pub struct RuntimeState {
     draining: AtomicBool,
     finished: AtomicBool,
     in_flight: AtomicUsize,
+    streaming_uploads_active: AtomicUsize,
     requests_total: AtomicU64,
+    responses_4xx: AtomicU64,
     responses_5xx: AtomicU64,
+    access_logs_dropped: AtomicU64,
+    duration_buckets: [AtomicU64; 13],
+    duration_sum_us: AtomicU64,
+    duration_count: AtomicU64,
     worker_threads: usize,
     track_metrics: bool,
     shutdown: Notify,
@@ -52,14 +79,25 @@ impl RuntimeState {
             draining: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
+            streaming_uploads_active: AtomicUsize::new(0),
             requests_total: AtomicU64::new(0),
+            responses_4xx: AtomicU64::new(0),
             responses_5xx: AtomicU64::new(0),
+            access_logs_dropped: AtomicU64::new(0),
+            duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_sum_us: AtomicU64::new(0),
+            duration_count: AtomicU64::new(0),
             worker_threads,
             track_metrics: metrics == MetricsMode::Enabled,
             shutdown: Notify::new(),
             drained: Notify::new(),
             finished_notify: Notify::new(),
         })
+    }
+
+    /// Returns whether per-request Prometheus metrics are enabled.
+    pub(crate) fn tracks_metrics(&self) -> bool {
+        self.track_metrics
     }
 
     /// Marks the server ready to receive Kubernetes traffic (`/readyz` = 200).
@@ -145,10 +183,40 @@ impl RuntimeState {
         }
     }
 
+    /// Tracks one active streaming upload; decrements on drop.
+    pub(crate) fn track_streaming_upload(
+        self: &Arc<Self>,
+    ) -> Option<StreamingUploadGuard> {
+        if !self.track_metrics {
+            return None;
+        }
+        self.streaming_uploads_active
+            .fetch_add(1, Ordering::Relaxed);
+        Some(StreamingUploadGuard {
+            state: Arc::clone(self),
+        })
+    }
+
     /// Records one dispatched HTTP request when Prometheus metrics are enabled.
     pub(crate) fn record_request(&self) {
         if self.track_metrics {
             self.requests_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a 4xx or 5xx response status when Prometheus metrics are enabled.
+    pub(crate) fn record_status(&self, status: u16) {
+        if !self.track_metrics {
+            return;
+        }
+        match status {
+            400..=499 => {
+                self.responses_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.responses_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 
@@ -159,14 +227,38 @@ impl RuntimeState {
         }
     }
 
+    /// Records one completed request duration into the lock-free histogram.
+    pub(crate) fn record_duration(&self, elapsed: Duration) {
+        if !self.track_metrics {
+            return;
+        }
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let idx = HISTOGRAM_BOUNDS_US
+            .iter()
+            .position(|&bound| us <= bound)
+            .unwrap_or(HISTOGRAM_BOUNDS_US.len());
+        self.duration_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a dropped access-log line (when the bounded log queue is full).
+    pub(crate) fn record_access_log_dropped(&self) {
+        self.access_logs_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Formats metrics in Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
         let ready = u8::from(self.is_ready());
         let draining = u8::from(self.is_draining());
         let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let streaming_uploads =
+            self.streaming_uploads_active.load(Ordering::Relaxed);
         let requests = self.requests_total.load(Ordering::Relaxed);
+        let errors_4xx = self.responses_4xx.load(Ordering::Relaxed);
         let errors_5xx = self.responses_5xx.load(Ordering::Relaxed);
-        let mut out = String::with_capacity(512);
+        let logs_dropped = self.access_logs_dropped.load(Ordering::Relaxed);
+        let mut out = String::with_capacity(1536);
         let _ = writeln!(
             out,
             "# HELP lean_host_ready Whether the host is ready to serve traffic (1 = ready, 0 = not ready).\n\
@@ -178,18 +270,170 @@ impl RuntimeState {
              # HELP lean_host_in_flight_requests Number of HTTP requests currently in flight.\n\
              # TYPE lean_host_in_flight_requests gauge\n\
              lean_host_in_flight_requests {in_flight}\n\
+             # HELP lean_host_streaming_uploads_active Number of chunked or large streaming request uploads currently active.\n\
+             # TYPE lean_host_streaming_uploads_active gauge\n\
+             lean_host_streaming_uploads_active {streaming_uploads}\n\
              # HELP lean_host_requests_total Total HTTP requests handled since startup.\n\
              # TYPE lean_host_requests_total counter\n\
              lean_host_requests_total {requests}\n\
+             # HELP lean_host_responses_4xx_total Total 4xx responses returned by the host.\n\
+             # TYPE lean_host_responses_4xx_total counter\n\
+             lean_host_responses_4xx_total {errors_4xx}\n\
              # HELP lean_host_responses_5xx_total Total 5xx responses returned by the host.\n\
              # TYPE lean_host_responses_5xx_total counter\n\
              lean_host_responses_5xx_total {errors_5xx}\n\
+             # HELP lean_host_access_logs_dropped_total Total access log lines dropped due to a full log queue.\n\
+             # TYPE lean_host_access_logs_dropped_total counter\n\
+             lean_host_access_logs_dropped_total {logs_dropped}\n\
              # HELP lean_host_worker_threads Number of SO_REUSEPORT worker threads.\n\
              # TYPE lean_host_worker_threads gauge\n\
-             lean_host_worker_threads {}",
+             lean_host_worker_threads {}\n\
+             # HELP lean_host_request_duration_seconds HTTP request duration in seconds.\n\
+             # TYPE lean_host_request_duration_seconds histogram",
             self.worker_threads
         );
+        let mut cumulative = 0u64;
+        for (idx, label) in HISTOGRAM_LABELS.iter().enumerate() {
+            cumulative += self.duration_buckets[idx].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "lean_host_request_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}"
+            );
+        }
+        cumulative += self.duration_buckets[HISTOGRAM_LABELS.len()]
+            .load(Ordering::Relaxed);
+        let count = self.duration_count.load(Ordering::Relaxed).max(cumulative);
+        let sum_us = self.duration_sum_us.load(Ordering::Relaxed);
+        let whole_s = sum_us / 1_000_000;
+        let frac_us = sum_us % 1_000_000;
+        let _ = writeln!(
+            out,
+            "lean_host_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}\n\
+             lean_host_request_duration_seconds_sum {whole_s}.{frac_us:06}\n\
+             lean_host_request_duration_seconds_count {count}"
+        );
         out
+    }
+}
+
+pub(crate) struct StreamingUploadGuard {
+    state: Arc<RuntimeState>,
+}
+
+impl Drop for StreamingUploadGuard {
+    fn drop(&mut self) {
+        self.state
+            .streaming_uploads_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+const ACCESS_LOG_QUEUE_CAPACITY: usize = 4096;
+
+/// Non-blocking bounded-queue JSON access logger that writes lines to
+/// `stderr` on a dedicated background thread and ignores write errors so HTTP
+/// workers never block or abort on a slow/full `stderr` pipe.
+#[derive(Clone, Debug)]
+pub(crate) struct AccessLogger {
+    tx: std::sync::mpsc::SyncSender<String>,
+    state: Arc<RuntimeState>,
+}
+
+impl AccessLogger {
+    /// Spawns a background writer thread draining up to
+    /// [`ACCESS_LOG_QUEUE_CAPACITY`] queued log lines to `stderr`.
+    pub(crate) fn spawn_stderr(state: Arc<RuntimeState>) -> Self {
+        Self::spawn_with_writer(state, ACCESS_LOG_QUEUE_CAPACITY, || {
+            std::io::stderr()
+        })
+    }
+
+    fn spawn_with_writer<W, F>(
+        state: Arc<RuntimeState>,
+        capacity: usize,
+        make_writer: F,
+    ) -> Self
+    where
+        W: std::io::Write + Send + 'static,
+        F: FnOnce() -> W + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(capacity);
+        let _ = std::thread::Builder::new()
+            .name("lean-access-log".into())
+            .spawn(move || {
+                let mut writer = make_writer();
+                for line in rx {
+                    let _ =
+                        std::io::Write::write_all(&mut writer, line.as_bytes());
+                    let _ = std::io::Write::write_all(&mut writer, b"\n");
+                }
+            });
+        Self { tx, state }
+    }
+
+    /// Enqueues `line` without blocking; drops and counts the line if the
+    /// bounded queue is full or the background thread has exited.
+    pub(crate) fn try_log(&self, line: String) {
+        if self.tx.try_send(line).is_err() {
+            self.state.record_access_log_dropped();
+        }
+    }
+}
+
+/// Extracts the W3C `traceparent` header value from raw HTTP/1.1 headers.
+pub(crate) fn extract_traceparent(headers: &[u8]) -> Option<&str> {
+    headers.split(|b| *b == b'\n').find_map(|line| {
+        let line = std::str::from_utf8(line).ok()?;
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case("traceparent")
+            .then(|| value.trim())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// Formats one structured JSON access-log line (no trailing newline).
+pub(crate) fn format_json_access_log(
+    method: &[u8],
+    target: &[u8],
+    status: u16,
+    elapsed: Duration,
+    traceparent: Option<&str>,
+) -> String {
+    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let whole_ms = us / 1_000;
+    let frac_ms = us % 1_000;
+    let mut out = String::with_capacity(160);
+    out.push_str("{\"method\":\"");
+    push_json_escaped(&mut out, &String::from_utf8_lossy(method));
+    out.push_str("\",\"target\":\"");
+    push_json_escaped(&mut out, &String::from_utf8_lossy(target));
+    let _ = write!(
+        out,
+        "\",\"status\":{status},\"duration_ms\":{whole_ms}.{frac_ms:03}"
+    );
+    if let Some(tp) = traceparent {
+        out.push_str(",\"traceparent\":\"");
+        push_json_escaped(&mut out, tp);
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+fn push_json_escaped(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
     }
 }
 
@@ -611,8 +855,12 @@ mod tests {
         assert!(state.is_ready(), "ready after set_ready");
 
         let guard = state.track_in_flight();
+        let upload_guard = state.track_streaming_upload();
         state.record_request();
+        state.record_status(404);
         state.record_5xx();
+        state.record_duration(Duration::from_micros(750));
+        state.record_duration(Duration::from_millis(12));
         let text = state.render_prometheus();
         assert!(
             text.contains("lean_host_ready 1"),
@@ -623,23 +871,128 @@ mod tests {
             "missing in_flight gauge: {text}"
         );
         assert!(
+            text.contains("lean_host_streaming_uploads_active 1"),
+            "missing streaming_uploads_active gauge: {text}"
+        );
+        assert!(
             text.contains("lean_host_requests_total 1"),
             "missing requests_total counter: {text}"
+        );
+        assert!(
+            text.contains("lean_host_responses_4xx_total 1"),
+            "missing 4xx counter: {text}"
         );
         assert!(
             text.contains("lean_host_responses_5xx_total 1"),
             "missing 5xx counter: {text}"
         );
+        assert!(
+            text.contains(
+                "lean_host_request_duration_seconds_bucket{le=\"0.001\"} 1"
+            ),
+            "missing 1ms bucket: {text}"
+        );
+        assert!(
+            text.contains(
+                "lean_host_request_duration_seconds_bucket{le=\"0.025\"} 2"
+            ),
+            "missing 25ms cumulative bucket: {text}"
+        );
+        assert!(
+            text.contains("lean_host_request_duration_seconds_count 2"),
+            "missing histogram count: {text}"
+        );
+        assert!(
+            text.contains("lean_host_request_duration_seconds_sum 0.012750"),
+            "missing histogram sum: {text}"
+        );
 
         state.begin_drain();
         assert!(!state.is_ready(), "not ready once draining");
         assert!(state.is_draining(), "draining flag set");
+        drop(upload_guard);
         drop(guard);
+        let after = state.render_prometheus();
         assert!(
-            state
-                .render_prometheus()
-                .contains("lean_host_in_flight_requests 0"),
+            after.contains("lean_host_in_flight_requests 0"),
             "in_flight should return to 0 after guard drop"
+        );
+        assert!(
+            after.contains("lean_host_streaming_uploads_active 0"),
+            "streaming_uploads_active should return to 0 after guard drop"
+        );
+    }
+
+    #[test]
+    fn json_access_log_escapes_and_includes_traceparent() {
+        let headers = b"Host: example.com\r\nTraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n";
+        let tp = extract_traceparent(headers);
+        assert_eq!(
+            tp,
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        );
+        let line = format_json_access_log(
+            b"POST",
+            b"/api/upload?q=\"a\\b\"",
+            201,
+            Duration::from_micros(1_250),
+            tp,
+        );
+        assert_eq!(
+            line,
+            "{\"method\":\"POST\",\"target\":\"/api/upload?q=\\\"a\\\\b\\\"\",\"status\":201,\"duration_ms\":1.250,\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"}"
+        );
+        let no_tp = format_json_access_log(
+            b"GET",
+            b"/",
+            200,
+            Duration::from_micros(500),
+            None,
+        );
+        assert!(!no_tp.contains("traceparent"), "{no_tp}");
+    }
+
+    #[test]
+    fn access_logger_drops_when_full_and_survives_write_errors() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "disk full / broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Write errors on the background thread must never panic or abort.
+        let state = RuntimeState::new(1, MetricsMode::Enabled);
+        let logger =
+            AccessLogger::spawn_with_writer(Arc::clone(&state), 8, || {
+                FailingWriter
+            });
+        for i in 0..4 {
+            logger.try_log(format!("{{\"i\":{i}}}"));
+        }
+        drop(logger);
+
+        // Full bounded queue drops cleanly without blocking and increments the metric.
+        let state2 = RuntimeState::new(1, MetricsMode::Enabled);
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let full_logger = AccessLogger {
+            tx,
+            state: Arc::clone(&state2),
+        };
+        full_logger.try_log("{\"a\":1}".into());
+        full_logger.try_log("{\"a\":2}".into());
+        assert!(
+            state2
+                .render_prometheus()
+                .contains("lean_host_access_logs_dropped_total 1"),
+            "expected 1 dropped log line: {}",
+            state2.render_prometheus()
         );
     }
 
