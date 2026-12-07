@@ -6,18 +6,18 @@
 //! `http/1.1`, running HTTP/2 via [`ConnWriter::H2`] or falling back to the
 //! HTTP/1.1 connection loop over [`ConnWriter::Tls`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use rustls::ServerConfig;
+use rustls::client::verify_server_name;
 use rustls::crypto::CryptoProvider;
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -137,32 +137,75 @@ pub(crate) struct CertSource {
     pub(crate) key_path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
+struct RawCertPair {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
+struct RawSnapshot {
+    default: Option<RawCertPair>,
+    sni: Vec<(String, RawCertPair)>,
+    fingerprint: Vec<[u8; 32]>,
 }
 
-fn load_certified_key(
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn read_raw_pair(source: &CertSource) -> Result<RawCertPair> {
+    let cert_pem = std::fs::read(&source.cert_path).with_context(|| {
+        format!(
+            "failed to open TLS certificate {}",
+            source.cert_path.display()
+        )
+    })?;
+    let key_pem = std::fs::read(&source.key_path).with_context(|| {
+        format!(
+            "failed to load TLS private key {}",
+            source.key_path.display()
+        )
+    })?;
+    Ok(RawCertPair { cert_pem, key_pem })
+}
+
+fn verify_leaf_matches_host(
+    leaf: &CertificateDer<'_>,
+    host: &str,
+    cert_path: &Path,
+) -> Result<()> {
+    let server_name =
+        ServerName::try_from(host.to_owned()).with_context(|| {
+            format!(
+                "invalid TLS SNI hostname {host:?} for {}",
+                cert_path.display()
+            )
+        })?;
+    let parsed = ParsedCertificate::try_from(leaf).with_context(|| {
+        format!(
+            "failed to parse leaf TLS certificate {} for tenant {host:?}",
+            cert_path.display()
+        )
+    })?;
+    verify_server_name(&parsed, &server_name).with_context(|| {
+        format!(
+            "TLS certificate {} is not valid for tenant hostname {host:?}",
+            cert_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn load_certified_key_from_pem(
+    raw: &RawCertPair,
     source: &CertSource,
+    expected_host: Option<&str>,
     provider: &CryptoProvider,
 ) -> Result<Arc<CertifiedKey>> {
     let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(&source.cert_path)
-            .with_context(|| {
-                format!(
-                    "failed to open TLS certificate {}",
-                    source.cert_path.display()
-                )
-            })?
+        CertificateDer::pem_slice_iter(&raw.cert_pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .with_context(|| {
                 format!(
@@ -177,8 +220,12 @@ fn load_certified_key(
         );
     }
 
+    if let Some(host) = expected_host {
+        verify_leaf_matches_host(&certs[0], host, &source.cert_path)?;
+    }
+
     let key =
-        PrivateKeyDer::from_pem_file(&source.key_path).with_context(|| {
+        PrivateKeyDer::from_pem_slice(&raw.key_pem).with_context(|| {
             format!(
                 "failed to load TLS private key {}",
                 source.key_path.display()
@@ -205,7 +252,7 @@ fn load_certified_key(
 struct CertStore {
     default: Option<Arc<CertifiedKey>>,
     sni: HashMap<String, Arc<CertifiedKey>>,
-    fingerprint: Vec<Option<FileStamp>>,
+    fingerprint: Vec<[u8; 32]>,
 }
 
 /// Dynamic TLS certificate resolver supporting per-tenant SNI selection and
@@ -224,8 +271,14 @@ impl DynamicCertResolver {
         default_source: Option<CertSource>,
         sni_sources: Vec<(String, CertSource)>,
     ) -> Result<Self> {
-        let initial =
-            Self::load_store(&provider, default_source.as_ref(), &sni_sources)?;
+        let snapshot =
+            Self::read_snapshot(default_source.as_ref(), &sni_sources)?;
+        let initial = Self::parse_snapshot(
+            &provider,
+            default_source.as_ref(),
+            &sni_sources,
+            &snapshot,
+        )?;
         Ok(Self {
             provider,
             default_source,
@@ -234,42 +287,62 @@ impl DynamicCertResolver {
         })
     }
 
-    fn collect_fingerprint(
+    fn read_snapshot(
         default_source: Option<&CertSource>,
         sni_sources: &[(String, CertSource)],
-    ) -> Vec<Option<FileStamp>> {
-        let mut out = Vec::with_capacity((1 + sni_sources.len()) * 2);
-        if let Some(src) = default_source {
-            out.push(file_stamp(&src.cert_path));
-            out.push(file_stamp(&src.key_path));
+    ) -> Result<RawSnapshot> {
+        let mut fingerprint = Vec::with_capacity((1 + sni_sources.len()) * 2);
+        let default = match default_source {
+            Some(src) => {
+                let raw = read_raw_pair(src)?;
+                fingerprint.push(sha256_bytes(&raw.cert_pem));
+                fingerprint.push(sha256_bytes(&raw.key_pem));
+                Some(raw)
+            }
+            None => None,
+        };
+        let mut sni = Vec::with_capacity(sni_sources.len());
+        for (host, src) in sni_sources {
+            let raw = read_raw_pair(src)?;
+            fingerprint.push(sha256_bytes(&raw.cert_pem));
+            fingerprint.push(sha256_bytes(&raw.key_pem));
+            sni.push((host.clone(), raw));
         }
-        for (_, src) in sni_sources {
-            out.push(file_stamp(&src.cert_path));
-            out.push(file_stamp(&src.key_path));
-        }
-        out
+        Ok(RawSnapshot {
+            default,
+            sni,
+            fingerprint,
+        })
     }
 
-    fn load_store(
+    fn parse_snapshot(
         provider: &CryptoProvider,
         default_source: Option<&CertSource>,
         sni_sources: &[(String, CertSource)],
+        snapshot: &RawSnapshot,
     ) -> Result<CertStore> {
-        let fingerprint =
-            Self::collect_fingerprint(default_source, sni_sources);
-        let default = match default_source {
-            Some(src) => Some(load_certified_key(src, provider)?),
-            None => None,
+        let default = match (default_source, snapshot.default.as_ref()) {
+            (Some(src), Some(raw)) => {
+                Some(load_certified_key_from_pem(raw, src, None, provider)?)
+            }
+            _ => None,
         };
         let mut sni = HashMap::with_capacity(sni_sources.len());
-        for (host, src) in sni_sources {
-            let ck = load_certified_key(src, provider)?;
+        for ((host, src), (_, raw)) in
+            sni_sources.iter().zip(snapshot.sni.iter())
+        {
+            let ck = load_certified_key_from_pem(
+                raw,
+                src,
+                Some(host.as_str()),
+                provider,
+            )?;
             sni.insert(host.clone(), ck);
         }
         Ok(CertStore {
             default,
             sni,
-            fingerprint,
+            fingerprint: snapshot.fingerprint.clone(),
         })
     }
 
@@ -278,10 +351,15 @@ impl DynamicCertResolver {
     /// If any file fails to read, parse, or validate, the previous known-good
     /// certificates remain active and an error is returned.
     pub(crate) fn reload(&self) -> Result<()> {
-        let next = Self::load_store(
+        let snapshot = Self::read_snapshot(
+            self.default_source.as_ref(),
+            &self.sni_sources,
+        )?;
+        let next = Self::parse_snapshot(
             &self.provider,
             self.default_source.as_ref(),
             &self.sni_sources,
+            &snapshot,
         )?;
         let mut guard = self
             .store
@@ -291,21 +369,38 @@ impl DynamicCertResolver {
         Ok(())
     }
 
-    /// Checks file metadata fingerprints and reloads only when at least one
-    /// certificate or key file changed on disk.
+    /// Reads configured PEM files, compares SHA-256 content fingerprints, and
+    /// atomically reloads from those exact bytes only when at least one file's
+    /// contents changed (including timestamp-preserving rotations).
     pub(crate) fn reload_if_changed(&self) -> Option<Result<()>> {
-        let current = Self::collect_fingerprint(
+        let snapshot = match Self::read_snapshot(
             self.default_source.as_ref(),
             &self.sni_sources,
-        );
+        ) {
+            Ok(snap) => snap,
+            Err(err) => return Some(Err(err)),
+        };
         let unchanged = self
             .store
             .read()
-            .is_ok_and(|guard| guard.fingerprint == current);
+            .is_ok_and(|guard| guard.fingerprint == snapshot.fingerprint);
         if unchanged {
             return None;
         }
-        Some(self.reload())
+        let next = match Self::parse_snapshot(
+            &self.provider,
+            self.default_source.as_ref(),
+            &self.sni_sources,
+            &snapshot,
+        ) {
+            Ok(store) => store,
+            Err(err) => return Some(Err(err)),
+        };
+        let Ok(mut guard) = self.store.write() else {
+            return Some(Err(anyhow::anyhow!("TLS cert store lock poisoned")));
+        };
+        *guard = next;
+        Some(Ok(()))
     }
 
     #[cfg(test)]
@@ -380,18 +475,24 @@ pub(crate) fn from_config(
     if default_source.is_none() && tenant_certs.is_empty() {
         return Ok(None);
     }
-    let sni_sources: Vec<(String, CertSource)> = tenant_certs
-        .iter()
-        .map(|(host, c, k)| {
-            (
-                host.to_ascii_lowercase(),
-                CertSource {
-                    cert_path: c.clone(),
-                    key_path: k.clone(),
-                },
-            )
-        })
-        .collect();
+    let mut seen_hosts = HashSet::with_capacity(tenant_certs.len());
+    let mut sni_sources = Vec::with_capacity(tenant_certs.len());
+    for (host, c, k) in tenant_certs {
+        let canonical = host.trim_end_matches('.').to_ascii_lowercase();
+        if canonical.is_empty() {
+            bail!("tenant TLS hostname must not be empty");
+        }
+        if !seen_hosts.insert(canonical.clone()) {
+            bail!("duplicate tenant TLS hostname {canonical:?}");
+        }
+        sni_sources.push((
+            canonical,
+            CertSource {
+                cert_path: c.clone(),
+                key_path: k.clone(),
+            },
+        ));
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let resolver = Arc::new(DynamicCertResolver::new(
         Arc::clone(&provider),
@@ -452,6 +553,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn generate_ephemeral_cert(label: &str) -> EphemeralCert {
+        generate_ephemeral_cert_for_host(label, "localhost")
+    }
+
+    pub(crate) fn generate_ephemeral_cert_for_host(
+        label: &str,
+        dns_name: &str,
+    ) -> EphemeralCert {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "lean-host-tls-test-{label}-{}-{id}",
@@ -460,6 +568,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("create temp cert dir");
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
+        let subj = format!("/CN={dns_name}");
+        let san = format!("subjectAltName=DNS:{dns_name},IP:127.0.0.1");
         let status = Command::new("openssl")
             .args([
                 "req",
@@ -478,7 +588,7 @@ pub(crate) mod tests {
                 "-days",
                 "1",
                 "-subj",
-                "/CN=localhost",
+                &subj,
                 "-addext",
                 "basicConstraints=critical,CA:FALSE",
                 "-addext",
@@ -486,7 +596,7 @@ pub(crate) mod tests {
                 "-addext",
                 "extendedKeyUsage=serverAuth",
                 "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                &san,
             ])
             .output()
             .expect("invoke openssl to generate ephemeral test cert");
@@ -559,19 +669,25 @@ pub(crate) mod tests {
     fn dynamic_resolver_selects_sni_reloads_atomically_and_rolls_back_on_error()
     {
         let default_cert = generate_ephemeral_cert("default-sni");
-        let tenant_a_v1 = generate_ephemeral_cert("tenant-a-v1");
-        let tenant_a_v2 = generate_ephemeral_cert("tenant-a-v2");
+        let tenant_a_v1 = generate_ephemeral_cert_for_host(
+            "tenant-a-v1",
+            "app-a.example.com",
+        );
+        let tenant_a_v2 = generate_ephemeral_cert_for_host(
+            "tenant-a-v2",
+            "app-a.example.com",
+        );
 
         let bundle = from_config(
             Some(&default_cert.cert_path),
             Some(&default_cert.key_path),
             &[(
-                "app-a.example.com".to_owned(),
+                "app-a.example.com.".to_owned(),
                 tenant_a_v1.cert_path.clone(),
                 tenant_a_v1.key_path.clone(),
             )],
         )
-        .expect("load bundle")
+        .expect("load bundle with trailing-dot tenant")
         .expect("bundle present");
 
         let default_ck = bundle
@@ -619,6 +735,98 @@ pub(crate) mod tests {
             tenant_ck_v2.cert.first().map(AsRef::as_ref),
             after_failed_reload.cert.first().map(AsRef::as_ref),
             "failed reload must preserve last known-good certificate"
+        );
+    }
+
+    #[test]
+    fn dynamic_resolver_detects_mtime_preserved_rotation_and_rejects_wrong_host()
+     {
+        let tenant_v1 =
+            generate_ephemeral_cert_for_host("mtime-v1", "app-b.example.com");
+        let tenant_v2 =
+            generate_ephemeral_cert_for_host("mtime-v2", "app-b.example.com");
+        let wrong_host = generate_ephemeral_cert_for_host(
+            "mtime-wrong",
+            "other.example.com",
+        );
+
+        let bundle = from_config(
+            None,
+            None,
+            &[(
+                "app-b.example.com.".to_owned(),
+                tenant_v1.cert_path.clone(),
+                tenant_v1.key_path.clone(),
+            )],
+        )
+        .expect("load bundle")
+        .expect("bundle present");
+
+        let ck_v1 = bundle
+            .reloader
+            .resolve_for_host(Some("app-b.example.com"))
+            .expect("v1 cert");
+
+        // Rotate cert+key while preserving original mtime.
+        let orig_cert_mtime = std::fs::metadata(&tenant_v1.cert_path)
+            .expect("stat v1 cert")
+            .modified()
+            .expect("v1 cert mtime");
+        let orig_key_mtime = std::fs::metadata(&tenant_v1.key_path)
+            .expect("stat v1 key")
+            .modified()
+            .expect("v1 key mtime");
+        std::fs::copy(&tenant_v2.cert_path, &tenant_v1.cert_path)
+            .expect("rotate cert");
+        std::fs::copy(&tenant_v2.key_path, &tenant_v1.key_path)
+            .expect("rotate key");
+        std::fs::File::options()
+            .write(true)
+            .open(&tenant_v1.cert_path)
+            .expect("open rotated cert")
+            .set_modified(orig_cert_mtime)
+            .expect("preserve cert mtime");
+        std::fs::File::options()
+            .write(true)
+            .open(&tenant_v1.key_path)
+            .expect("open rotated key")
+            .set_modified(orig_key_mtime)
+            .expect("preserve key mtime");
+
+        bundle
+            .reloader
+            .reload_if_changed()
+            .expect("content-hashed poll must detect mtime-preserved rotation")
+            .expect("atomic reload succeeds");
+        let ck_v2 = bundle
+            .reloader
+            .resolve_for_host(Some("app-b.example.com"))
+            .expect("v2 cert");
+        assert_ne!(
+            ck_v1.cert.first().map(AsRef::as_ref),
+            ck_v2.cert.first().map(AsRef::as_ref)
+        );
+
+        // Replace with a valid cert/key for a different hostname -> rejected, keeps v2!
+        std::fs::copy(&wrong_host.cert_path, &tenant_v1.cert_path)
+            .expect("copy wrong-host cert");
+        std::fs::copy(&wrong_host.key_path, &tenant_v1.key_path)
+            .expect("copy wrong-host key");
+        let err = bundle
+            .reloader
+            .reload()
+            .expect_err("wrong-host cert must be rejected");
+        assert!(
+            err.to_string().contains("not valid for tenant hostname"),
+            "unexpected error: {err:#}"
+        );
+        let after_wrong = bundle
+            .reloader
+            .resolve_for_host(Some("app-b.example.com"))
+            .expect("v2 preserved");
+        assert_eq!(
+            ck_v2.cert.first().map(AsRef::as_ref),
+            after_wrong.cert.first().map(AsRef::as_ref)
         );
     }
 }

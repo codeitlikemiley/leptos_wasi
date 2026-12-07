@@ -2141,15 +2141,40 @@ fn spawn_supervisor(
     admin_listener: Option<(SocketAddr, std::net::TcpListener)>,
     signal_state: Arc<RuntimeState>,
     tls_reloader: Option<(Arc<tls::DynamicCertResolver>, Option<Duration>)>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+) -> Result<std::thread::JoinHandle<()>> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let handle = std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        else {
-            return;
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = ready_tx.send(Err(anyhow::anyhow!(
+                    "failed to create supervisor runtime: {err}"
+                )));
+                return;
+            }
         };
         rt.block_on(async move {
+            #[cfg(unix)]
+            let sighup_handle = if tls_reloader.is_some() {
+                match tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::hangup(),
+                ) {
+                    Ok(sig) => Some(sig),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "failed to register SIGHUP TLS reload handler: {err}"
+                        )));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = ready_tx.send(Ok(()));
+
             let admin_task = admin_listener.map(|(addr, listener)| {
                 let admin_state = Arc::clone(&signal_state);
                 tokio::spawn(async move {
@@ -2163,6 +2188,15 @@ fn spawn_supervisor(
             let reload_task = tls_reloader.map(|(reloader, interval)| {
                 let reload_state = Arc::clone(&signal_state);
                 tokio::spawn(async move {
+                    #[cfg(unix)]
+                    run_tls_reloader(
+                        reloader,
+                        interval,
+                        reload_state,
+                        sighup_handle,
+                    )
+                    .await;
+                    #[cfg(not(unix))]
                     run_tls_reloader(reloader, interval, reload_state).await;
                 })
             });
@@ -2180,18 +2214,19 @@ fn spawn_supervisor(
                 let _ = task.await;
             }
         });
-    })
+    });
+    ready_rx.recv().map_err(|_| {
+        anyhow::anyhow!("supervisor exited before registering signal handlers")
+    })??;
+    Ok(handle)
 }
 
 async fn run_tls_reloader(
     reloader: Arc<tls::DynamicCertResolver>,
     poll_interval: Option<Duration>,
     state: Arc<RuntimeState>,
+    #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
 ) {
-    #[cfg(unix)]
-    let mut sighup =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            .ok();
     let mut ticker = poll_interval.map(|dur| {
         let mut t = tokio::time::interval(dur);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2425,7 +2460,7 @@ pub fn run_with_source(
     }
     let bound_workers = Arc::new(AtomicUsize::new(0));
     let supervisor =
-        spawn_supervisor(admin_listener, Arc::clone(state), tls_reloader);
+        spawn_supervisor(admin_listener, Arc::clone(state), tls_reloader)?;
     let access_logger = (options.log_format == k8s::LogFormat::Json)
         .then(|| k8s::AccessLogger::spawn_stderr(Arc::clone(state)));
 
@@ -3841,9 +3876,18 @@ mod tests {
     #[test]
     fn tls_sni_selects_per_tenant_cert_and_auto_reloads_on_rotation() {
         let default_cert = tls::tests::generate_ephemeral_cert("live-default");
-        let alpha_v1 = tls::tests::generate_ephemeral_cert("live-alpha-v1");
-        let alpha_v2 = tls::tests::generate_ephemeral_cert("live-alpha-v2");
-        let beta_cert = tls::tests::generate_ephemeral_cert("live-beta");
+        let alpha_v1 = tls::tests::generate_ephemeral_cert_for_host(
+            "live-alpha-v1",
+            "alpha.example",
+        );
+        let alpha_v2 = tls::tests::generate_ephemeral_cert_for_host(
+            "live-alpha-v2",
+            "alpha.example",
+        );
+        let beta_cert = tls::tests::generate_ephemeral_cert_for_host(
+            "live-beta",
+            "beta.example",
+        );
 
         let probe =
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
@@ -3856,7 +3900,7 @@ mod tests {
             static_mode: false,
             tenants: vec![
                 TenantConfig {
-                    host: "alpha.example".into(),
+                    host: "alpha.example.".into(),
                     module: "static".into(),
                     assets: Vec::new(),
                     instances_per_thread: None,

@@ -194,6 +194,7 @@ pub(crate) fn normalize_host(raw: &str) -> Option<String> {
     } else {
         trimmed
     };
+    let host_part = host_part.trim_end_matches('.');
     if host_part.is_empty()
         || !host_part.bytes().all(|b| {
             b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
