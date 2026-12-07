@@ -539,7 +539,7 @@ async fn pump_h3_body(
                     }
                     Err(_) => {
                         recv.stop_sending(Code::H3_REQUEST_CANCELLED);
-                        let _ = tx.try_send(Err(StreamBodyError::TimedOut));
+                        let _ = tx.send(Err(StreamBodyError::TimedOut)).await;
                         notify.notify_waiters();
                         return;
                     }
