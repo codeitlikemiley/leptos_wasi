@@ -1151,8 +1151,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
             }
             let count = addr(list_len);
             if count > MAX_FIELDS_ENTRIES {
-                w8(&mut cx, ret, 1)?;
-                return w8(&mut cx, ret + 1, 2); // size-exceeded
+                wasmtime::bail!("guest header entry count exceeded host limit");
             }
             let mut values = Vec::with_capacity(count);
             let mut added_bytes = 0_usize;
@@ -1164,8 +1163,9 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     .saturating_add(name.len())
                     .saturating_add(addr(vlen));
                 if added_bytes > MAX_FIELDS_BYTES {
-                    w8(&mut cx, ret, 1)?;
-                    return w8(&mut cx, ret + 1, 2);
+                    wasmtime::bail!(
+                        "guest header allocation exceeded host limit"
+                    );
                 }
                 values.push(slice(&mut cx, vptr, vlen)?.to_vec());
             }
@@ -1190,8 +1190,9 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     || new_bytes > MAX_FIELDS_BYTES
                     || new_total > MAX_TOTAL_FIELDS_BYTES
                 {
-                    w8(&mut cx, ret, 1)?;
-                    return w8(&mut cx, ret + 1, 2);
+                    wasmtime::bail!(
+                        "guest header allocation exceeded host limit"
+                    );
                 }
                 pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
                 for val in values {
@@ -1201,7 +1202,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
-                w8(&mut cx, ret + 1, 1) // immutable
+                w8(&mut cx, ret + 1, 2) // immutable
             }
         },
     )?;
@@ -1223,8 +1224,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
             }
             let val_len_usize = addr(val_len);
             if name.len().saturating_add(val_len_usize) > MAX_FIELDS_BYTES {
-                w8(&mut cx, ret, 1)?;
-                return w8(&mut cx, ret + 1, 2);
+                wasmtime::bail!("guest header allocation exceeded host limit");
             }
             let val = slice(&mut cx, val_ptr, val_len)?.to_vec();
             let table = &mut cx.data_mut().table;
@@ -1237,15 +1237,16 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                     || total_before.saturating_add(delta)
                         > MAX_TOTAL_FIELDS_BYTES
                 {
-                    w8(&mut cx, ret, 1)?;
-                    return w8(&mut cx, ret + 1, 2);
+                    wasmtime::bail!(
+                        "guest header allocation exceeded host limit"
+                    );
                 }
                 pairs.push((name, val));
                 table.fields_bytes = total_before.saturating_add(delta);
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
-                w8(&mut cx, ret + 1, 1) // immutable
+                w8(&mut cx, ret + 1, 2) // immutable
             }
         },
     )?;
@@ -1270,7 +1271,7 @@ pub(crate) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 w8(&mut cx, ret, 0)
             } else {
                 w8(&mut cx, ret, 1)?;
-                w8(&mut cx, ret + 1, 1)
+                w8(&mut cx, ret + 1, 2) // immutable
             }
         },
     )?;
