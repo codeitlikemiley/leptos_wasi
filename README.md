@@ -159,12 +159,16 @@ them again.
 ### Prometheus metrics and JSON access logs
 
 Set `--admin-addr` (or `LEAN_HOST_ADMIN_ADDR`) to enable the separate admin
-listener and per-request metrics:
+listener and per-request metrics. Bind it to loopback for local use:
 
 ```sh
-lean-wasmtime-host --admin-addr 0.0.0.0:9090 --log-format json \
+lean-wasmtime-host --admin-addr 127.0.0.1:9090 --log-format json \
   --addr 0.0.0.0:8080 /app/app.cwasm
 ```
+
+In Kubernetes the admin listener normally uses `0.0.0.0:9090` so kubelet probes
+and Prometheus can reach the pod, but the surrounding Service/network policy
+must keep that unauthenticated port cluster-internal.
 
 - `GET /healthz` and `GET /livez` — liveness.
 - `GET /readyz` — readiness; returns `503` as soon as graceful drain starts.

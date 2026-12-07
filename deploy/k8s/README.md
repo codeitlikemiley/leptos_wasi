@@ -52,7 +52,7 @@ For non-hashed asset URLs, keep revalidation enabled (the default example uses `
 ## Run Locally with Docker
 
 ```sh
-docker run --rm --cpus=1 -p 8080:8080 -p 9090:9090 leptos-lean-host:local
+docker run --rm --cpus=1 -p 8080:8080 -p 127.0.0.1:9090:9090 leptos-lean-host:local
 
 curl -i http://127.0.0.1:9090/readyz
 curl -i http://127.0.0.1:8080/api/hello
