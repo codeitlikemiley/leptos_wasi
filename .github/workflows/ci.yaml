@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [ultra]
+    branches: [main, ultra]
   pull_request:
-    branches: [ultra]
+    branches: [main, ultra]
 
 permissions:
   contents: read
@@ -38,6 +38,8 @@ jobs:
             features: meta,nonce,islands-router,tracing
           - name: meta, nonce, islands-router, tracing, external-hydration
             features: meta,nonce,islands-router,tracing,external-hydration
+          - name: crypto, host-crypto
+            features: crypto,host-crypto
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -59,9 +61,12 @@ jobs:
       - name: Test
         run: cargo test --locked --features "${{ matrix.features }}"
 
-      - name: Build the benchmark guest for wasm32-wasip2
+      - name: Build the benchmark guests for wasm32-wasip2
         if: matrix.features == ''
-        run: cargo build --locked --release --target wasm32-wasip2 -p lean-parity
+        run: |
+          cargo build --locked --release --target wasm32-wasip2 -p lean-parity
+          cargo build --locked --release --target wasm32-wasip2 -p lean-crypto-bench
+          cargo check --locked --release --target wasm32-wasip2 -p lean-crypto-bench --features host-crypto
 
   host:
     name: Custom Wasmtime host
