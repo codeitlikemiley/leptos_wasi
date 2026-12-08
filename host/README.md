@@ -16,4 +16,4 @@ target/release/lean-wasmtime-host --threads auto --admin-addr 127.0.0.1:9090 \
 
 Options, behaviour and limits: [docs/custom-host.md](../docs/custom-host.md).
 Kubernetes OCI image & manifests: [deploy/k8s/README.md](../deploy/k8s/README.md).
-Results: [docs/benchmarks.md](../docs/benchmarks.md).
+Results: [docs/benchmarks.md](../docs/benchmarks.md) ([H1/H2/H3 transports](../docs/benchmarks/transports.md), [crypto & compression](../docs/benchmarks/crypto.md)).

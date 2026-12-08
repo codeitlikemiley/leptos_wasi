@@ -80,8 +80,10 @@ Running the same app as an **820.9 KiB compressed / 3.52 MB uncompressed** `FROM
 
 Beats native Axum and ntex on **7/7 endpoints** inside a live `containerd` sandbox, and runs **3.0×–10.9× faster than Spin 4.3 WASIp3** and **2.4×–7.9× faster than Cloudflare Workers** on 1 CPU.
 
-Full methodology, latency, memory, and per-optimization breakdowns are in
-[docs/benchmarks.md](docs/benchmarks.md) and
+Full methodology, latency, memory, transport (H1/H2/HTTP/3 localhost & WAN),
+crypto, and per-optimization breakdowns are in
+[docs/benchmarks.md](docs/benchmarks.md) (with topic pages under
+[docs/benchmarks/](docs/benchmarks/)) and
 [docs/optimizations.md](docs/optimizations.md). A browser recording of the
 comparison app is on
 [PR #57](https://github.com/codeitlikemiley/leptos_wasi/pull/57#issuecomment-7400155872).
@@ -375,7 +377,7 @@ pay for it.
 | [Custom host](docs/custom-host.md) | Options, AOT `.cwasm`, K8s probes/metrics/drain, security limits, instance pool |
 | [Kubernetes deployment](deploy/k8s/README.md) | Distroless OCI image, AOT precompilation, HPA, and KEDA autoscaling |
 | [Optimizations](docs/optimizations.md) | What makes it fast, with the measured gain of each change |
-| [Benchmarks](docs/benchmarks.md) | All 1-CPU and 4-CPU results, methodology, and how to reproduce them |
+| [Benchmarks](docs/benchmarks.md) | Index & methodology, plus topic pages for [same-app/targets](docs/benchmarks/same-app.md), [H1/H2/H3 transports (localhost & WAN)](docs/benchmarks/transports.md), [host crypto & compression](docs/benchmarks/crypto.md), and [adapter/regression history](docs/benchmarks/adapter-and-history.md) |
 
 ## Repository layout
 
