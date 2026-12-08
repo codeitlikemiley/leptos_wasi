@@ -212,9 +212,9 @@ fn HomePage() -> impl IntoView {
 
             <section class="grid grid-cols-2 lg:grid-cols-4 border border-zinc-950/10 dark:border-white/10 rounded-xl overflow-hidden bg-white dark:bg-[#0D0D0F] divide-y lg:divide-y-0 lg:divide-x divide-zinc-950/10 dark:divide-white/10">
                 <div class="p-5">
-                    <div class="font-mono text-2xl font-bold tracking-tight">"62,371/s"</div>
+                    <div class="font-mono text-2xl font-bold tracking-tight">"31,260/s"</div>
                     <div class="text-xs font-semibold mt-1">"SSR Counter Page"</div>
-                    <div class="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">"1.90× Axum · 1.96× ntex"</div>
+                    <div class="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">"1.60× Axum · 1.49× ntex"</div>
                 </div>
                 <div class="p-5">
                     <div class="font-mono text-2xl font-bold tracking-tight">"2.9 ms"</div>
@@ -463,7 +463,7 @@ const RUNTIMES: &[RuntimeSpec] = &[
         title: "Custom Wasmtime Host (K8s AOT)",
         summary: "Zero-overhead shared memory mailbox, AOT .cwasm precompilation, direct TLS/H2/HTTP/3, SNI hot-reload, and Prometheus metrics.",
         feature: "wasi (default)",
-        throughput: "62,371 req/s (4 CPU)",
+        throughput: "31,260 req/s (4 CPU)",
         cold_start: "2.9 ms /readyz",
         transport: "HTTP/1.1, HTTPS H2, HTTP/3",
         cargo_snippet: "[dependencies]\nleptos = { version = \"=0.8.22\", features = [\"ssr\"] }\nleptos-wasi-lean = { git = \"https://github.com/codeitlikemiley/leptos_wasi\", branch = \"main\" }\nwasi = \"=0.14.7\"",
