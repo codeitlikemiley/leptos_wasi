@@ -1,13 +1,35 @@
 :root {
-  --ink: #0b1120;
-  --surface: #131b2e;
-  --surface-edge: #263349;
-  --text: #e8ecf4;
-  --text-dim: #8b96ac;
-  --accent: #f6821f;
-  --accent-hover: #ff9233;
-  --accent-active: #d96f12;
-  --ring: rgba(246, 130, 31, 0.4);
+  --ink: #060607;
+  --surface: #0d0d0f;
+  --surface-2: #141417;
+  --surface-edge: rgba(255, 255, 255, 0.16);
+  --grid-line: rgba(255, 255, 255, 0.045);
+  --text: #fafafa;
+  --text-dim: #a1a1aa;
+  --accent: #ffffff;
+  --accent-ink: #09090b;
+  --accent-hover: #e4e4e7;
+  --accent-active: #d4d4d8;
+  --signal: #34d399;
+  --ring: rgba(255, 255, 255, 0.35);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --ink: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f4f4f5;
+    --surface-edge: rgba(9, 9, 11, 0.18);
+    --grid-line: rgba(9, 9, 11, 0.045);
+    --text: #09090b;
+    --text-dim: #52525b;
+    --accent: #09090b;
+    --accent-ink: #ffffff;
+    --accent-hover: #27272a;
+    --accent-active: #18181b;
+    --signal: #059669;
+    --ring: rgba(9, 9, 11, 0.3);
+  }
 }
 
 * {
@@ -18,9 +40,11 @@ body {
   margin: 0;
   font-family:
     ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  background:
-    radial-gradient(60rem 40rem at 50% -10%, rgba(246, 130, 31, 0.07), transparent 60%),
-    var(--ink);
+  background-color: var(--ink);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 64px 64px;
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
@@ -34,31 +58,41 @@ body {
 }
 
 .card {
-  width: min(24rem, 100%);
+  width: min(25rem, 100%);
   background: var(--surface);
   border: 1px solid var(--surface-edge);
-  border-radius: 1rem;
-  padding: 2.75rem 2.5rem 2.25rem;
+  border-radius: 0.75rem;
+  padding: 2.5rem 2.25rem 2rem;
   text-align: center;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.04) inset,
-    0 24px 48px -24px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.55);
 }
 
 .eyebrow {
   margin: 0 0 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.6875rem;
   font-weight: 600;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--accent);
+  color: var(--text-dim);
+}
+
+.eyebrow::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--signal);
+  margin-right: 0.5rem;
+  vertical-align: middle;
 }
 
 h1 {
   margin: 0;
   font-size: 1.75rem;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 
 .tagline {
@@ -69,15 +103,20 @@ h1 {
 }
 
 .counter {
-  margin: 2.25rem 0 1.75rem;
+  margin: 1.75rem 0 1.5rem;
   display: grid;
-  justify-items: center;
-  gap: 1.25rem;
+  justify-items: stretch;
+  gap: 1rem;
 }
 
 .value {
   margin: 0;
-  font-size: clamp(4rem, 18vw, 5.5rem);
+  padding: 1.5rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--surface-2);
+  border: 1px solid var(--surface-edge);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: clamp(3.5rem, 16vw, 4.75rem);
   font-weight: 700;
   line-height: 1;
   letter-spacing: -0.04em;
@@ -92,21 +131,20 @@ h1 {
 
 .increment {
   position: relative;
+  width: 100%;
   appearance: none;
   border: 0;
-  border-radius: 0.625rem;
-  padding: 0.75rem 2.25rem;
+  border-radius: 0.5rem;
+  padding: 0.85rem 1.5rem;
   font: inherit;
-  font-size: 1rem;
+  font-size: 0.9375rem;
   font-weight: 600;
-  color: #fff;
+  color: var(--accent-ink);
   background: var(--accent);
   cursor: pointer;
   transition:
     background-color 120ms ease,
-    transform 80ms ease,
-    box-shadow 120ms ease;
-  box-shadow: 0 8px 20px -8px rgba(246, 130, 31, 0.5);
+    transform 80ms ease;
 }
 
 .increment:hover:not(:disabled) {
@@ -116,7 +154,6 @@ h1 {
 .increment:active:not(:disabled) {
   background: var(--accent-active);
   transform: translateY(1px);
-  box-shadow: 0 4px 12px -8px rgba(246, 130, 31, 0.5);
 }
 
 .increment:focus-visible {
@@ -126,6 +163,7 @@ h1 {
 
 .increment:disabled {
   cursor: default;
+  opacity: 0.65;
 }
 
 .increment-label {
@@ -139,8 +177,8 @@ h1 {
   width: 1.125rem;
   height: 1.125rem;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.35);
-  border-top-color: #fff;
+  border: 2px solid transparent;
+  border-top-color: var(--accent-ink);
   opacity: 0;
   animation: spin 640ms linear infinite;
 }
@@ -162,12 +200,14 @@ h1 {
 .error {
   margin: 0;
   font-size: 0.8125rem;
-  color: #ff8a80;
+  color: #ef4444;
 }
 
 .hint {
   margin: 0;
-  font-size: 0.8125rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--surface-edge);
+  font-size: 0.75rem;
   line-height: 1.5;
   color: var(--text-dim);
 }
@@ -178,6 +218,7 @@ h1 {
   }
 
   .increment,
+  .increment-label,
   .value {
     transition: none;
   }

@@ -29,7 +29,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <link rel="stylesheet" href="/pkg/hydrate.css" />
                 <HydrationScripts options />
             </head>
-            <body class="min-h-screen bg-[#1a2332] font-sans text-slate-200 antialiased">
+            <body class="min-h-screen bg-white bg-construct-grid font-sans text-zinc-950 antialiased dark:bg-[#060607] dark:text-zinc-50">
                 <App />
             </body>
         </html>
@@ -40,10 +40,10 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
 pub fn App() -> impl IntoView {
     view! {
         <Router>
-            <nav class="flex items-center justify-center gap-4 border-b border-[#3a4a5c] bg-[#202c3b] p-4 text-[#00d4aa]">
-                <A href="/" {..} class="transition hover:text-white">"Home"</A>
-                <A href="/teams/red/members/7?tab=info" {..} class="transition hover:text-white">"Red 7"</A>
-                <A href="/teams/blue/members/3?tab=stats" {..} class="transition hover:text-white">"Blue 3"</A>
+            <nav class="flex items-center justify-center gap-6 border-b border-zinc-950/10 bg-white/95 p-4 text-sm text-zinc-600 backdrop-blur dark:border-white/10 dark:bg-[#0D0D0F]/95 dark:text-zinc-400">
+                <A href="/" {..} class="transition hover:text-zinc-950 dark:hover:text-white">"Home"</A>
+                <A href="/teams/red/members/7?tab=info" {..} class="transition hover:text-zinc-950 dark:hover:text-white">"Red 7"</A>
+                <A href="/teams/blue/members/3?tab=stats" {..} class="transition hover:text-zinc-950 dark:hover:text-white">"Blue 3"</A>
             </nav>
             <main class="mx-auto flex min-h-[calc(100vh-65px)] max-w-3xl items-center justify-center p-6">
                 <Routes fallback=|| view! { <p id="missing">"Not found"</p> }>
@@ -69,15 +69,18 @@ fn Home() -> impl IntoView {
         });
     };
     view! {
-        <section class="w-full max-w-md rounded-xl border border-[#3a4a5c] bg-[#263343] p-8 text-center shadow-2xl">
-            <p class="mb-2 text-xs font-semibold uppercase tracking-widest text-[#00d4aa]">"Full hydration"</p>
-            <h1 class="mb-8 text-3xl font-medium text-white">"Hydrated on the lean adapter"</h1>
+        <section class="w-full max-w-md rounded-xl border border-zinc-950/20 bg-white p-8 text-center shadow-xl dark:border-white/20 dark:bg-[#0D0D0F] dark:shadow-2xl">
+            <p class="mb-2 inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-widest text-zinc-500 dark:text-zinc-400">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400"></span>
+                "Full hydration"
+            </p>
+            <h1 class="mb-7 text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">"Hydrated on leptos_wasi"</h1>
             <button
                 id="increment"
                 on:click=increment
-                class="rounded-lg bg-[#00d4aa] px-6 py-3 font-medium text-[#1a2332] transition hover:bg-[#00b894] active:scale-[0.98]"
+                class="w-full rounded-lg bg-zinc-950 px-6 py-3 text-sm font-semibold text-white transition hover:opacity-90 active:scale-[0.99] dark:bg-white dark:text-zinc-950 cursor-pointer"
             >
-                "Count: " <span id="count" class="tabular-nums">{count}</span>
+                "Count: " <span id="count" class="font-mono tabular-nums">{count}</span>
             </button>
         </section>
     }
@@ -88,12 +91,15 @@ fn Team() -> impl IntoView {
     let params = use_params_map();
     let team = move || params.read().get("team").unwrap_or_default();
     view! {
-        <section class="w-full max-w-md rounded-xl border border-[#3a4a5c] bg-[#263343] p-8 text-center shadow-2xl">
-            <p class="mb-2 text-xs font-semibold uppercase tracking-widest text-[#00d4aa]">"Nested routing"</p>
-            <h2 id="team" class="text-3xl font-medium capitalize text-white">"Team " {team}</h2>
+        <section class="w-full max-w-md rounded-xl border border-zinc-950/20 bg-white p-8 text-center shadow-xl dark:border-white/20 dark:bg-[#0D0D0F] dark:shadow-2xl">
+            <p class="mb-2 inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-widest text-zinc-500 dark:text-zinc-400">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400"></span>
+                "Nested routing"
+            </p>
+            <h2 id="team" class="text-2xl font-bold capitalize tracking-tight text-zinc-950 dark:text-white">"Team " {team}</h2>
             // Relative to the matched `/teams/:team`.
-            <A href="members/1" {..} class="mt-3 inline-block text-sm text-[#00d4aa] transition hover:text-white">"First member"</A>
-            <div class="mt-6 border-t border-[#3a4a5c] pt-6">
+            <A href="members/1" {..} class="mt-3 inline-block font-mono text-xs underline text-zinc-600 transition hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white">"First member"</A>
+            <div class="mt-6 space-y-3 border-t border-zinc-950/10 pt-6 dark:border-white/10">
                 <Outlet />
             </div>
         </section>
@@ -108,14 +114,14 @@ fn Member() -> impl IntoView {
     let tab = move || query.read().get("tab").unwrap_or_default();
     let (clicks, set_clicks) = signal(0);
     view! {
-        <p id="member">"Member " {id}</p>
-        <p id="tab">"Tab " {tab}</p>
+        <p id="member" class="font-mono text-sm">"Member " {id}</p>
+        <p id="tab" class="font-mono text-xs text-zinc-500 dark:text-zinc-400">"Tab " {tab}</p>
         <button
             id="local"
             on:click=move |_| set_clicks.update(|n| *n += 1)
-            class="rounded-lg bg-[#00d4aa] px-6 py-3 font-medium text-[#1a2332] transition hover:bg-[#00b894] active:scale-[0.98]"
+            class="mt-2 w-full rounded-lg bg-zinc-950 px-6 py-3 text-sm font-semibold text-white transition hover:opacity-90 active:scale-[0.99] dark:bg-white dark:text-zinc-950 cursor-pointer"
         >
-            "Clicks: " <span id="clicks" class="tabular-nums">{clicks}</span>
+            "Clicks: " <span id="clicks" class="font-mono tabular-nums">{clicks}</span>
         </button>
     }
 }
