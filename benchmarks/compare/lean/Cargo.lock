@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "leptos-wasi-lean"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "any_spawner",
  "axum",
