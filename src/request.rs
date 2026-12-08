@@ -1,456 +1,1130 @@
-//! Runtime-specific request conversion helpers.
+//! The request being handled, readable from server functions and
+//! components. Headers and the body cost host calls, so they are fetched
+//! on first use and kept for the rest of the request.
 
-/// WASI Preview 2 request conversion.
-#[cfg(feature = "wasip2")]
-pub mod p2 {
-    use bytes::Bytes;
-    use http::{StatusCode, Uri, uri::Parts};
-    use thiserror::Error;
-    use wasi::{
-        clocks::monotonic_clock::subscribe_duration,
-        http::types::{IncomingBody, IncomingRequest, Method, Scheme},
-        io::{poll::poll, streams::StreamError},
+#[cfg(feature = "wasi")]
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+#[cfg(feature = "wasi")]
+use std::cell::RefCell;
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+use std::{
+    io,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// A chunk stream returned by a streaming [`Source`].
+#[cfg(feature = "wasi")]
+pub(crate) type BodyChunkStream =
+    Pin<Box<dyn futures::Stream<Item = Result<Bytes, Refused>> + Send>>;
+
+/// The parts of a request that cost a host call to read.
+#[cfg(feature = "wasi")]
+pub(crate) trait Source {
+    fn headers(&self) -> HeaderMap;
+    /// One presence check, without copying the header list.
+    fn has_header(&self, name: &str) -> bool {
+        self.headers().contains_key(name)
+    }
+    fn body(&self, policy: BodyPolicy) -> Result<Bytes, Refused>;
+    /// Optional streaming body source for chunked or large bodies.
+    fn body_stream(
+        &self,
+        _policy: BodyPolicy,
+    ) -> Option<Result<BodyChunkStream, Refused>> {
+        None
+    }
+}
+
+/// Limits applied while reading a request body.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyPolicy {
+    /// The largest body accepted, in bytes.
+    pub max_bytes: usize,
+    /// How long the whole body may take to arrive.
+    pub timeout: Option<Duration>,
+}
+
+impl Default for BodyPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: 16 * 1024 * 1024,
+            timeout: None,
+        }
+    }
+}
+
+/// Why a request body was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refused {
+    /// `Content-Length` is malformed or repeated with different values.
+    BadLength,
+    /// The body is, or grew, larger than [`BodyPolicy::max_bytes`].
+    TooLarge,
+    /// The body did not arrive within [`BodyPolicy::timeout`].
+    TimedOut,
+    /// The host failed to deliver the body.
+    Failed,
+}
+
+impl Refused {
+    /// The status the request is answered with.
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::BadLength | Self::Failed => StatusCode::BAD_REQUEST,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TimedOut => StatusCode::REQUEST_TIMEOUT,
+        }
+    }
+}
+
+#[cfg(feature = "wasi")]
+pub(crate) enum Held {
+    Wasi(wasi::http::types::IncomingRequest),
+    #[cfg(test)]
+    Fake(std::rc::Rc<dyn Source>),
+}
+
+#[cfg(feature = "wasi")]
+impl Held {
+    fn source(&self) -> &dyn Source {
+        match self {
+            Self::Wasi(request) => request,
+            #[cfg(test)]
+            Self::Fake(fake) => &**fake,
+        }
+    }
+}
+
+#[cfg(feature = "wasi")]
+struct Current {
+    held: Held,
+    inline_headers: Option<&'static [u8]>,
+    inline_body: Option<&'static [u8]>,
+    headers: Option<HeaderMap>,
+}
+
+#[cfg(feature = "wasi")]
+thread_local! {
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+}
+
+/// Per-request headers installed on the reactive [`leptos::prelude::Owner`]
+/// under `workers` or `wasip3` so concurrent interleaved requests in one
+/// instance never share `thread_local!` request state.
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
+#[derive(Clone)]
+pub(crate) struct WorkerRequestHeaders(
+    pub(crate) std::sync::Arc<LazyWorkerHeaders>,
+);
+
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
+pub(crate) struct LazyWorkerHeaders {
+    loaded: std::sync::OnceLock<HeaderMap>,
+    #[cfg(all(
+        feature = "workers",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    raw: Option<SyncWebRequest>,
+    #[cfg(all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    raw_p3: Option<SyncP3Headers>,
+}
+
+#[cfg(all(
+    feature = "wasip3",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+struct SyncP3Headers(wasip3::http::types::Headers);
+
+#[cfg(all(
+    feature = "wasip3",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; `Owner` context is
+// only ever accessed on the same instance thread that received the request.
+unsafe impl Send for SyncP3Headers {}
+
+#[cfg(all(
+    feature = "wasip3",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
+unsafe impl Sync for SyncP3Headers {}
+
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+struct SyncWebRequest(worker::web_sys::Request);
+
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; `Owner` context is
+// only ever accessed on the same isolate thread that received the request.
+unsafe impl Send for SyncWebRequest {}
+
+#[cfg(all(
+    feature = "workers",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+// SAFETY: `wasm32` without `atomics` is single-threaded; see `Send` above.
+unsafe impl Sync for SyncWebRequest {}
+
+#[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
+impl LazyWorkerHeaders {
+    pub(crate) fn eager(headers: HeaderMap) -> Self {
+        let loaded = std::sync::OnceLock::new();
+        let _ = loaded.set(headers);
+        Self {
+            loaded,
+            #[cfg(all(
+                feature = "workers",
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            raw: None,
+            #[cfg(all(
+                feature = "wasip3",
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            raw_p3: None,
+        }
+    }
+
+    #[cfg(all(
+        feature = "workers",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    pub(crate) fn lazy(request: worker::web_sys::Request) -> Self {
+        Self {
+            loaded: std::sync::OnceLock::new(),
+            raw: Some(SyncWebRequest(request)),
+            #[cfg(feature = "wasip3")]
+            raw_p3: None,
+        }
+    }
+
+    #[cfg(all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    pub(crate) fn lazy_p3(headers: wasip3::http::types::Headers) -> Self {
+        Self {
+            loaded: std::sync::OnceLock::new(),
+            #[cfg(feature = "workers")]
+            raw: None,
+            raw_p3: Some(SyncP3Headers(headers)),
+        }
+    }
+
+    pub(crate) fn get(&self) -> &HeaderMap {
+        self.loaded.get_or_init(|| {
+            #[cfg(all(
+                feature = "workers",
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            if let Some(req) = &self.raw {
+                return crate::workers::header_map_from_web_headers(
+                    &req.0.headers(),
+                );
+            }
+            #[cfg(all(
+                feature = "wasip3",
+                target_arch = "wasm32",
+                not(target_feature = "atomics")
+            ))]
+            if let Some(headers) = &self.raw_p3 {
+                return crate::wasip3::header_map_from_p3_headers(&headers.0);
+            }
+            HeaderMap::new()
+        })
+    }
+}
+
+/// Makes `held` the current request until [`end`].
+#[cfg(feature = "wasi")]
+pub(crate) fn begin(held: Held) {
+    begin_direct(held, None, None);
+}
+
+/// Makes `held` the current request with optional mailbox-inlined raw
+/// headers and body until [`end`].
+#[cfg(feature = "wasi")]
+pub(crate) fn begin_direct(
+    held: Held,
+    inline_headers: Option<&'static [u8]>,
+    inline_body: Option<&'static [u8]>,
+) {
+    CURRENT.set(Some(Current {
+        held,
+        inline_headers,
+        inline_body,
+        headers: None,
+    }));
+}
+
+/// Ends the current request and returns it, so it is dropped by the caller.
+#[cfg(feature = "wasi")]
+pub(crate) fn end() -> Option<Held> {
+    CURRENT.take().map(|current| current.held)
+}
+
+/// Runs `f` with the request headers, fetching them on first use.
+/// Outside a request, `f` sees an empty map.
+pub fn with_headers<T>(f: impl FnOnce(&HeaderMap) -> T) -> T {
+    #[cfg(any(feature = "workers", feature = "wasip3", feature = "wasix"))]
+    if let Some(headers) =
+        leptos::prelude::use_context::<WorkerRequestHeaders>()
+    {
+        return f(headers.0.get());
+    }
+    #[cfg(feature = "wasi")]
+    {
+        let fetched = CURRENT.with_borrow(|current| match current {
+            Some(current) if current.headers.is_none() => {
+                Some(match current.inline_headers {
+                    Some(raw) => parse_raw_headers(raw),
+                    None => current.held.source().headers(),
+                })
+            }
+            _ => None,
+        });
+        if let Some(headers) = fetched {
+            CURRENT.with_borrow_mut(|current| {
+                if let Some(current) = current {
+                    current.headers = Some(headers);
+                }
+            });
+        }
+        // Only shared borrows from here, so `f` may read headers again.
+        CURRENT.with_borrow(|current| {
+            match current
+                .as_ref()
+                .and_then(|current| current.headers.as_ref())
+            {
+                Some(headers) => f(headers),
+                None => f(&HeaderMap::new()),
+            }
+        })
+    }
+    #[cfg(not(feature = "wasi"))]
+    {
+        f(&HeaderMap::new())
+    }
+}
+
+/// A copy of the request headers.
+pub fn request_headers() -> HeaderMap {
+    with_headers(Clone::clone)
+}
+
+/// One request header.
+pub fn request_header(name: impl header::AsHeaderName) -> Option<HeaderValue> {
+    with_headers(|headers| headers.get(name).cloned())
+}
+
+/// Whether the request has header `name` (lowercase). Uses the fetched
+/// headers if present, scans inline mailbox headers if available, or else
+/// asks the host for this one name only.
+#[cfg(feature = "wasi")]
+#[cfg_attr(
+    not(any(test, feature = "islands-router")),
+    expect(dead_code, reason = "only the islands router asks for one header")
+)]
+pub(crate) fn has_header(name: &str) -> bool {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: Some(headers),
+            ..
+        }) => headers.contains_key(name),
+        Some(Current {
+            inline_headers: Some(raw),
+            ..
+        }) => raw_has_header(raw, name.as_bytes()),
+        Some(current) => current.held.source().has_header(name),
+        None => false,
+    })
+}
+
+/// Whether the headers have been fetched from the host yet.
+#[cfg(feature = "wasi")]
+pub(crate) fn headers_loaded() -> bool {
+    CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .is_some_and(|current| current.headers.is_some())
+    })
+}
+
+/// Returns an owned `HeaderMap` for a server-function `Request`.
+///
+/// When headers arrived inline via the mailbox and have not been cached in
+/// `CURRENT.headers` yet, parses directly into a fresh `HeaderMap` instead
+/// of populating the cache and immediately cloning it.
+#[cfg(feature = "wasi")]
+pub(crate) fn headers_for_request() -> HeaderMap {
+    let inline = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    match inline {
+        Some(raw) => parse_raw_headers(raw),
+        None => request_headers(),
+    }
+}
+
+/// Fast zero-allocation check for whether inline mailbox headers might
+/// accept HTML (used to decide whether `forms::apply` needs full headers).
+#[cfg(feature = "wasi")]
+pub(crate) fn inline_may_accept_html() -> bool {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_headers: Some(raw),
+            ..
+        }) => raw.split(|byte| *byte == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                return false;
+            };
+            if !line[..colon].eq_ignore_ascii_case(b"accept") {
+                return false;
+            }
+            let value = &line[colon + 1..];
+            contains_ascii_ignore_case(value, b"text/html")
+                || contains_ascii_ignore_case(value, b"application/xhtml+xml")
+        }),
+        _ => false,
+    })
+}
+
+#[cfg(feature = "wasi")]
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Single-pass header parse, `Content-Length` check, `Accept: text/html`
+/// probe, and body preparation (buffered fast path or streaming) for non-GET
+/// server functions.
+#[cfg(feature = "wasi")]
+pub(crate) fn read_post_headers_and_axum_body(
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<(HeaderMap, axum::body::Body, bool), Refused> {
+    let inline_raw = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    let Some(raw) = inline_raw else {
+        let headers = headers_for_request();
+        let declared = content_length(&headers)?;
+        if declared.is_some_and(|len| {
+            usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+        }) {
+            return Err(Refused::TooLarge);
+        }
+        let body = if should_stream_body(declared, &headers) {
+            read_axum_body_stream_unchecked(policy, latch)?
+        } else {
+            axum::body::Body::from(read_body_unchecked(policy)?)
+        };
+        let may_accept_html = inline_may_accept_html();
+        return Ok((headers, body, may_accept_html));
     };
 
-    /// Converts a WASI Preview 2 request into an `http` request while enforcing
-    /// the configured body limit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RequestError::Policy`] if the declared length is unusable
-    /// or over the limit, [`RequestError::BodyTooLarge`] if the collected
-    /// body exceeds `max_body_size`, and the conversion variants of
-    /// [`RequestError`] if the method, scheme, or headers are unusable.
-    pub fn from_wasi_request(
-        request: IncomingRequest,
-        max_body_size: usize,
-    ) -> Result<http::Request<Bytes>, RequestError> {
-        from_wasi_request_with_deadline(request, max_body_size, None)
-    }
-
-    /// Converts a WASI Preview 2 request, optionally abandoning a body that
-    /// takes longer than `timeout_ns` to arrive in full.
-    ///
-    /// Without a budget this blocks on the input stream exactly as before.
-    /// With one, the stream and a monotonic timer are polled together, so a
-    /// client that stalls or trickles cannot hold the instance indefinitely.
-    /// The budget spans the whole body rather than the gap between chunks, so
-    /// a client feeding one byte per interval is bounded too.
-    pub fn from_wasi_request_with_deadline(
-        request: IncomingRequest,
-        max_body_size: usize,
-        timeout_ns: Option<u64>,
-    ) -> Result<http::Request<Bytes>, RequestError> {
-        let parts = request_parts(&request)?;
-        let body =
-            collect_wasi_body(request, &parts, max_body_size, timeout_ns)?;
-        Ok(http::Request::from_parts(parts, body))
-    }
-
-    /// Collects the incoming body after [`request_parts`] has already run.
-    ///
-    /// The handler calls this so conversion of method, URI, and headers
-    /// happens once. [`from_wasi_request_with_deadline`] still composes both
-    /// steps for callers that want a complete `http::Request`.
-    ///
-    /// GET and HEAD skip `consume` / `stream` / `finish`. Those methods are
-    /// specified without a body, and opening the stream is host work that
-    /// never produces bytes here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RequestError::Policy`] if the declared length is unusable
-    /// or over the limit, [`RequestError::BodyTooLarge`] if the collected
-    /// body exceeds the limit, [`RequestError::BodyReadTimeout`] if the
-    /// budget expires, and the body-resource variants if the stream cannot
-    /// be opened or read.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "owns the host resource handle; dropping it releases it"
-    )]
-    pub fn collect_wasi_body(
-        request: IncomingRequest,
-        parts: &http::request::Parts,
-        max_body_size: usize,
-        timeout_ns: Option<u64>,
-    ) -> Result<Bytes, RequestError> {
-        let declared = crate::handler::validate_content_length(
-            &parts.headers,
-            max_body_size,
-        )?;
-
-        // The converted method is used so the host is not asked twice.
-        if matches!(parts.method, http::Method::GET | http::Method::HEAD) {
-            return Ok(Bytes::new());
-        }
-
-        let incoming_body = request
-            .consume()
-            .map_err(|()| RequestError::BodyAlreadyConsumed)?;
-        let Ok(body_stream) = incoming_body.stream() else {
-            IncomingBody::finish(incoming_body);
-            return Err(RequestError::BodyStreamUnavailable);
+    let mut map = HeaderMap::with_capacity(8);
+    let mut declared = None;
+    let mut may_accept_html = false;
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
         };
-        // One timer for the whole body. Subscribing once rather than per
-        // chunk is what makes this a total budget instead of an idle one: a
-        // client feeding a byte at a time can never refresh it.
-        let deadline = timeout_ns.map(subscribe_duration);
-        let readable = deadline.as_ref().map(|_| body_stream.subscribe());
-
-        let mut body = Vec::new();
-        let mut consecutive_empty = 0_u32;
-        let collected = loop {
-            if let Some(deadline) = &deadline
-                && deadline.ready()
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        let start = value
+            .iter()
+            .position(|byte| *byte != b' ')
+            .unwrap_or(value.len());
+        let value_bytes = &value[start..];
+        let header_name = if let Some(std_name) = fast_header_name(name) {
+            if std_name == header::CONTENT_LENGTH {
+                parse_content_length_value(value_bytes, &mut declared)?;
+            } else if std_name == header::ACCEPT
+                && (contains_ascii_ignore_case(value_bytes, b"text/html")
+                    || contains_ascii_ignore_case(
+                        value_bytes,
+                        b"application/xhtml+xml",
+                    ))
             {
-                break Err(RequestError::BodyReadTimeout(
-                    timeout_ns.unwrap_or_default(),
-                ));
+                may_accept_html = true;
             }
-
-            // With no budget this is the original blocking read. With one, the
-            // non-blocking read plus a two-way poll lets the timer win a race
-            // that `blocking_read` would otherwise never return from.
-            let read = match (&deadline, &readable) {
-                (Some(deadline), Some(readable)) => {
-                    match body_stream.read(crate::CHUNK_BYTE_SIZE as u64) {
-                        Ok(data) if data.is_empty() => {
-                            if let Err(error) =
-                                note_empty_body_read(&mut consecutive_empty)
-                            {
-                                break Err(error);
-                            }
-                            let ready = poll(&[readable, deadline]);
-                            if ready.contains(&1) {
-                                break Err(RequestError::BodyReadTimeout(
-                                    timeout_ns.unwrap_or_default(),
-                                ));
-                            }
-                            continue;
-                        }
-                        other => other,
-                    }
-                }
-                _ => body_stream.blocking_read(crate::CHUNK_BYTE_SIZE as u64),
-            };
-
-            match read {
-                Err(StreamError::Closed) => break Ok(()),
-                Err(error @ StreamError::LastOperationFailed(_)) => {
-                    break Err(error.into());
-                }
-                Ok(data) => {
-                    reset_empty_body_reads(&mut consecutive_empty);
-                    if body.capacity() == 0
-                        && let Some(declared) = declared
-                    {
-                        body.reserve(declared.min(max_body_size));
-                    }
-                    if body.len().saturating_add(data.len()) > max_body_size {
-                        break Err(RequestError::BodyTooLarge(max_body_size));
-                    }
-                    body.extend(data);
-                }
-            }
-        };
-        drop(readable);
-        drop(deadline);
-
-        drop(body_stream);
-        IncomingBody::finish(incoming_body);
-        collected?;
-        if !declared_length_matches(declared, body.len()) {
-            return Err(RequestError::Policy(
-                crate::handler::RequestPolicyError::InvalidContentLength,
-            ));
-        }
-        Ok(Bytes::from(body))
-    }
-
-    /// Consecutive empty non-blocking reads before the stream is treated as
-    /// unavailable rather than polled until the deadline.
-    const EMPTY_BODY_READ_CAP: u32 = 64;
-
-    fn note_empty_body_read(
-        consecutive_empty: &mut u32,
-    ) -> Result<(), RequestError> {
-        *consecutive_empty = consecutive_empty.saturating_add(1);
-        if *consecutive_empty >= EMPTY_BODY_READ_CAP {
-            Err(RequestError::BodyStreamUnavailable)
+            std_name
         } else {
-            Ok(())
-        }
+            let Ok(parsed) = header::HeaderName::from_bytes(name) else {
+                continue;
+            };
+            parsed
+        };
+        let Ok(header_value) = HeaderValue::from_bytes(value_bytes) else {
+            continue;
+        };
+        map.append(header_name, header_value);
     }
 
-    fn reset_empty_body_reads(consecutive_empty: &mut u32) {
-        *consecutive_empty = 0;
+    if declared.is_some_and(|len| {
+        usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+    }) {
+        return Err(Refused::TooLarge);
     }
+    let body = if should_stream_body(declared, &map) {
+        read_axum_body_stream_unchecked(policy, latch)?
+    } else {
+        axum::body::Body::from(read_body_unchecked(policy)?)
+    };
+    Ok((map, body, may_accept_html))
+}
 
-    const fn declared_length_matches(
-        declared: Option<usize>,
-        actual: usize,
-    ) -> bool {
-        match declared {
-            None => true,
-            Some(declared) => declared == actual,
+#[cfg(feature = "wasi")]
+pub(crate) fn read_axum_body(
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<axum::body::Body, Refused> {
+    let inline_raw = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    let (declared, stream_body) = match inline_raw {
+        Some(raw) => {
+            let declared = raw_content_length(raw)?;
+            let stream = declared.is_none_or(|len| {
+                len > u64::try_from(STREAM_BODY_THRESHOLD).unwrap_or(u64::MAX)
+            });
+            (declared, stream)
         }
+        None => with_headers(|h| {
+            let declared = content_length(h)?;
+            Ok((declared, should_stream_body(declared, h)))
+        })?,
+    };
+    if declared.is_some_and(|len| {
+        usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+    }) {
+        return Err(Refused::TooLarge);
     }
+    if stream_body {
+        read_axum_body_stream_unchecked(policy, latch)
+    } else {
+        read_body_unchecked(policy).map(axum::body::Body::from)
+    }
+}
 
-    pub(crate) fn request_parts(
-        request: &IncomingRequest,
-    ) -> Result<http::request::Parts, RequestError> {
-        let mut builder = http::Request::builder();
-        let headers = request.headers();
-        for (name, value) in headers.entries() {
-            builder = builder.header(name, value);
+#[cfg(feature = "wasi")]
+fn read_axum_body_stream_unchecked(
+    policy: BodyPolicy,
+    latch: &RefusedLatch,
+) -> Result<axum::body::Body, Refused> {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_body: Some(body),
+            ..
+        }) => {
+            if body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
+            }
+            Ok(axum::body::Body::from(if body.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(body)
+            }))
         }
-        drop(headers);
+        Some(Current { held, .. }) => match held.source().body_stream(policy) {
+            Some(Ok(stream)) => {
+                let limited = LimitedBodyStream::new(
+                    stream,
+                    policy.max_bytes,
+                    latch.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                Ok(axum::body::Body::from_stream(limited))
+            }
+            Some(Err(err)) => Err(err),
+            None => held.source().body(policy).map(axum::body::Body::from),
+        },
+        None => Err(Refused::Failed),
+    })
+}
 
-        let mut uri = Parts::default();
-        uri.scheme = request.scheme().map(scheme_wasi_to_http).transpose()?;
-        uri.authority = request
-            .authority()
-            .map(|authority| {
-                http::uri::Authority::from_maybe_shared(authority.into_bytes())
+/// Checks `Content-Length` against the policy, then reads the body.
+#[cfg(all(test, feature = "wasi"))]
+pub(crate) fn read_body(policy: BodyPolicy) -> Result<Bytes, Refused> {
+    let inline_raw = CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            headers: None,
+            inline_headers: Some(raw),
+            ..
+        }) => Some(*raw),
+        _ => None,
+    });
+    let declared = match inline_raw {
+        Some(raw) => raw_content_length(raw)?,
+        None => with_headers(content_length)?,
+    };
+    if declared.is_some_and(|len| {
+        usize::try_from(len).map_or(true, |len| len > policy.max_bytes)
+    }) {
+        return Err(Refused::TooLarge);
+    }
+    read_body_unchecked(policy)
+}
+
+#[cfg(feature = "wasi")]
+fn read_body_unchecked(policy: BodyPolicy) -> Result<Bytes, Refused> {
+    CURRENT.with_borrow(|current| match current {
+        Some(Current {
+            inline_body: Some(body),
+            ..
+        }) => {
+            if body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
+            }
+            // Copy out of the shared mailbox buffer before returning: the
+            // host reuses it on the next request.
+            Ok(if body.is_empty() {
+                Bytes::new()
+            } else {
+                Bytes::copy_from_slice(body)
             })
-            .transpose()
-            .map_err(http::Error::from)?;
-        uri.path_and_query = request
-            .path_with_query()
-            .map(|path| {
-                http::uri::PathAndQuery::from_maybe_shared(path.into_bytes())
-            })
-            .transpose()
-            .map_err(http::Error::from)?;
+        }
+        Some(current) => current.held.source().body(policy),
+        None => Ok(Bytes::new()),
+    })
+}
 
-        let request = builder
-            .method(method_wasi_to_http(request.method())?)
-            .uri(Uri::from_parts(uri).map_err(http::Error::from)?)
-            .body(())?;
-        Ok(request.into_parts().0)
+#[cfg(feature = "wasi")]
+#[cfg_attr(
+    not(any(test, feature = "islands-router")),
+    expect(dead_code, reason = "only the islands router asks for one header")
+)]
+fn raw_has_header(raw: &[u8], name: &[u8]) -> bool {
+    raw.split(|byte| *byte == b'\n').any(|line| {
+        line.iter()
+            .position(|byte| *byte == b':')
+            .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(name))
+    })
+}
+
+#[cfg(feature = "wasi")]
+fn raw_content_length(raw: &[u8]) -> Result<Option<u64>, Refused> {
+    let mut declared = None;
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        if !line[..colon].eq_ignore_ascii_case(b"content-length") {
+            continue;
+        }
+        let value = &line[colon + 1..];
+        let start = value
+            .iter()
+            .position(|byte| *byte != b' ')
+            .unwrap_or(value.len());
+        let Ok(value) = HeaderValue::from_bytes(&value[start..]) else {
+            continue;
+        };
+        parse_content_length_value(value.as_bytes(), &mut declared)?;
+    }
+    Ok(declared)
+}
+
+#[cfg(feature = "wasi")]
+fn fast_header_name(name: &[u8]) -> Option<header::HeaderName> {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"host") => Some(header::HOST),
+        6 if name.eq_ignore_ascii_case(b"accept") => Some(header::ACCEPT),
+        7 if name.eq_ignore_ascii_case(b"referer") => Some(header::REFERER),
+        10 if name.eq_ignore_ascii_case(b"user-agent") => {
+            Some(header::USER_AGENT)
+        }
+        12 if name.eq_ignore_ascii_case(b"content-type") => {
+            Some(header::CONTENT_TYPE)
+        }
+        14 if name.eq_ignore_ascii_case(b"content-length") => {
+            Some(header::CONTENT_LENGTH)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "wasi")]
+fn parse_raw_headers(raw: &[u8]) -> HeaderMap {
+    let mut map = HeaderMap::with_capacity(8);
+    for line in raw.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        let start = value
+            .iter()
+            .position(|byte| *byte != b' ')
+            .unwrap_or(value.len());
+        let header_name = fast_header_name(name)
+            .or_else(|| header::HeaderName::from_bytes(name).ok());
+        if let (Some(name), Ok(value)) =
+            (header_name, HeaderValue::from_bytes(&value[start..]))
+        {
+            map.append(name, value);
+        }
+    }
+    map
+}
+
+/// Bodies up to this size stay on the single-buffer / `lean:mailbox` fast path;
+/// larger or chunked bodies stream lazily via `AxumBody::from_stream`.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) const STREAM_BODY_THRESHOLD: usize = 64 * 1024;
+
+/// Returns `true` when a request body should be streamed on demand instead of
+/// buffered in full before calling the handler.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) fn should_stream_body(
+    declared: Option<u64>,
+    headers: &HeaderMap,
+) -> bool {
+    let threshold = u64::try_from(STREAM_BODY_THRESHOLD).unwrap_or(u64::MAX);
+    has_chunked_encoding(headers) || declared.is_none_or(|len| len > threshold)
+}
+
+/// Returns `true` if any `Transfer-Encoding` header includes `chunked`.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) fn has_chunked_encoding(headers: &HeaderMap) -> bool {
+    headers.get_all(header::TRANSFER_ENCODING).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+/// Shared latch recording the first [`Refused`] reason tripped while streaming
+/// a request body so the adapter can map mid-stream failures to `413` / `408`.
+#[derive(Clone, Default)]
+pub(crate) struct RefusedLatch(Arc<Mutex<Option<Refused>>>);
+
+impl RefusedLatch {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    /// Errors converting a WASI Preview 2 incoming request.
-    #[derive(Debug, Error)]
-    #[non_exhaustive]
-    pub enum RequestError {
-        /// Standard HTTP request construction failed.
-        #[error("failed to convert WASI bindings to HTTP types")]
-        Http(#[from] http::Error),
-        /// The WASI body stream failed.
-        #[error("error while processing the WASI HTTP body stream")]
-        WasiIo(#[from] StreamError),
-        /// The request body exceeded the configured limit.
-        #[error("request body exceeds limit of {0} bytes")]
-        BodyTooLarge(usize),
-        /// The request body did not arrive in full within its budget.
-        #[error("request body exceeded its {0} ns read budget")]
-        BodyReadTimeout(u64),
-        /// The incoming body resource had already been consumed.
-        #[error("incoming request body was already consumed")]
-        BodyAlreadyConsumed,
-        /// A body stream could not be opened.
-        #[error("incoming request body stream is unavailable")]
-        BodyStreamUnavailable,
-        /// Header collection was unavailable while building the request.
-        ///
-        /// Retained for patch compatibility against 0.4.1; current construction
-        /// maps header failures through [`Self::Http`] instead.
-        #[error("request headers are unavailable")]
-        InvalidHeaders,
-        /// Request policy validation failed.
-        #[error(transparent)]
-        Policy(#[from] crate::handler::RequestPolicyError),
+    #[cfg(any(
+        feature = "wasi",
+        feature = "workers",
+        feature = "wasix",
+        all(
+            feature = "wasip3",
+            target_arch = "wasm32",
+            not(target_feature = "atomics")
+        )
+    ))]
+    pub(crate) fn trip(&self, refused: Refused) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(refused);
+        }
     }
 
-    impl RequestError {
-        /// Status to send the client instead of failing the handler.
-        ///
-        /// Malformed method, URI, headers, or a body I/O failure from a
-        /// broken client become 400. A consumed or unavailable body stream is
-        /// a host/guest bug and stays an error.
-        #[must_use]
-        pub const fn client_status(&self) -> Option<StatusCode> {
-            match self {
-                Self::Http(_) | Self::WasiIo(_) => {
-                    Some(StatusCode::BAD_REQUEST)
+    pub(crate) fn get(&self) -> Option<Refused> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Wraps a chunk stream to enforce [`BodyPolicy::max_bytes`], record any
+/// mid-stream [`Refused`] error in a [`RefusedLatch`], and track clean EOF.
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+pub(crate) struct LimitedBodyStream<S> {
+    inner: S,
+    max_bytes: usize,
+    seen: usize,
+    latch: RefusedLatch,
+    eof: Arc<AtomicBool>,
+    done: bool,
+}
+
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+impl<S> LimitedBodyStream<S> {
+    pub(crate) fn new(
+        inner: S,
+        max_bytes: usize,
+        latch: RefusedLatch,
+        eof: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            seen: 0,
+            latch,
+            eof,
+            done: false,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+impl<S> futures::Stream for LimitedBodyStream<S>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, Refused>> + Unpin,
+{
+    type Item = Result<bytes::Bytes, io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.done = true;
+                    self.eof.store(true, Ordering::Release);
+                    return Poll::Ready(None);
                 }
-                Self::BodyAlreadyConsumed
-                | Self::BodyStreamUnavailable
-                | Self::BodyTooLarge(_)
-                | Self::BodyReadTimeout(_)
-                | Self::InvalidHeaders
-                | Self::Policy(_) => None,
+                Poll::Ready(Some(Err(refused))) => {
+                    self.done = true;
+                    self.latch.trip(refused);
+                    return Poll::Ready(Some(Err(io::Error::other(
+                        refused_message(refused),
+                    ))));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let Some(next) = self.seen.checked_add(chunk.len()) else {
+                        self.done = true;
+                        self.latch.trip(Refused::TooLarge);
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            refused_message(Refused::TooLarge),
+                        ))));
+                    };
+                    if next > self.max_bytes {
+                        self.done = true;
+                        self.latch.trip(Refused::TooLarge);
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            refused_message(Refused::TooLarge),
+                        ))));
+                    }
+                    self.seen = next;
+                    return Poll::Ready(Some(Ok(chunk)));
+                }
             }
         }
     }
+}
 
-    /// Converts a WASI Preview 2 method into an `http` method.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an extension method is not a valid HTTP token.
-    pub fn method_wasi_to_http(
-        value: Method,
-    ) -> Result<http::Method, http::Error> {
-        match value {
-            Method::Connect => Ok(http::Method::CONNECT),
-            Method::Delete => Ok(http::Method::DELETE),
-            Method::Get => Ok(http::Method::GET),
-            Method::Head => Ok(http::Method::HEAD),
-            Method::Options => Ok(http::Method::OPTIONS),
-            Method::Patch => Ok(http::Method::PATCH),
-            Method::Post => Ok(http::Method::POST),
-            Method::Put => Ok(http::Method::PUT),
-            Method::Trace => Ok(http::Method::TRACE),
-            Method::Other(method) => {
-                http::Method::from_bytes(method.as_bytes())
-                    .map_err(http::Error::from)
-            }
+#[cfg(any(
+    feature = "wasi",
+    feature = "workers",
+    feature = "wasix",
+    all(
+        feature = "wasip3",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )
+))]
+fn refused_message(refused: Refused) -> &'static str {
+    match refused {
+        Refused::BadLength => "bad content-length",
+        Refused::TooLarge => "request body too large",
+        Refused::TimedOut => "request body timed out",
+        Refused::Failed => "request body read failed",
+    }
+}
+
+/// The declared body length. Repeated headers must agree, and each value
+/// must be plain decimal digits.
+pub(crate) fn content_length(
+    headers: &HeaderMap,
+) -> Result<Option<u64>, Refused> {
+    let mut declared = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        parse_content_length_value(value.as_bytes(), &mut declared)?;
+    }
+    Ok(declared)
+}
+
+fn parse_content_length_value(
+    bytes: &[u8],
+    declared: &mut Option<u64>,
+) -> Result<(), Refused> {
+    for part in bytes.split(|byte| *byte == b',') {
+        let part = part.trim_ascii();
+        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
+            return Err(Refused::BadLength);
+        }
+        let len = std::str::from_utf8(part)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or(Refused::BadLength)?;
+        if declared.is_some_and(|seen| seen != len) {
+            return Err(Refused::BadLength);
+        }
+        *declared = Some(len);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "wasi"))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct PanicSource {
+        headers_calls: Cell<usize>,
+        has_header_calls: Cell<usize>,
+        body_calls: Cell<usize>,
+        fallback_headers: HeaderMap,
+        fallback_body: Bytes,
+    }
+
+    impl PanicSource {
+        fn new(fallback_headers: HeaderMap, fallback_body: Bytes) -> Rc<Self> {
+            Rc::new(Self {
+                headers_calls: Cell::new(0),
+                has_header_calls: Cell::new(0),
+                body_calls: Cell::new(0),
+                fallback_headers,
+                fallback_body,
+            })
         }
     }
 
-    /// Converts a WASI Preview 2 scheme into an `http` scheme.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an extension scheme is not a valid URI scheme.
-    pub fn scheme_wasi_to_http(
-        value: Scheme,
-    ) -> Result<http::uri::Scheme, http::Error> {
-        match value {
-            Scheme::Http => Ok(http::uri::Scheme::HTTP),
-            Scheme::Https => Ok(http::uri::Scheme::HTTPS),
-            Scheme::Other(scheme) => {
-                http::uri::Scheme::try_from(scheme.as_bytes())
-                    .map_err(http::Error::from)
+    impl Source for PanicSource {
+        fn headers(&self) -> HeaderMap {
+            self.headers_calls.set(self.headers_calls.get() + 1);
+            self.fallback_headers.clone()
+        }
+        fn has_header(&self, name: &str) -> bool {
+            self.has_header_calls.set(self.has_header_calls.get() + 1);
+            self.fallback_headers.contains_key(name)
+        }
+        fn body(&self, policy: BodyPolicy) -> Result<Bytes, Refused> {
+            self.body_calls.set(self.body_calls.get() + 1);
+            if self.fallback_body.len() > policy.max_bytes {
+                return Err(Refused::TooLarge);
             }
+            Ok(self.fallback_body.clone())
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::{Method, Scheme, method_wasi_to_http, scheme_wasi_to_http};
+    fn fake(source: &Rc<PanicSource>) -> Held {
+        let cloned = Rc::clone(source);
+        Held::Fake(cloned)
+    }
 
-        #[test]
-        fn standard_methods_map_one_to_one() {
-            let mapped = [
-                (Method::Connect, http::Method::CONNECT),
-                (Method::Delete, http::Method::DELETE),
-                (Method::Get, http::Method::GET),
-                (Method::Head, http::Method::HEAD),
-                (Method::Options, http::Method::OPTIONS),
-                (Method::Patch, http::Method::PATCH),
-                (Method::Post, http::Method::POST),
-                (Method::Put, http::Method::PUT),
-                (Method::Trace, http::Method::TRACE),
-            ];
+    #[test]
+    fn inline_headers_and_body_skip_wasi_source() {
+        let source = PanicSource::new(HeaderMap::new(), Bytes::new());
+        let raw_headers: &'static [u8] =
+            b"Content-Type: application/x-www-form-urlencoded\r\nX-Repeat: one\r\nX-Repeat: two\r\nIslands-Router: true\r\nContent-Length: 4\r\n";
+        let raw_body: &'static [u8] = b"a=12";
+        begin_direct(fake(&source), Some(raw_headers), Some(raw_body));
 
-            for (wasi, expected) in mapped {
-                assert_eq!(
-                    method_wasi_to_http(wasi).expect("standard method"),
-                    expected
-                );
-            }
-        }
+        // Zero-alloc scan does not trigger HeaderMap parsing or WASI calls.
+        assert!(has_header("islands-router"));
+        assert!(!has_header("missing"));
+        assert!(!headers_loaded());
+        assert_eq!(source.has_header_calls.get(), 0);
+        assert_eq!(source.headers_calls.get(), 0);
 
-        #[test]
-        fn extension_methods_are_preserved() {
-            assert_eq!(
-                method_wasi_to_http(Method::Other("PROPFIND".to_owned()))
-                    .expect("extension method"),
-                "PROPFIND"
-            );
-        }
+        // Reading body checks Content-Length without populating CURRENT.headers.
+        let body = read_body(BodyPolicy::default()).unwrap();
+        assert_eq!(body.as_ref(), b"a=12");
+        assert!(!headers_loaded());
+        assert!(!inline_may_accept_html());
+        assert_eq!(source.headers_calls.get(), 0);
+        assert_eq!(source.body_calls.get(), 0);
 
-        #[test]
-        fn methods_with_invalid_tokens_are_rejected() {
-            for method in ["", "GET POST", "GET\r\nX: 1"] {
-                assert!(
-                    method_wasi_to_http(Method::Other(method.to_owned()))
-                        .is_err(),
-                    "method `{method}` should be rejected"
-                );
-            }
-        }
+        // headers_for_request parses directly without caching + cloning.
+        let owned = headers_for_request();
+        assert_eq!(
+            owned.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(!headers_loaded());
 
-        #[test]
-        fn standard_schemes_map_one_to_one() {
-            assert_eq!(
-                scheme_wasi_to_http(Scheme::Http).expect("http scheme"),
-                http::uri::Scheme::HTTP
-            );
-            assert_eq!(
-                scheme_wasi_to_http(Scheme::Https).expect("https scheme"),
-                http::uri::Scheme::HTTPS
-            );
-        }
+        // Repeated headers are preserved when with_headers caches them.
+        let repeats: Vec<_> = with_headers(|h| {
+            h.get_all("x-repeat")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect()
+        });
+        assert!(headers_loaded());
+        assert_eq!(repeats, vec!["one", "two"]);
 
-        #[test]
-        fn extension_schemes_are_preserved_and_validated() {
-            assert_eq!(
-                scheme_wasi_to_http(Scheme::Other("ws".to_owned()))
-                    .expect("extension scheme")
-                    .as_str(),
-                "ws"
-            );
-            assert!(
-                scheme_wasi_to_http(Scheme::Other("not a scheme".to_owned()))
-                    .is_err()
-            );
-        }
+        // Policy limits still apply to inline bodies.
+        assert_eq!(
+            read_body(BodyPolicy {
+                max_bytes: 3,
+                timeout: None
+            }),
+            Err(Refused::TooLarge)
+        );
+        let _ = end();
 
-        #[test]
-        fn empty_body_reads_are_capped_before_the_stream_spins() {
-            let mut consecutive_empty = 0;
-            for _ in 1..super::EMPTY_BODY_READ_CAP {
-                super::note_empty_body_read(&mut consecutive_empty)
-                    .expect("empty reads below the cap should retry");
-            }
-            assert!(
-                matches!(
-                    super::note_empty_body_read(&mut consecutive_empty),
-                    Err(super::RequestError::BodyStreamUnavailable)
-                ),
-                "the {cap}th empty read must fail",
-                cap = super::EMPTY_BODY_READ_CAP
-            );
-        }
+        // inline_may_accept_html detects HTML form posts.
+        begin_direct(
+            fake(&source),
+            Some(b"Accept: text/html, application/xhtml+xml\r\n"),
+            Some(b""),
+        );
+        assert!(inline_may_accept_html());
+        let _ = end();
+    }
 
-        #[test]
-        fn a_byte_resets_the_empty_body_read_cap() {
-            let mut consecutive_empty = super::EMPTY_BODY_READ_CAP - 1;
-            super::reset_empty_body_reads(&mut consecutive_empty);
-            super::note_empty_body_read(&mut consecutive_empty)
-                .expect("a reset counter must accept another empty read");
-            assert_eq!(consecutive_empty, 1);
-        }
+    #[test]
+    fn inline_body_rejects_bad_content_length_and_falls_back_independently() {
+        // Conflicting Content-Length is refused even with inline body.
+        let source = PanicSource::new(HeaderMap::new(), Bytes::new());
+        begin_direct(
+            fake(&source),
+            Some(b"content-length: 2\r\ncontent-length: 4\r\n"),
+            Some(b"hi"),
+        );
+        assert_eq!(read_body(BodyPolicy::default()), Err(Refused::BadLength));
+        let _ = end();
 
-        #[test]
-        fn http_and_wasi_io_errors_are_client_failures() {
-            let http = http::Request::builder()
-                .header("\0", "x")
-                .body(())
-                .expect_err("nul is not a header name");
-            assert_eq!(
-                super::RequestError::from(http).client_status(),
-                Some(http::StatusCode::BAD_REQUEST)
-            );
-            assert_eq!(
-                super::RequestError::BodyAlreadyConsumed.client_status(),
-                None
-            );
-            assert_eq!(
-                super::RequestError::BodyStreamUnavailable.client_status(),
-                None
-            );
-        }
+        // Inline headers + WASI fallback body.
+        let source =
+            PanicSource::new(HeaderMap::new(), Bytes::from_static(b"large"));
+        begin_direct(fake(&source), Some(b"content-length: 5\r\n"), None);
+        assert_eq!(
+            read_body(BodyPolicy::default()).unwrap().as_ref(),
+            b"large"
+        );
+        assert_eq!(source.headers_calls.get(), 0);
+        assert_eq!(source.body_calls.get(), 1);
+        let _ = end();
 
-        #[test]
-        fn a_declared_content_length_must_match_the_collected_body() {
-            assert!(super::declared_length_matches(None, 0));
-            assert!(super::declared_length_matches(Some(3), 3));
-            assert!(!super::declared_length_matches(Some(5), 3));
-        }
+        // WASI fallback headers + inline body.
+        let mut fallback = HeaderMap::new();
+        fallback.insert(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+        let source = PanicSource::new(fallback, Bytes::new());
+        begin_direct(fake(&source), None, Some(b"ok"));
+        assert_eq!(read_body(BodyPolicy::default()).unwrap().as_ref(), b"ok");
+        assert_eq!(source.headers_calls.get(), 1);
+        assert_eq!(source.body_calls.get(), 0);
+        let _ = end();
     }
 }

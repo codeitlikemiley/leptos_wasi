@@ -1,0 +1,5 @@
+kind: wasmer.io/App.v0
+name: leptos-wasi-lean-compare
+package: .
+scaling:
+  mode: single_concurrency

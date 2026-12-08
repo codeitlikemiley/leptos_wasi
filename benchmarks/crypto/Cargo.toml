@@ -1,0 +1,16 @@
+[package]
+name = "lean-crypto-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+host-crypto = ["leptos-wasi-lean/host-crypto"]
+
+[dependencies]
+leptos-wasi-lean = { path = "../..", features = ["crypto"] }
+wasi = "=0.14.7"

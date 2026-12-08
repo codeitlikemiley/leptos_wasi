@@ -62,9 +62,7 @@ fn HomePage() -> impl IntoView {
 #[component]
 fn NotFound() -> impl IntoView {
     #[cfg(feature = "ssr")]
-    if let Some(response) = use_context::<leptos_wasi::response::ResponseOptions>() {
-        response.set_status(leptos_wasi::prelude::StatusCode::NOT_FOUND);
-    }
+    leptos_wasi::use_response().set_status(http::StatusCode::NOT_FOUND);
     view! { <h1>"Not found"</h1> }
 }
 
@@ -76,7 +74,10 @@ fn NotFound() -> impl IntoView {
 /// which is sound because a worker isolate never moves work between
 /// threads.
 #[cfg(feature = "ssr")]
-async fn call_counter(env: worker::Env, path: &str) -> Result<i32, ServerFnError> {
+async fn call_counter(
+    env: worker::Env,
+    path: &str,
+) -> Result<i32, ServerFnError> {
     worker::send::SendFuture::new(async move {
         let namespace = env
             .durable_object("COUNTER")

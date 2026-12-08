@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+# Pure Wasm OCI image (3.52 MB) for `containerd-shim-lean-v1` (RuntimeClass: lean).
+# Contains NO OS, NO libc, and NO host binary — only the unbundled core module
+# and optional static browser assets.
+#
+# Note: `docker build` `COPY` emits a standard filesystem layer (so `LeanSandbox`
+# compiles `/core.wasm` on pod start and rejects untrusted `.cwasm` files from
+# image rootfs). To use containerd's node-side AOT content-store cache
+# (`LeanCompiler`), publish the core module as an `application/wasm` OCI layer
+# (see deploy/k8s/shim/README.md).
+#
+# Build from a staging directory containing:
+#   app/core.wasm          (unbundled core module from `wasm-tools component unbundle`)
+#   app/site/pkg/...       (optional static assets)
+#
+# Example:
+#   docker build -f deploy/k8s/shim/Dockerfile.wasm -t leptos-lean-app:wasm /tmp/lean-wasm-ctx
+
+FROM scratch
+COPY app/core.wasm /core.wasm
+COPY app/site/pkg /site/pkg
+ENTRYPOINT ["/core.wasm"]

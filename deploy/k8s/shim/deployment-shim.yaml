@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leptos-lean-shim-app
+  labels:
+    app: leptos-lean-shim-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: leptos-lean-shim-app
+  template:
+    metadata:
+      labels:
+        app: leptos-lean-shim-app
+    spec:
+      runtimeClassName: lean
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: app
+          # ~3 MB `FROM scratch` Wasm OCI image built with Dockerfile.wasm
+          image: ghcr.io/example/leptos-lean-app:wasm
+          imagePullPolicy: IfNotPresent
+          command: ["/core.wasm"]
+          env:
+            - name: LEAN_HOST_ADDR
+              value: "0.0.0.0:8080"
+            - name: LEAN_HOST_ADMIN_ADDR
+              value: "0.0.0.0:9090"
+            - name: LEAN_HOST_THREADS
+              value: "auto"
+            - name: LEAN_HOST_ASSETS
+              value: "/pkg=/site/pkg"
+            - name: LEAN_HOST_ASSETS_CACHE_CONTROL
+              value: "public, max-age=0, must-revalidate"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 0
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "1"
+              memory: "256Mi"

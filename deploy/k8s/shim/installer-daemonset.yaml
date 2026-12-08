@@ -1,0 +1,96 @@
+# Node installer DaemonSet template for `containerd-shim-lean-v1`.
+# Mirrors the SpinKube / KWasm node-installer pattern:
+#   1. Copies `containerd-shim-lean-v1` onto the node's `/usr/local/bin`.
+#   2. Detects containerd config version (v3/v4 uses `io.containerd.cri.v1.runtime`;
+#      v2 uses `io.containerd.grpc.v1.cri`) and registers `runtimes.lean`.
+#   3. Restarts containerd inside the host root/mount namespace and verifies
+#      that the live containerd config exposes `io.containerd.lean.v1`.
+#   4. Label eligible nodes with `leptos-wasi.dev/lean-shim=true`.
+#
+# Review and adapt the containerd config path + restart command for your distro
+# (k3s, kubeadm, EKS, GKE, AKS) before applying to production clusters.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: lean-shim-installer
+  namespace: kube-system
+  labels:
+    app: lean-shim-installer
+spec:
+  selector:
+    matchLabels:
+      app: lean-shim-installer
+  template:
+    metadata:
+      labels:
+        app: lean-shim-installer
+    spec:
+      hostPID: true
+      nodeSelector:
+        leptos-wasi.dev/lean-shim: "true"
+      initContainers:
+        - name: install-shim
+          image: ghcr.io/example/containerd-shim-lean-installer:latest
+          securityContext:
+            privileged: true
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              install -m 0755 /usr/local/bin/containerd-shim-lean-v1 /host/usr/local/bin/containerd-shim-lean-v1
+              has_lean_handler() {
+                awk '
+                  /^[[:space:]]*\[plugins\.[\047\042]?(io\.containerd\.(cri\.v1\.runtime|grpc\.v1\.cri))[\047\042]?\.containerd\.runtimes\.lean\][[:space:]]*$/ { in_lean=1; next }
+                  /^[[:space:]]*\[/ { in_lean=0 }
+                  in_lean && /^[[:space:]]*runtime_type[[:space:]]*=[[:space:]]*[\047\042]io\.containerd\.lean\.v1[\047\042][[:space:]]*$/ { found=1 }
+                  END { exit(found ? 0 : 1) }
+                '
+              }
+              LIVE_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd config dump')
+              if ! printf '%s\n' "$LIVE_DUMP" | has_lean_handler; then
+                CFG=/host/etc/containerd/config.toml
+                if [ -L "$CFG" ]; then
+                  echo "$CFG is a managed symlink; configure runtimes.lean in its source template" >&2
+                  exit 1
+                fi
+                TMP=/host/etc/containerd/config.toml.lean.tmp
+                trap 'rm -f "$TMP"' EXIT
+                if [ -e "$CFG" ]; then
+                  cp -p "$CFG" "$TMP"
+                else
+                  : > "$TMP"
+                fi
+                if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b' "$TMP" 2>/dev/null; then
+                  PLUGIN='io.containerd.cri.v1.runtime'
+                elif grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[12]\b' "$TMP" 2>/dev/null; then
+                  PLUGIN='io.containerd.grpc.v1.cri'
+                elif printf '%s\n' "$LIVE_DUMP" | grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*[34]\b'; then
+                  PLUGIN='io.containerd.cri.v1.runtime'
+                else
+                  PLUGIN='io.containerd.grpc.v1.cri'
+                fi
+                printf '\n[plugins."%s".containerd.runtimes.lean]\n  runtime_type = "io.containerd.lean.v1"\n' "$PLUGIN" >> "$TMP"
+                STAGED_DUMP=$(nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'containerd --config /etc/containerd/config.toml.lean.tmp config dump')
+                if ! printf '%s\n' "$STAGED_DUMP" | has_lean_handler; then
+                  echo "staged containerd config failed validation; leaving $CFG untouched" >&2
+                  exit 1
+                fi
+                mv "$TMP" "$CFG"
+                trap - EXIT
+              fi
+              nsenter -t 1 -m -u -i -n -r -- /bin/sh -c 'systemctl restart containerd && systemctl is-active --quiet containerd'
+          volumeMounts:
+            - name: host-bin
+              mountPath: /host/usr/local/bin
+            - name: host-containerd
+              mountPath: /host/etc/containerd
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+      volumes:
+        - name: host-bin
+          hostPath:
+            path: /usr/local/bin
+        - name: host-containerd
+          hostPath:
+            path: /etc/containerd

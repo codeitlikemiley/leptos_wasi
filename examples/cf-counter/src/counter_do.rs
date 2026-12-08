@@ -6,7 +6,9 @@
 //! replacement for the KV version, whose separate read and write lost
 //! increments to cross-region cache staleness.
 
-use worker::{durable_object, DurableObject, Env, Request, Response, Result, State};
+use worker::{
+    DurableObject, Env, Request, Response, Result, State, durable_object,
+};
 
 #[durable_object]
 pub struct Counter {
