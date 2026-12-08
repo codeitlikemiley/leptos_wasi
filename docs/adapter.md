@@ -19,12 +19,15 @@ without a feature compiles none of its code.
 | `wasi` *(default)* | `wasi:http` Preview 2 (`App::handle`) and custom-host mailbox ABI |
 | `wasip3` | `wasi:http/handler@0.3.2` (`App::handle_wasip3`, `App::handle_wasip3_with_context`) for Spin 4.x / SpinKube instance reuse |
 | `workers` | Cloudflare Workers (`App::handle_worker`, direct Web API `App::handle_web`) on `wasm32-unknown-unknown` |
+| `wasix` | WASIX / Wasmer Edge POSIX TCP HTTP/1.1 server (`wasm32-wasmer-wasi`) with `reactive_graph/sandboxed-arenas` |
 | `meta` | `App::meta()`: `leptos_meta` tags injected into `<head>` |
 | `nonce` | `App::nonce()` and `App::csp(policy)`: a CSP nonce per page |
 | `islands` | Islands SSR (`leptos/islands`) |
 | `islands-router` | Client-side islands navigation; implies `islands` |
 | `tracing` | Request, server-function and render spans |
 | `external-hydration` | `App::external_hydration_scripts(..)`: the `<HydrationScripts>` bootstrap as a cacheable file instead of inline in every page. Needs the `vendor/leptos` patch |
+| `crypto` | Portable pure-Rust SHA-256, HMAC-SHA256, AES-256-GCM, and AES-256-CBC helpers across all targets |
+| `host-crypto` | Implies `crypto`; offloads calls on `wasm32` to `lean-wasmtime-host`'s native `lean:crypto/v1` imports |
 
 ## Request handling
 

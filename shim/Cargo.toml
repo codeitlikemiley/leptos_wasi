@@ -1,8 +1,11 @@
 [package]
 name = "containerd-shim-lean"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
+repository = "https://github.com/codeitlikemiley/leptos_wasi"
+readme = "../deploy/k8s/shim/README.md"
 description = "containerd-shim-wasm runtime for leptos-wasi-lean apps"
 
 [[bin]]

@@ -1,9 +1,12 @@
 [package]
 name = "leptos-wasi-lean"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Minimal-host-call Leptos adapter for wasi:http (Preview 2)"
+license = "MIT"
+repository = "https://github.com/codeitlikemiley/leptos_wasi"
+readme = "README.md"
+description = "Minimal-host-call Leptos adapter for WASI Preview 2/3, Cloudflare Workers, WASIX, and the custom Wasmtime host"
 
 [lints]
 workspace = true

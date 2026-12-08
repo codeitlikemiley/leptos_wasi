@@ -1,9 +1,12 @@
 [package]
 name = "lean-wasmtime-host"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Custom Wasmtime host running the lean adapter's core module"
+license = "MIT"
+repository = "https://github.com/codeitlikemiley/leptos_wasi"
+readme = "README.md"
+description = "Custom Wasmtime host running leptos-wasi-lean core modules over HTTP/1.1, HTTPS/HTTP/2, and HTTP/3 (QUIC)"
 
 # Lints from https://github.com/morganlinton/BeautifulRust (lints/lints.toml).
 [lints.rust]
