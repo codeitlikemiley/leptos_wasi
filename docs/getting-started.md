@@ -34,16 +34,16 @@ crate-type = ["cdylib"]
 [dependencies]
 leptos = { version = "=0.8.22", features = ["ssr"] }
 leptos_router = { version = "=0.8.17", features = ["ssr"] }
-leptos-wasi-lean = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos-wasi-lean = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 wasi = "=0.14.7"
 
 # The patched router renders routed pages 11-24% faster. tachys is patched
 # for islands-router builds. Both are optional, but use both or neither.
 [patch.crates-io]
-leptos_router = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
-tachys = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos_router = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
+tachys = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 # Only for apps that use `App::meta`: injects tags with one scan of <head>.
-leptos_meta = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos_meta = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 
 [profile.release]
 opt-level = 3
@@ -139,7 +139,7 @@ not needed.
 ## 4. Run on the custom host
 
 ```sh
-git clone -b ultra https://github.com/codeitlikemiley/leptos_wasi
+git clone https://github.com/codeitlikemiley/leptos_wasi
 cargo build --release --manifest-path leptos_wasi/host/Cargo.toml
 leptos_wasi/host/target/release/lean-wasmtime-host \
   --threads 4 --addr 0.0.0.0:8080 core/unbundled-module0.wasm
