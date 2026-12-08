@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent development environment setup for the ultra branch.
+# Idempotent development environment setup for leptos_wasi.
 set -euo pipefail
 
 RUST_VERSION="1.99.0"

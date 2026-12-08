@@ -28,14 +28,14 @@ crate-type = ["cdylib"]
 
 [dependencies]
 leptos = { version = "=0.8.22", features = ["ssr"] }
-leptos-wasi-lean = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos-wasi-lean = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 wasi = "=0.14.7"
 
 [patch.crates-io]
-leptos_router = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
-tachys = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos_router = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
+tachys = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 # Only for apps that use `App::meta`.
-leptos_meta = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "ultra" }
+leptos_meta = { git = "https://github.com/codeitlikemiley/leptos_wasi", branch = "main" }
 ```
 
 **2. Export the handler** (`src/lib.rs`):
