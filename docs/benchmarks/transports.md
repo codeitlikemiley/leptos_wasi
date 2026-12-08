@@ -4,7 +4,24 @@
 
 ## Peak server capacity (localhost, 0 ms RTT)
 
-Same-machine comparison on `ultra` (`9482ed7`) with 4 server CPUs (`0-3`) and
+### Construct Minimal UI (`main` `a18cc89`)
+
+Same-machine comparison on `main` (`a18cc89`) with the Construct Minimal Starter Home (`/`), Centered Counter (`/counter`), `/about`, and 6 runtime guide routes (4 server CPUs `0-3`, 4 client CPUs `4-7`, median of 3 rotated rounds, 64 concurrent requests/streams). req/s (p99):
+
+| Endpoint | Axum (HTTP/1.1) | ntex (HTTP/1.1) | Lean HTTP/1.1 | Lean HTTPS H2 (`16×4`) |
+|---|---:|---:|---:|---:|
+| Starter Home (`GET /`) | 16,654 (8.51 ms) | 16,735 (8.53 ms) | **23,062** (3.98 ms) | **23,574** (6.47 ms) |
+| Centered Counter (`GET /counter`) | 19,516 (6.76 ms) | 20,968 (6.61 ms) | **31,260** (5.18 ms) | 29,746 (5.89 ms) |
+| About (`GET /about`) | 28,163 (4.69 ms) | 28,758 (5.31 ms) | **48,614** (2.35 ms) | 44,148 (3.36 ms) |
+| Islands-router nav (`GET /about`) | 26,729 (4.45 ms) | 27,831 (5.25 ms) | **48,116** (2.01 ms) | 47,953 (3.66 ms) |
+| `POST /api/get_count` | 204,558 (0.63 ms) | 217,350 (0.59 ms) | **227,635** (0.63 ms) | 214,077 (0.65 ms) |
+| `POST /api/increment_count` | 176,204 (0.80 ms) | 173,304 (0.80 ms) | **186,130** (0.72 ms) | 165,811 (0.77 ms) |
+| `GET /api/hello` (JSON) | 162,971 (0.84 ms) | 233,235 (0.66 ms) | **249,692** (0.71 ms) | **265,161** (0.58 ms) |
+| Static `counter.js` | 23,856 (4.88 ms) | 25,051 (7.23 ms) | **236,502** (3.19 ms) | 93,731 (1.70 ms) |
+
+### Minimal counter baseline with HTTP/3 (`9482ed7`)
+
+Same-machine comparison on `9482ed7` (prior lightweight single-card counter UI) with 4 server CPUs (`0-3`) and
 4 client CPUs (`4-7`), median of 3 rotated rounds, 64 concurrent
 requests/streams, 100% HTTP 200, 0 errors. req/s (p99):
 

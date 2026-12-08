@@ -13,19 +13,22 @@ topic for easier navigation:
 The browser recording of the comparison app on all five servers is on
 [PR #57](https://github.com/codeitlikemiley/leptos_wasi/pull/57#issuecomment-7400155872).
 
-## Headline snapshot (`ultra` `9482ed7`, 4 server CPUs, 64 concurrent)
+## Headline snapshot (`main` `a18cc89`, Construct Minimal UI, 4 server CPUs, 64 concurrent)
 
-req/s (p99), median of 3 rotated rounds, 100% HTTP 200, 0 errors:
+req/s (p99), median of 3 rotated rounds:
 
-| Endpoint | Axum (HTTP/1.1) | ntex (HTTP/1.1) | Lean HTTP/1.1 | Lean HTTPS H2 (`16×4`) | Lean HTTPS H3 (`16×4`) |
-|---|---:|---:|---:|---:|---:|
-| counter page (`GET /`) | 32,858 (3.53 ms) | 31,834 (3.52 ms) | **62,371** (1.66 ms) | 59,143 (2.21 ms) | 52,765 (1.85 ms) |
-| about page (`GET /about`) | 50,389 (2.29 ms) | 46,080 (2.42 ms) | **113,448** (0.72 ms) | 103,278 (1.28 ms) | 93,255 (1.35 ms) |
-| islands-router nav (`GET /about`) | 49,956 (2.30 ms) | 45,820 (2.42 ms) | **113,179** (0.77 ms) | 102,619 (1.08 ms) | 90,347 (1.24 ms) |
-| `POST /api/get_count` | 220,576 (0.59 ms) | 284,006 (0.37 ms) | **294,912** (0.38 ms) | 260,477 (0.44 ms) | 173,909 (0.85 ms) |
-| `POST /api/increment_count` | 207,412 (0.63 ms) | **246,608** (0.41 ms) | 244,453 (0.42 ms) | 226,053 (0.52 ms) | 162,347 (0.87 ms) |
-| `GET /api/hello` (JSON) | 231,248 (0.51 ms) | 284,423 (0.35 ms) | **362,226** (0.56 ms) | 331,430 (0.38 ms) | 195,356 (0.63 ms) |
-| static `counter.js` | 27,586 (4.02 ms) | 34,459 (5.23 ms) | **305,195** (3.25 ms) | 116,952 (1.23 ms) | 80,105 (1.55 ms) |
+| Endpoint | Axum (HTTP/1.1) | ntex (HTTP/1.1) | Lean HTTP/1.1 | Lean HTTPS H2 (`16×4`) |
+|---|---:|---:|---:|---:|
+| Starter Home (`GET /`) | 16,654 (8.51 ms) | 16,735 (8.53 ms) | **23,062** (3.98 ms) | **23,574** (6.47 ms) |
+| Centered Counter (`GET /counter`) | 19,516 (6.76 ms) | 20,968 (6.61 ms) | **31,260** (5.18 ms) | 29,746 (5.89 ms) |
+| About (`GET /about`) | 28,163 (4.69 ms) | 28,758 (5.31 ms) | **48,614** (2.35 ms) | 44,148 (3.36 ms) |
+| Islands-router nav (`GET /about`) | 26,729 (4.45 ms) | 27,831 (5.25 ms) | **48,116** (2.01 ms) | 47,953 (3.66 ms) |
+| `POST /api/get_count` | 204,558 (0.63 ms) | 217,350 (0.59 ms) | **227,635** (0.63 ms) | 214,077 (0.65 ms) |
+| `POST /api/increment_count` | 176,204 (0.80 ms) | 173,304 (0.80 ms) | **186,130** (0.72 ms) | 165,811 (0.77 ms) |
+| `GET /api/hello` (JSON) | 162,971 (0.84 ms) | 233,235 (0.66 ms) | **249,692** (0.71 ms) | **265,161** (0.58 ms) |
+| Static `counter.js` | 23,856 (4.88 ms) | 25,051 (7.23 ms) | **236,502** (3.19 ms) | 93,731 (1.70 ms) |
+
+Lean Custom Host beats both native Axum and native ntex across all 8/8 endpoints (1.38× on Starter Home, 1.49×–1.60× on Centered Counter, 1.69×–1.80× on `/about` & `islands-router` nav, and 9.44×–9.91× on static `counter.js`). For the earlier minimal-page H1/H2/H3 comparison and simulated WAN (`tc netem`) results, see [Transports: H1, H2, and HTTP/3](benchmarks/transports.md).
 
 Under simulated WAN latency and packet loss (`tc netem`, single browser tab),
 HTTP/3 cuts cold-connection `GET /` latency by **31–32%** (−1 RTT) and beats

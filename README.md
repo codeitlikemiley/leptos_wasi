@@ -114,17 +114,18 @@ See [docs/getting-started.md](docs/getting-started.md) for browser assets, islan
 
 ## Benchmarks
 
-Same Leptos counter app (SSR with lazy `#[island]`, `/about`, `islands-router`, `get_count` / `increment_count` server functions, JSON `hello`, and static `counter.js`), 4 server CPUs (`0-3`), 4 client CPUs (`4-7`), median of 3 rotated rounds, 64 concurrent requests/streams, 100% HTTP 200 (req/s, p99):
+Same Leptos Construct Minimal starter & counter app (SSR Starter Home `/` with `ThemeToggle` + lazy `CounterIsland`, centered `/counter`, `/about`, `islands-router`, `get_count` / `increment_count` server functions, JSON `hello`, and static `counter.js`), 4 server CPUs (`0-3`), 4 client CPUs (`4-7`), median of 3 rotated rounds, 64 concurrent requests/streams (req/s, p99):
 
-| Endpoint | **Lean HTTP/1.1** | **Lean HTTPS H2** | **Lean HTTPS H3** | Axum (native) | ntex (native) |
-|---|---:|---:|---:|---:|---:|
-| Counter page (`GET /`) | **62,371** (1.66 ms) | 59,143 (2.21 ms) | 52,765 (1.85 ms) | 32,858 (3.53 ms) | 31,834 (3.52 ms) |
-| About page (`GET /about`) | **113,448** (0.72 ms) | 103,278 (1.28 ms) | 93,255 (1.35 ms) | 50,389 (2.29 ms) | 46,080 (2.42 ms) |
-| Islands-router nav | **113,179** (0.77 ms) | 102,619 (1.08 ms) | 90,347 (1.24 ms) | 49,956 (2.30 ms) | 45,820 (2.42 ms) |
-| `POST /api/get_count` | **294,912** (0.38 ms) | 260,477 (0.44 ms) | 173,909 (0.85 ms) | 220,576 (0.59 ms) | 284,006 (0.37 ms) |
-| `POST /api/increment_count` | 244,453 (0.42 ms) | 226,053 (0.52 ms) | 162,347 (0.87 ms) | 207,412 (0.63 ms) | **246,608** (0.41 ms) |
-| `GET /api/hello` (JSON) | **362,226** (0.56 ms) | 331,430 (0.38 ms) | 195,356 (0.63 ms) | 231,248 (0.51 ms) | 284,423 (0.35 ms) |
-| Static `counter.js` | **305,195** (3.25 ms) | 116,952 (1.23 ms) | 80,105 (1.55 ms) | 27,586 (4.02 ms) | 34,459 (5.23 ms) |
+| Endpoint | **Lean HTTP/1.1** | **Lean HTTPS H2** | Axum (native) | ntex (native) |
+|---|---:|---:|---:|---:|
+| Starter Home (`GET /`) | **23,062** (3.98 ms) | **23,574** (6.47 ms) | 16,654 (8.51 ms) | 16,735 (8.53 ms) |
+| Centered Counter (`GET /counter`) | **31,260** (5.18 ms) | 29,746 (5.89 ms) | 19,516 (6.76 ms) | 20,968 (6.61 ms) |
+| About page (`GET /about`) | **48,614** (2.35 ms) | 44,148 (3.36 ms) | 28,163 (4.69 ms) | 28,758 (5.31 ms) |
+| Islands-router nav | **48,116** (2.01 ms) | 47,953 (3.66 ms) | 26,729 (4.45 ms) | 27,831 (5.25 ms) |
+| `POST /api/get_count` | **227,635** (0.63 ms) | 214,077 (0.65 ms) | 204,558 (0.63 ms) | 217,350 (0.59 ms) |
+| `POST /api/increment_count` | **186,130** (0.72 ms) | 165,811 (0.77 ms) | 176,204 (0.80 ms) | 173,304 (0.80 ms) |
+| `GET /api/hello` (JSON) | **249,692** (0.71 ms) | **265,161** (0.58 ms) | 162,971 (0.84 ms) | 233,235 (0.66 ms) |
+| Static `counter.js` | **236,502** (3.19 ms) | 93,731 (1.70 ms) | 23,856 (4.88 ms) | 25,051 (7.23 ms) |
 
 - **AOT `.cwasm` cold start:** **2.9 ms** `/readyz`, **4.5 ms** first HTTP 200 (124× / 80× faster than JIT `.wasm`).
 - **Simulated WAN (`tc netem`):** HTTPS HTTP/3 cuts cold-connection p50 latency by **31–32%** and delivers up to **1.66×** throughput over HTTP/2 under packet loss.
