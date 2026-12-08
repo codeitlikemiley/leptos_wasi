@@ -5,13 +5,11 @@ Leptos on WebAssembly servers — **faster than native Axum and ntex** on SSR pa
 - **Adapter (`leptos-wasi-lean`):** runs a Leptos app on `wasi:http` Preview 2 (`wasi`, default), WASI Preview 3 (`wasip3`), WASIX (`wasix`), or Cloudflare Workers (`workers`).
 - **Custom host (`lean-wasmtime-host` in `host/`):** Kubernetes-ready Wasmtime server with AOT `.cwasm` (**2.9 ms** `/readyz`, **4.5 ms** first HTTP 200), direct TLS (HTTP/2, HTTP/1.1, opt-in HTTP/3 QUIC), SNI cert hot-reload, multi-tenant routing, `lean:crypto/v1`, Prometheus `/metrics`, and graceful `SIGTERM` drain.
 
+https://github.com/user-attachments/assets/254dd0dd-f81f-4e54-a039-30504099a37a
+
 <p align="center">
-  <a href="docs/assets/demo.mp4">
-    <img src="docs/assets/demo-fallback.png" alt="leptos_wasi starter home, centered counter, and runtime guides demo (click to play video)" width="100%" />
-  </a>
-  <br />
   <sub>
-    <a href="docs/assets/demo.mp4">Watch demo video (MP4, 429 KiB)</a> · Starter Home, Centered Counter, Light/Dark mode, and interactive Runtime Guides
+    Starter Home, Centered Counter, Light/Dark mode, and interactive Runtime Guides · <a href="docs/assets/demo.mp4">Download MP4 (429 KiB)</a> · <a href="docs/assets/demo-fallback.png">Still image</a>
   </sub>
 </p>
 
