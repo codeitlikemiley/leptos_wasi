@@ -28,9 +28,9 @@ pub fn Counter(start: i32) -> impl IntoView {
         <button
             id="increment"
             on:click=increment
-            class="rounded-lg bg-[#00d4aa] px-6 py-3 font-medium text-[#1a2332] transition hover:bg-[#00b894] active:scale-[0.98]"
+            class="w-full rounded-lg bg-zinc-950 px-6 py-3 text-sm font-semibold text-white transition hover:opacity-90 active:scale-[0.99] dark:bg-white dark:text-zinc-950 cursor-pointer"
         >
-            "Count: " <span id="count" class="tabular-nums">{count}</span>
+            "Count: " <span id="count" class="font-mono tabular-nums">{count}</span>
         </button>
     }
 }
@@ -44,7 +44,7 @@ pub fn Toggle() -> impl IntoView {
         <button
             id="toggle"
             on:click=move |_| set_on.update(|on| *on = !*on)
-            class="rounded-md border border-[#3a4a5c] px-3 py-1 text-sm text-slate-200 transition hover:border-[#00d4aa]"
+            class="rounded-md border border-zinc-950/20 bg-zinc-100 px-3 py-1 font-mono text-xs text-zinc-900 transition hover:border-zinc-950/40 dark:border-white/20 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:border-white/40 cursor-pointer"
         >
             {move || if on.get() { "on" } else { "off" }}
         </button>
@@ -66,17 +66,17 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <link rel="stylesheet" href="/pkg/islands.css" />
                 <HydrationScripts options islands=true islands_router=true />
             </head>
-            <body class="min-h-screen bg-[#1a2332] font-sans text-slate-200 antialiased">
+            <body class="min-h-screen bg-white bg-construct-grid font-sans text-zinc-950 antialiased dark:bg-[#060607] dark:text-zinc-50">
                 <Router>
                     // Not the last child: Leptos 0.8's page diff skips an
                     // island with `TreeWalker.nextSibling()`, which does not
                     // move when there is no sibling, and then overwrites
                     // the island's text.
-                    <nav class="flex items-center justify-center gap-4 border-b border-[#3a4a5c] bg-[#202c3b] p-4 text-[#00d4aa]">
+                    <nav class="flex items-center justify-center gap-6 border-b border-zinc-950/10 bg-white/95 p-4 text-sm text-zinc-600 backdrop-blur dark:border-white/10 dark:bg-[#0D0D0F]/95 dark:text-zinc-400">
                         <Toggle />
                         " "
-                        <A href="/" {..} class="transition hover:text-white">"Home"</A>
-                        <A href="/about" {..} class="transition hover:text-white">"About"</A>
+                        <A href="/" {..} class="transition hover:text-zinc-950 dark:hover:text-white">"Home"</A>
+                        <A href="/about" {..} class="transition hover:text-zinc-950 dark:hover:text-white">"About"</A>
                     </nav>
                     <main class="mx-auto flex min-h-[calc(100vh-65px)] max-w-3xl items-center justify-center p-6">
                         <Routes fallback=|| "Not found">
@@ -93,10 +93,13 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
 #[component]
 fn Home() -> impl IntoView {
     view! {
-        <section class="w-full max-w-md rounded-xl border border-[#3a4a5c] bg-[#263343] p-8 text-center shadow-2xl">
-            <p class="mb-2 text-xs font-semibold uppercase tracking-widest text-[#00d4aa]">"Islands + lazy WASM"</p>
-            <h1 class="text-3xl font-medium text-white">"Islands on the lean adapter"</h1>
-            <p id="static" class="mb-8 mt-3 text-sm text-[#8b9cb8]">"Rendered on the server; no JS needed."</p>
+        <section class="w-full max-w-md rounded-xl border border-zinc-950/20 bg-white p-8 text-center shadow-xl dark:border-white/20 dark:bg-[#0D0D0F] dark:shadow-2xl">
+            <p class="mb-2 inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-widest text-zinc-500 dark:text-zinc-400">
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400"></span>
+                "Islands + lazy WASM"
+            </p>
+            <h1 class="text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">"Islands on leptos_wasi"</h1>
+            <p id="static" class="mb-7 mt-2 text-sm text-zinc-600 dark:text-zinc-400">"Rendered on the server; no JS needed."</p>
             <Counter start=1 />
         </section>
     }
@@ -105,9 +108,9 @@ fn Home() -> impl IntoView {
 #[component]
 fn About() -> impl IntoView {
     view! {
-        <section class="w-full max-w-md rounded-xl border border-[#3a4a5c] bg-[#263343] p-8 text-center shadow-2xl">
-            <h1 class="text-3xl font-medium text-white">"About"</h1>
-            <p id="about" class="mt-3 text-sm text-[#8b9cb8]">"No island on this page, so no island code is fetched."</p>
+        <section class="w-full max-w-md rounded-xl border border-zinc-950/20 bg-white p-8 text-center shadow-xl dark:border-white/20 dark:bg-[#0D0D0F] dark:shadow-2xl">
+            <h1 class="text-2xl font-bold tracking-tight text-zinc-950 dark:text-white">"About"</h1>
+            <p id="about" class="mt-3 text-sm text-zinc-600 dark:text-zinc-400">"No island on this page, so no island code is fetched."</p>
         </section>
     }
 }
